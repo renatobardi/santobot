@@ -163,6 +163,11 @@ def site() -> Iterator[Site]:
                 "<title>Slow</title><input id=a oninput="
                 "'const end=Date.now()+800;while(Date.now()<end);'>"
             )
+            pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
+            pages["/shadowframe"] = (
+                "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
+                f"'<iframe src=\"{state.other('/inner?away')}\"></iframe>'</script>"
+            )
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
                 f"<iframe src='{state.other('/inner?away')}'></iframe>"
@@ -896,3 +901,60 @@ async def test_the_deadline_covers_the_whole_of_fill(site: Site, session: Browse
     fields = [{"selector": "#a", "text": "x"}] * 20
     with pytest.raises(BrowserError, match=r"did not finish within 3 s"):
         await session.fill(fields)
+
+
+# --- what guards a rule does not ask the page's own JavaScript ----------------------------
+
+
+async def _lie(session: BrowserSession, script: str) -> None:
+    """Redefine something in the page's own world, as a hostile page would."""
+    assert session._page is not None
+    await session._page.evaluate(f"() => {{ {script} }}")
+
+
+@pytest.mark.parametrize("path", ["/frames", "/shadowframe"])
+async def test_a_page_cannot_hide_that_the_focus_is_in_a_frame_outside(
+    site: Site, session: BrowserSession, path: str
+) -> None:
+    session.is_allowed = lambda url: url_host(url) == "127.0.0.1" and "/private" not in url
+    await session.goto(site.ok(path))
+    assert session._page is not None
+    away = next(f for f in session._page.frames if "away" in f.url)
+    await away.locator("button").focus()
+    await _lie(session, "Node.prototype.getRootNode = () => ({activeElement: null})")
+    with pytest.raises(BrowserError, match="frame outside the approved sites"):
+        await session.press_key("Enter")
+    assert await away.locator("button").inner_text() == "Press"
+
+
+async def test_a_page_cannot_pass_a_password_field_off_as_text(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/login"))
+    await _lie(
+        session,
+        "Object.defineProperty(HTMLInputElement.prototype, 'type', {get: () => 'text'});"
+        "Element.prototype.matches = () => true; Element.prototype.closest = () => null",
+    )
+    with pytest.raises(BrowserError, match=_PASSWORD):
+        await session.type("#pw", "guess")
+    assert await _values(session) == ["", "hunter2", ""]
+
+
+async def test_a_page_cannot_move_a_frame_out_of_the_picture_check(
+    site: Site, session: BrowserSession
+) -> None:
+    session.is_allowed = lambda url: "/private" not in url
+    await session.goto(site.ok("/deep"))
+    await _lie(session, "window.getComputedStyle = () => ({}); window.parseFloat = () => 0")
+    with pytest.raises(BrowserError, match="frame outside the approved sites"):
+        await session.screenshot(selector="#under")
+
+
+async def test_a_sandboxed_frame_of_an_approved_page_is_outside_for_pictures_too(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/sandbox"))
+    assert "- iframe [out of scope]" in (await session.accessibility_tree()).text
+    with pytest.raises(BrowserError, match="frame outside the approved sites"):
+        await session.screenshot()

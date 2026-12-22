@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
+import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -52,6 +53,30 @@ _STATES = (
 )
 
 TYPED_BY_PERSON = "password fields are typed by the person, not by the agent"
+OUTSIDE = "a frame outside the approved sites"
+_FRAME_OWNERS = frozenset(("IFRAME", "FRAME", "OBJECT", "EMBED"))
+
+# Whether filling ``this`` would type a password. Playwright's fill follows a label to its field,
+# so the same is done here; some pages also turn a field into a password one on focus.
+_FIELD_OF = """const fieldOf = element => {
+  let field = element;
+  if (!field.matches('input, textarea, select') && !field.isContentEditable)
+    field = field.closest('button, [role=button], [role=checkbox], [role=radio]') || field;
+  const own = 'a, input, textarea, button, select, option, optgroup, '
+    + '[role=link], [role=button], [role=checkbox], [role=radio]';
+  if (!field.matches(own) && !field.isContentEditable)
+    field = field.closest('label')?.control || field;
+  return field;
+};"""
+_FIELD = "function () {" + _FIELD_OF + " return fieldOf(this); }"
+_REFUSES_TYPING = """function () {
+  const password = node => node?.tagName === 'INPUT' && node.type === 'password';
+  if (password(this)) return true;
+  this.focus();
+  let focused = this.ownerDocument.activeElement;
+  while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
+  return password(this) || password(focused);
+}"""
 
 _CONTAINS = """function (node) {
   for (; node; node = node.parentNode || node.host) if (node === this) return true;
@@ -147,6 +172,35 @@ def _states(node: dict[str, Any]) -> str:
     return f" ({', '.join(shown)})" if shown else ""
 
 
+async def _world(cdp: Any, frame: str) -> int:
+    """A JavaScript world of our own in ``frame``: nothing the page redefines is seen there."""
+    world = await cdp.send("Page.createIsolatedWorld", {"frameId": frame})
+    return int(world["executionContextId"])
+
+
+async def _evaluate(cdp: Any, world: int, expression: str) -> str | None:
+    """The object ``expression`` evaluates to, ``None`` if it is not one."""
+    answer = await cdp.send("Runtime.evaluate", {"expression": expression, "contextId": world})
+    found: str | None = answer["result"].get("objectId")
+    return found
+
+
+def _box(quad: list[float], left: float, top: float) -> dict[str, float]:
+    xs, ys = quad[0::2], quad[1::2]
+    return {
+        "x": left + min(xs),
+        "y": top + min(ys),
+        "width": max(xs) - min(xs),
+        "height": max(ys) - min(ys),
+    }
+
+
+async def _detach(sessions: list[Any]) -> None:
+    for session in sessions:
+        with contextlib.suppress(Exception):  # the frame is gone, and its session with it
+            await session.detach()
+
+
 async def _frames(cdp: Any) -> dict[str, tuple[Any, dict[str, Any]]]:
     """Frame id -> (session, CDP frame) for every frame living in the session's process."""
     pending = [(await cdp.send("Page.getFrameTree"))["frameTree"]]
@@ -171,12 +225,6 @@ class References:
     def clear(self) -> None:
         self._targets = {}
 
-    async def _detach(self) -> None:
-        sessions, self._sessions = self._sessions, []
-        for session in sessions:
-            with contextlib.suppress(Exception):  # the frame is gone, and its session with it
-                await session.detach()
-
     def _in_scope(self, frame: dict[str, Any]) -> bool:
         # The origin is what counts: about:blank and srcdoc inherit it, sandboxed and
         # data: documents have none. The URL is checked too, for path deny rules.
@@ -187,7 +235,8 @@ class References:
     async def snapshot(self, context: Any, page: Any, cdp: Any, selector: str | None) -> str:
         """Render the tree and replace the reference table with its elements."""
         self.clear()
-        await self._detach()
+        sessions, self._sessions = self._sessions, []
+        await _detach(sessions)
         self._main = cdp
         frames = await _frames(cdp)
         main = next(iter(frames))  # the root comes first
@@ -224,7 +273,7 @@ class References:
                 child = described["node"].get("frameId")
                 if child not in frames and not remote:
                     remote = True
-                    frames |= await self._remote_frames(context, page)
+                    frames |= await self._remote_frames(context, page, self._sessions)
                 if child in frames and self._in_scope(frames[child][1]):
                     content = await document(child, depth + 1, True)
                     if content:
@@ -285,7 +334,7 @@ class References:
         return ids
 
     async def _remote_frames(
-        self, context: Any, page: Any
+        self, context: Any, page: Any, sessions: list[Any]
     ) -> dict[str, tuple[Any, dict[str, Any]]]:
         frames: dict[str, tuple[Any, dict[str, Any]]] = {}
         for frame in page.frames:
@@ -295,7 +344,7 @@ class References:
                 session = await context.new_cdp_session(frame)
             except Exception:  # noqa: S112 - same process as its parent, or detached
                 continue
-            self._sessions.append(session)
+            sessions.append(session)
             frames |= await _frames(session)
         return frames
 
@@ -318,15 +367,15 @@ class References:
             node = partial["nodes"][0]
             if (_value(node, "role"), _value(node, "name")) != (target.role, target.name):
                 raise _stale(ref)
-            world = await target.cdp.send("Page.createIsolatedWorld", {"frameId": target.frame})
-            element = await self._object(target, target.node, world["executionContextId"])
+            world = await _world(target.cdp, target.frame)
+            element = await self._object(target, target.node, world)
             if not await self._call(target, element, "function () { return this.isConnected; }"):
                 raise _stale(ref)
         except RefError:
             raise
         except Exception as error:  # the node or its frame no longer exists
             raise _stale(ref) from error
-        return target, element, world["executionContextId"], node
+        return target, element, world, node
 
     async def _object(self, target: _Target, node: int, world: int) -> str:
         resolved = await target.cdp.send(
@@ -370,23 +419,17 @@ class References:
             await target.cdp.send("DOM.scrollIntoViewIfNeeded", {"backendNodeId": target.node})
             found = await target.cdp.send("DOM.getContentQuads", {"backendNodeId": target.node})
             quad = found["quads"][0]
-            left, top = await self._offset(target.cdp)
+            left, top = await self._offset(target.cdp, self._main, self._sessions)
         except Exception as error:
             raise RefError(f"element {ref} is not visible on the page") from error
-        xs, ys = quad[0::2], quad[1::2]
-        return {
-            "x": left + min(xs),
-            "y": top + min(ys),
-            "width": max(xs) - min(xs),
-            "height": max(ys) - min(ys),
-        }
+        return _box(quad, left, top)
 
-    async def _offset(self, cdp: Any) -> tuple[float, float]:
+    async def _offset(self, cdp: Any, main: Any, sessions: list[Any]) -> tuple[float, float]:
         """Where the viewport of ``cdp``'s process sits in the top page's viewport."""
         left = top = 0.0
-        while cdp is not self._main:  # out-of-process frames measure from their own corner
+        while cdp is not main:  # out-of-process frames measure from their own corner
             root = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]
-            for parent in (self._main, *self._sessions):
+            for parent in (main, *sessions):
                 if parent is not cdp and root["parentId"] in await _frames(parent):
                     break
             owner = await parent.send("DOM.getFrameOwner", {"frameId": root["id"]})
@@ -394,6 +437,137 @@ class References:
             content = (await parent.send("DOM.getBoxModel", node))["model"]["content"]
             left, top, cdp = left + content[0], top + content[1], parent
         return left, top
+
+    async def outside_frames(self, context: Any, page: Any, cdp: Any) -> list[dict[str, float]]:
+        """Where the frames outside the scope are, in the top page's viewport.
+
+        Every ``<iframe>`` of the documents in scope is looked up, closed shadow roots included;
+        one whose document cannot be shown to be in scope counts as outside.
+        """
+        frames = await _frames(cdp)
+        sessions: list[Any] = []
+        attached = False
+        boxes: list[dict[str, float]] = []
+        whole = {"depth": -1, "pierce": True}
+        try:
+            pending = [(cdp, (await cdp.send("DOM.getDocument", whole))["root"])]
+            while pending:
+                session, node = pending.pop()
+                for key in ("children", "shadowRoots"):
+                    pending.extend((session, child) for child in node.get(key, []))
+                if node["nodeName"].upper() not in _FRAME_OWNERS or "frameId" not in node:
+                    continue
+                child = node["frameId"]
+                if child not in frames and not attached:
+                    attached = True
+                    frames |= await self._remote_frames(context, page, sessions)
+                if child in frames and self._in_scope(frames[child][1]):
+                    if "contentDocument" in node:
+                        pending.append((session, node["contentDocument"]))
+                    else:  # a process of its own
+                        inner = frames[child][0]
+                        document = await inner.send("DOM.getDocument", whole)
+                        pending.append((inner, document["root"]))
+                    continue
+                try:
+                    owner = {"backendNodeId": node["backendNodeId"]}
+                    quads = (await session.send("DOM.getContentQuads", owner))["quads"]
+                except Exception as error:
+                    if "Could not compute" in str(error):  # not rendered at all
+                        continue
+                    raise
+                left, top = await self._offset(session, cdp, sessions)
+                boxes.extend(_box(quad, left, top) for quad in quads)
+        finally:
+            await _detach(sessions)
+        return boxes
+
+    async def require_focus_in_scope(self, context: Any, page: Any, cdp: Any) -> None:
+        """Keys go to whatever has the focus: refuse if that is in a frame outside the scope."""
+        frames = await _frames(cdp)
+        sessions: list[Any] = []
+        frame = next(iter(frames))
+        try:
+            while True:
+                node = await self._focused(frames[frame][0], frame)
+                if node.get("nodeName", "").upper() not in _FRAME_OWNERS or "frameId" not in node:
+                    return
+                frame = node["frameId"]
+                if frame not in frames:
+                    frames |= await self._remote_frames(context, page, sessions)
+                if frame not in frames or not self._in_scope(frames[frame][1]):
+                    raise RefError(f"the focus is in {OUTSIDE}")
+        finally:
+            await _detach(sessions)
+
+    async def _focused(self, cdp: Any, frame: str) -> dict[str, Any]:
+        """The focused node of ``frame``'s document, through any shadow root."""
+        world = await _world(cdp, frame)
+        element = await _evaluate(cdp, world, "document.activeElement")
+        node: dict[str, Any] = {}
+        while element:
+            described = {"objectId": element, "depth": 1, "pierce": True}
+            node = (await cdp.send("DOM.describeNode", described))["node"]
+            roots = node.get("shadowRoots", [])
+            root = next((r for r in roots if r.get("shadowRootType") != "user-agent"), None)
+            if root is None:
+                break
+            resolved = await cdp.send(
+                "DOM.resolveNode",
+                {"backendNodeId": root["backendNodeId"], "executionContextId": world},
+            )
+            answer = await cdp.send(
+                "Runtime.callFunctionOn",
+                {
+                    "objectId": resolved["object"]["objectId"],
+                    "functionDeclaration": "function () { return this.activeElement; }",
+                },
+            )
+            element = answer["result"].get("objectId")
+        return node
+
+    async def _adopt(self, cdp: Any, element: Any) -> tuple[_Target, str]:
+        """The node behind a Playwright element of the top document, in a world of our own.
+
+        The element is made to fire an event that only it and we know the name of. A page that
+        meddles can at most point at another of its elements, and that one is then checked and
+        acted on.
+        """
+        frame, (_, info) = next(iter((await _frames(cdp)).items()))
+        world = await _world(cdp, frame)
+        name = f"santo-{secrets.token_hex(16)}"
+        listen = (
+            f"globalThis.found = null; addEventListener('{name}', "
+            "event => { found = event.composedPath()[0]; }, {capture: true, once: true})"
+        )
+        await _evaluate(cdp, world, listen)
+        await element.dispatch_event(name)
+        found = await _evaluate(cdp, world, "globalThis.found")
+        if found is None:
+            raise RefError("the element could not be checked: use a snapshot reference")
+        node = (await cdp.send("DOM.describeNode", {"objectId": found}))["node"]
+        return _Target(cdp, frame, info["loaderId"], node["backendNodeId"], "", ""), found
+
+    async def guard_typing(self, cdp: Any, element: Any) -> Callable[[], Awaitable[str | None]]:
+        """Refuse a Playwright element whose filling would type a password.
+
+        Returns how to read what its field holds afterwards, as ``type`` does.
+        """
+        target, found = await self._adopt(cdp, element)
+        answer = await cdp.send(
+            "Runtime.callFunctionOn", {"objectId": found, "functionDeclaration": _FIELD}
+        )
+        field = str(answer["result"]["objectId"])
+        if await self._call(target, field, _REFUSES_TYPING):
+            raise RefError(TYPED_BY_PERSON)
+        return self._reader(target, field)
+
+    def _reader(self, target: _Target, element: str) -> Callable[[], Awaitable[str | None]]:
+        async def held() -> str | None:
+            value = await self._call(target, element, _HELD)
+            return None if value is None else str(value)
+
+        return held
 
     async def click(self, ref: str) -> None:
         """A real mouse click on the middle of the element, if nothing is on top of it."""

@@ -18,6 +18,7 @@ from santobot.browser.driver import (
     route_decision,
     url_host,
 )
+from santobot.browser.refs import RefError
 
 OK = "https://ok.example/"
 BAD = "https://evil.example/x"
@@ -211,9 +212,6 @@ class Element:
             with contextlib.suppress(FakeError):  # a click does not report a failed navigation
                 await page._navigate(page.on_click)
 
-    async def evaluate(self, script: str) -> bool:
-        return self.page.password
-
     async def fill(self, text: str) -> None:
         self.page.filled.append((self.selector, text))
 
@@ -274,6 +272,11 @@ class FakeSession(BrowserSession):
         super().__init__(profile_dir, channel="chrome", headless=True, is_allowed=_allowed)
         self.contexts: list[FakeContext] = []
         self.stopped = 0
+        self._refs.guard_typing = self._guard_typing  # type: ignore[method-assign]
+
+    async def _guard_typing(self, cdp: object, element: Element) -> None:
+        if element.page.password:
+            raise RefError("password fields are typed by the person, not by the agent")
 
     async def _launch(self) -> Launched:
         context = FakeContext()

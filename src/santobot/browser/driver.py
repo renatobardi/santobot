@@ -19,12 +19,11 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
-from santobot.browser.refs import TYPED_BY_PERSON, References, RefError
+from santobot.browser.refs import OUTSIDE, References, RefError
 from santobot.paths import ensure_private_dir
 
 _MAX_TEXT = 20_000
@@ -47,7 +46,6 @@ _KEYS = frozenset(
 )
 _MODIFIERS = frozenset(("Alt", "Control", "Meta", "Shift"))
 _SHORTCUTS = frozenset("abiksyz")  # with Control or Meta; nothing that reaches the clipboard
-_OUTSIDE = "a frame outside the approved sites"
 # What makes a Playwright selector step into a frame: the engine behind ``frame_locator`` (and
 # ``any-frame``), and the references of an aria snapshot. Refusing by the answer, once resolved,
 # would still tell whether something matched in there.
@@ -56,48 +54,7 @@ _NO_FRAMES = (
     "a selector does not reach into a frame: take a santo_browser_snapshot and use the "
     "element's reference"
 )
-# The field Playwright's fill acts on when given ``element``: it follows a label to its field.
-_FIELD_OF = """const fieldOf = element => {
-  let field = element;
-  if (!field.matches('input, textarea, select') && !field.isContentEditable)
-    field = field.closest('button, [role=button], [role=checkbox], [role=radio]') || field;
-  const own = 'a, input, textarea, button, select, option, optgroup, '
-    + '[role=link], [role=button], [role=checkbox], [role=radio]';
-  if (!field.matches(own) && !field.isContentEditable)
-    field = field.closest('label')?.control || field;
-  return field;
-};"""
-# Whether filling would type a password; some pages turn a field into a password one on focus.
-_REFUSES_TYPING = (
-    "element => {"
-    + _FIELD_OF
-    + """
-  const field = fieldOf(element);
-  const password = node => node?.tagName === 'INPUT' && node.type === 'password';
-  if (password(field)) return true;
-  field.focus();
-  let focused = field.ownerDocument.activeElement;
-  while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
-  return password(field) || password(focused);
-}"""
-)
-# What a filled field holds; nothing of a password field is ever returned.
-_HELD = (
-    "element => {"
-    + _FIELD_OF
-    + """
-  const field = fieldOf(element);
-  if (field.tagName === 'INPUT' && field.type === 'password') return null;
-  return field.value ?? field.innerText;
-}"""
-)
 _MAX_HELD = 500
-# Where the document of an <iframe> starts, from the corner of its border box.
-_CONTENT_OFFSET = """frame => {
-  const style = getComputedStyle(frame);
-  return ['Left', 'Top'].map(side =>
-    parseFloat(style['border' + side + 'Width']) + parseFloat(style['padding' + side]));
-}"""
 
 
 class BrowserUnavailable(Exception):
@@ -308,7 +265,8 @@ class BrowserSession:
             raise BrowserError(f"key not allowed: {key!r}")
 
         async def act(page: Any) -> None:
-            await self._check_focus(page)
+            context = self._browser_context()
+            await _bounded(self._refs.require_focus_in_scope(context, page, self._cdp))
             await _bounded(page.keyboard.press(key))
 
         return await self._locked(act)
@@ -344,7 +302,7 @@ class BrowserSession:
 
         Stops at the first field that fails, with a ``BrowserError`` that also says it.
         """
-        filled: list[tuple[str, Callable[[], Awaitable[Any]]]] = []
+        filled: list[tuple[str, Callable[[], Awaitable[str | None]]]] = []
         failure = ""
 
         async def act(page: Any) -> None:
@@ -358,8 +316,7 @@ class BrowserSession:
                     if ref:
                         held = await _bounded(self._refs.type(ref, field["text"]))
                     else:
-                        element = await self._fill(page, selector, field["text"])
-                        held = partial(element.evaluate, _HELD)
+                        held = await self._fill(page, selector, field["text"])
                 except (self._browser.error, RefError, BrowserError, TimeoutError) as error:
                     reason = str(error).partition("\n")[0] or "the page did not answer in time"
                     failure = f"stopped at field {number} ({name}): {reason}"
@@ -404,7 +361,7 @@ class BrowserSession:
             elif selector:
                 element = await self._element(page, selector)
                 await element.scroll_into_view_if_needed()
-                box = await self._box(page, element)
+                box = await element.bounding_box()
             area = _overlap(box, {"x": 0, "y": 0, **view})
             if area is None:
                 raise BrowserError("the element is not visible on the page")
@@ -563,64 +520,21 @@ class BrowserSession:
         await self._blank()
         raise NavigationBlocked(url)
 
-    async def _fill(self, page: Any, selector: str, text: str) -> Any:
+    async def _fill(
+        self, page: Any, selector: str, text: str
+    ) -> Callable[[], Awaitable[str | None]]:
         element = await self._element(page, selector)
-        if await _bounded(element.evaluate(_REFUSES_TYPING)):
-            raise BrowserError(TYPED_BY_PERSON)
+        held = await _bounded(self._refs.guard_typing(self._cdp, element))
         await element.fill(text)
-        return element
-
-    async def _check_focus(self, page: Any) -> None:
-        """Keys go to whatever has the focus, which may be inside a frame."""
-        for frame in page.frames:
-            parent = frame.parent_frame
-            # Only asked of documents inside the scope: nothing is read from the others.
-            if parent is None or self._outside(page, parent) or not self._outside(page, frame):
-                continue
-            element = await frame.frame_element()
-            script = "element => element.getRootNode().activeElement === element"
-            if await _bounded(element.evaluate(script)):
-                raise BrowserError(f"the focus is in {_OUTSIDE}")
+        return held
 
     async def _check_picture(self, page: Any, area: dict[str, float]) -> None:
         """Pixels of a frame outside the scope would be read as much as its text."""
-        for frame in page.frames:
-            if not self._outside(page, frame):
-                continue
-            element = await frame.frame_element()
-            shown = _overlap(await self._box(page, element), area)
+        context = self._browser_context()
+        for box in await _bounded(self._refs.outside_frames(context, page, self._cdp)):
+            shown = _overlap(box, area)
             if shown and shown["width"] > 1 and shown["height"] > 1:  # tracking pixels show nothing
-                raise BrowserError(f"the picture would include {_OUTSIDE}")
-
-    async def _box(self, page: Any, element: Any) -> dict[str, float] | None:
-        """``element.bounding_box()``, put right for elements in another process's frames.
-
-        Playwright leaves out the border and padding of each ``<iframe>`` whose document runs
-        in a process of its own.
-        """
-        box: dict[str, float] | None = await element.bounding_box()
-        frame = await element.owner_frame()
-        while box is not None and frame is not page.main_frame:
-            try:
-                session = await self._browser_context().new_cdp_session(frame)
-            except Exception:  # noqa: S110 - same process as its parent: already right
-                pass
-            else:
-                await session.detach()
-                owner = await frame.frame_element()
-                left, top = await _bounded(owner.evaluate(_CONTENT_OFFSET))
-                box = {**box, "x": box["x"] + left, "y": box["y"] + top}
-            frame = frame.parent_frame
-        return box
-
-    def _outside(self, page: Any, frame: Any) -> bool:
-        """Whether ``frame``, or one it sits in, is outside the approved sites."""
-        while frame is not None and frame is not page.main_frame:
-            # about:blank and srcdoc have no address of their own: the parent's counts.
-            if not frame.url.startswith("about:") and not self._frame_allowed(frame.url):
-                return True
-            frame = frame.parent_frame
-        return False
+                raise BrowserError(f"the picture would include {OUTSIDE}")
 
     async def _on_element(self, page: Any, selector: str, method: str, *arguments: str) -> Any:
         """Call ``method`` on the first match of ``selector``."""
