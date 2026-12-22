@@ -21,23 +21,26 @@ from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Any
 
-from santobot.agents import Agent, AgentStore
+from santobot.agents import Agent, AgentRule, AgentStore
 from santobot.audit import Audit
 from santobot.db import Database
-from santobot.providers.base import (
-    FsDenied,
-    PermissionDecision,
-    PermissionRequest,
-    ProviderEvent,
-    ProviderTimeout,
-)
+from santobot.permissions.policy import OrgPolicy, PolicyError
+from santobot.permissions.rules import RuleKind, parse_rule
+from santobot.providers.base import NoHandlers, ProviderError, ProviderTimeout
 from santobot.providers.print import PrintProvider
-from santobot.schedule import ScheduleError, next_run, validate
+from santobot.schedule import ScheduleError, next_run, parse_interval, validate
 from santobot.taskqueue import Task
 from santobot.timeutil import to_iso, utcnow
 
 _MAX_OUTPUT = 20_000
 _INTERRUPTED = "interrompida: o app foi fechado"
+_AGENT_DELETED = "interrompida: agente excluído"
+# Above the scheduler tick (15s), which could not honour anything much shorter.
+_MIN_INTERVAL_S = 60
+# Browser and App rules are SantoBot's own: Devin does not know them.
+_DEVIN_KINDS = frozenset(
+    {RuleKind.READ, RuleKind.WRITE, RuleKind.EXEC, RuleKind.FETCH, RuleKind.MCP}
+)
 
 _log = logging.getLogger(__name__)
 
@@ -84,6 +87,10 @@ class RoutineStore:
         self._db = db
         self._tz = tz
         self._now = now
+        self._delete_listeners: builtins.list[Callable[[int], None]] = []
+
+    def on_delete(self, listener: Callable[[int], None]) -> None:
+        self._delete_listeners.append(listener)
 
     def create(
         self,
@@ -94,14 +101,23 @@ class RoutineStore:
         schedule_kind: str,
         schedule_expr: str,
         runner: str = "queue",
-        read_only: bool = True,
+        read_only: bool | None = None,
         timeout_s: int = 600,
     ) -> Routine:
         validate(schedule_kind, schedule_expr)
+        too_short = schedule_kind == "interval" and (
+            parse_interval(schedule_expr).total_seconds() < _MIN_INTERVAL_S
+        )
+        if too_short:
+            raise ScheduleError(f"Intervalo mínimo de uma routine: {_MIN_INTERVAL_S}s.")
         if not name.strip() or not prompt.strip():
             raise ValueError("a routine needs a name and a prompt")
         if runner not in ("queue", "print"):
             raise ValueError(f"unknown runner: {runner!r}")
+        if runner == "queue" and read_only:
+            raise ValueError("somente leitura só vale para rotinas Print")
+        if read_only is None:
+            read_only = runner == "print"
         if timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
         if not self._db.query_opt("SELECT 1 FROM agents WHERE id = ?", (agent_id,)):
@@ -142,6 +158,8 @@ class RoutineStore:
     def delete(self, routine_id: int) -> None:
         self.get(routine_id)
         self._db.execute("DELETE FROM routines WHERE id = ?", (routine_id,))
+        for listener in self._delete_listeners:
+            listener(routine_id)
 
     def set_enabled(self, routine_id: int, enabled: bool) -> None:
         """Enabling schedules from now; a one-shot whose time has passed is refused."""
@@ -165,7 +183,13 @@ class RoutineStore:
     def advance(self, routine: Routine, at: datetime) -> None:
         """Move past the occurrence due at `at`; a one-shot is spent and gets disabled."""
         upcoming = None
-        if routine.schedule_kind != "once":
+        if routine.schedule_kind == "interval":
+            # Keep the phase of the schedule; occurrences already past are skipped.
+            assert routine.next_run_at is not None  # only a due routine is advanced
+            previous = datetime.fromisoformat(routine.next_run_at)
+            step = parse_interval(routine.schedule_expr)
+            upcoming = previous + step * ((at - previous) // step + 1)
+        elif routine.schedule_kind == "cron":
             upcoming = next_run(routine.schedule_kind, routine.schedule_expr, after=at, tz=self._tz)
         self._db.execute(
             "UPDATE routines SET enabled = ?, next_run_at = ? WHERE id = ?",
@@ -259,6 +283,7 @@ class Scheduler:
         self._stopping = asyncio.Event()
         # routine id -> (task, routine, run id): at most one print run per routine.
         self._prints: dict[int, tuple[asyncio.Task[None], Routine, int]] = {}
+        store.on_delete(self._cancel_routine)
 
     def start_up(self) -> None:
         """Once, before the loop: record what was missed while the app was closed."""
@@ -302,15 +327,30 @@ class Scheduler:
     async def stop(self) -> None:
         """End the loop and cancel print runs, which kills their process trees."""
         self._stopping.set()
-        in_flight = list(self._prints.values())
-        for task, _, _ in in_flight:
+        await self._cancel(list(self._prints.values()), _INTERRUPTED)
+
+    async def cancel_agent(self, agent_id: str) -> None:
+        """Stop the agent's print runs; call it right before deleting the agent."""
+        # A loop, because a tick may start another run while we wait.
+        while runs := [run for run in self._prints.values() if run[1].agent_id == agent_id]:
+            await self._cancel(runs, _AGENT_DELETED)
+
+    def _cancel_routine(self, routine_id: int) -> None:
+        # The run rows are deleted along with the routine: nothing left to close.
+        if run := self._prints.get(routine_id):
+            run[0].cancel()
+
+    async def _cancel(
+        self, runs: builtins.list[tuple[asyncio.Task[None], Routine, int]], reason: str
+    ) -> None:
+        for task, _, _ in runs:
             task.cancel()
-        if not in_flight:
+        if not runs:
             return
-        await asyncio.wait([task for task, _, _ in in_flight])
-        for task, routine, run_id in in_flight:
+        await asyncio.wait([task for task, _, _ in runs])
+        for task, routine, run_id in runs:
             if task.cancelled():
-                self._close(routine, run_id, "failed", error=_INTERRUPTED)
+                self._close(routine, run_id, "failed", error=reason)
 
     def handle_task_finished(self, task: Task) -> None:
         if found := self._store.open_run(task.id):
@@ -389,39 +429,44 @@ class Scheduler:
         ).payload
 
 
-class _RefuseAll:
-    """Print mode has no callbacks: the provider only reports the answer."""
+def print_config(
+    read_only: bool, *, org: OrgPolicy, agent_rules: Sequence[AgentRule]
+) -> dict[str, Any]:
+    """Devin config of one print run. Nobody can answer an ask here, so asks are denied too.
 
-    async def on_event(self, event: ProviderEvent) -> None:
-        pass
-
-    async def on_permission(self, request: PermissionRequest) -> PermissionDecision:
-        return PermissionDecision.REJECT
-
-    async def read_text_file(self, path: str, line: int | None, limit: int | None) -> str:
-        raise FsDenied("not available in print mode")
-
-    async def write_text_file(self, path: str, content: str) -> None:
-        raise FsDenied("not available in print mode")
-
-
-def print_config(read_only: bool) -> dict[str, Any]:
-    """Devin config of one print run. Read-only denies what `auto` mode would refuse anyway."""
+    Read-only also denies writing and running commands.
+    """
+    rules = [*org.deny, *org.ask]
+    rules += [parse_rule(r.rule) for r in agent_rules if r.effect in ("deny", "ask")]
     deny = ["Write(**)", "Exec(*)"] if read_only else []
-    return {"version": 1, "permissions": {"allow": [], "ask": [], "deny": deny}}
+    deny += [rule.text for rule in rules if rule.kind in _DEVIN_KINDS]
+    return {
+        "version": 1,
+        "permissions": {"allow": [], "ask": [], "deny": list(dict.fromkeys(deny))},
+    }
 
 
-def make_print_runner(*, agents: AgentStore, command: Sequence[str] = ("devin",)) -> PrintRunner:
+def make_print_runner(
+    *,
+    agents: AgentStore,
+    org_policy: Callable[[], OrgPolicy],
+    command: Sequence[str] = ("devin",),
+) -> PrintRunner:
     async def run(routine: Routine, agent: Agent) -> str:
+        try:
+            org = org_policy()
+        except PolicyError as exc:
+            raise ProviderError("Política da organização ilegível: routine bloqueada.") from exc
+        config_data = print_config(routine.read_only, org=org, agent_rules=agents.rules(agent.id))
         fd, name = tempfile.mkstemp(  # created 0600
             prefix="routine-", suffix=".json", dir=agents.agent_dir(agent.id)
         )
         config = Path(name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as out:
-                json.dump(print_config(routine.read_only), out)
+                json.dump(config_data, out)
             provider = PrintProvider(
-                _RefuseAll(),
+                NoHandlers(),
                 command=command,
                 config_path=config,
                 model=agent.model,

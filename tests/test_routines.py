@@ -15,6 +15,8 @@ from fakes import wait_gone
 from santobot.agents import Agent, AgentStore
 from santobot.audit import Audit
 from santobot.db import Database
+from santobot.permissions.policy import OrgPolicy, PolicyError
+from santobot.permissions.rules import parse_rule
 from santobot.providers.base import ProviderError, ProviderTimeout
 from santobot.routines import (
     Routine,
@@ -135,7 +137,7 @@ def rig(db: Database, tmp_path: Path) -> Rig:
 def test_create_defaults(rig: Rig) -> None:
     routine = rig.routine()
     assert (routine.agent_id, routine.name, routine.prompt) == ("ana", "check", "look around")
-    assert (routine.runner, routine.read_only, routine.timeout_s) == ("queue", True, 600)
+    assert (routine.runner, routine.read_only, routine.timeout_s) == ("queue", False, 600)
     assert routine.enabled
     assert routine.next_run_at == "2026-03-10T12:01:00+00:00"
     assert routine.last_run_at is None
@@ -168,6 +170,39 @@ def test_create_rejects(rig: Rig, changes: dict[str, Any], error: type[Exception
     with pytest.raises(error):
         rig.store.create("ana", **{**options, **changes})
     assert rig.store.list() == []
+
+
+def test_read_only_only_exists_for_print_routines(rig: Rig) -> None:
+    with pytest.raises(ValueError, match="somente leitura só vale para rotinas Print"):
+        rig.routine(read_only=True)
+    assert rig.store.list() == []
+    assert rig.routine(runner="print").read_only
+    assert not rig.routine(runner="print", read_only=False).read_only
+    assert not rig.routine(read_only=False).read_only
+
+
+def test_interval_shorter_than_a_minute_is_refused(rig: Rig) -> None:
+    with pytest.raises(ScheduleError, match="mínimo de uma routine: 60s"):
+        rig.routine(expr="59s")
+    assert rig.store.list() == []
+    assert rig.routine(expr="60s").enabled
+
+
+@pytest.mark.parametrize(
+    ("late_s", "next_run_at"),
+    [
+        (14, "2026-03-10T12:02:00+00:00"),  # a late tick does not shift the schedule
+        (60, "2026-03-10T12:03:00+00:00"),  # exactly one period late: that one is skipped
+        (200, "2026-03-10T12:05:00+00:00"),  # several skipped, never a burst
+    ],
+)
+async def test_interval_keeps_its_phase(rig: Rig, late_s: int, next_run_at: str) -> None:
+    routine = rig.routine(expr="1m")  # due at 12:01:00
+    rig.clock.advance(seconds=60 + late_s)
+    await rig.scheduler.tick()
+    await rig.scheduler.tick()
+    assert len(rig.enqueued) == 1
+    assert rig.store.get(routine.id).next_run_at == next_run_at
 
 
 def test_create_for_unknown_agent(rig: Rig) -> None:
@@ -526,6 +561,46 @@ async def test_stop_after_the_running_routine_was_deleted(rig: Rig) -> None:
     assert rig.printer.cancelled == 1
 
 
+async def test_cancel_agent_stops_only_its_print_runs(rig: Rig) -> None:
+    rig.agents.create("bob")
+    mine = rig.routine(runner="print")
+    other = rig.store.create(
+        "bob",
+        name="n",
+        prompt="p",
+        schedule_kind="interval",
+        schedule_expr="1m",
+        runner="print",
+    )
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    await until(lambda: len(rig.printer.pending) == 2)
+    async with asyncio.timeout(1):
+        await rig.scheduler.cancel_agent("ana")
+    assert rig.printer.cancelled == 1
+    [run] = rig.store.runs(mine.id)
+    assert (run.status, run.output) == ("failed", "interrompida: agente excluído")
+    assert rig.statuses(other) == ["running"]
+    await rig.scheduler.stop()
+
+
+async def test_cancel_agent_without_runs_does_nothing(rig: Rig) -> None:
+    await rig.scheduler.cancel_agent("ana")
+    assert rig.kinds() == []
+
+
+async def test_deleting_a_routine_cancels_its_print_run(rig: Rig) -> None:
+    routine = rig.routine(runner="print")
+    other = rig.routine(runner="print")
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    await until(lambda: len(rig.printer.pending) == 2)
+    rig.store.delete(routine.id)
+    await until(lambda: rig.printer.cancelled == 1)
+    assert rig.statuses(other) == ["running"]
+    await rig.scheduler.stop()
+
+
 # --- the loop ---------------------------------------------------------------
 
 
@@ -561,15 +636,69 @@ async def test_stop_wakes_a_sleeping_loop(rig: Rig) -> None:
 # --- the real print runner --------------------------------------------------
 
 
+def org(**lists: list[str]) -> OrgPolicy:
+    return OrgPolicy(**{name: tuple(map(parse_rule, texts)) for name, texts in lists.items()})
+
+
 def test_print_config() -> None:
-    assert print_config(True) == {
+    assert print_config(True, org=OrgPolicy(), agent_rules=()) == {
         "version": 1,
         "permissions": {"allow": [], "ask": [], "deny": ["Write(**)", "Exec(*)"]},
     }
-    assert print_config(False) == {
+    assert print_config(False, org=OrgPolicy(), agent_rules=()) == {
         "version": 1,
         "permissions": {"allow": [], "ask": [], "deny": []},
     }
+
+
+def test_print_config_denies_what_org_and_agent_would_ask_or_deny(rig: Rig) -> None:
+    for effect, rule in [
+        ("allow", "Exec(ls)"),
+        ("ask", "Exec(git commit *)"),
+        ("deny", "Read(**/secret.txt)"),
+        ("deny", "mcp__atlassian__*"),
+        ("deny", "Browser(domain:a.com)"),  # SantoBot-only kinds mean nothing to Devin
+        ("ask", "App(Notes)"),
+    ]:
+        rig.agents.add_rule("ana", effect, rule)
+    policy = org(
+        allow=["Exec(cat)"],
+        ask=["Fetch(domain:ask.com)"],
+        deny=["Write(/etc/**)", "Exec(curl)", "Exec(*)"],
+    )
+    config = print_config(True, org=policy, agent_rules=rig.agents.rules("ana"))
+    assert config["permissions"] == {
+        "allow": [],
+        "ask": [],
+        "deny": [
+            "Write(**)",
+            "Exec(*)",
+            "Write(/etc/**)",
+            "Exec(curl)",
+            "Fetch(domain:ask.com)",
+            "Exec(git commit *)",
+            "Read(**/secret.txt)",
+            "mcp__atlassian__*",
+        ],
+    }
+
+
+async def test_unreadable_org_policy_fails_the_run_without_starting_devin(
+    rig: Rig, tmp_path: Path, fake_devin: tuple[str, ...]
+) -> None:
+    def broken() -> OrgPolicy:
+        raise PolicyError("invalid organisation policy")
+
+    routine = rig.routine(runner="print")
+    runner = make_print_runner(agents=rig.agents, org_policy=broken, command=fake_devin)
+    scheduler = rig.new_scheduler(print_runner=runner)
+    rig.clock.advance(minutes=1)
+    await scheduler.tick()
+    await until(lambda: rig.statuses(routine) == ["failed"])
+    output = rig.store.runs(routine.id)[0].output
+    assert output == "Política da organização ilegível: routine bloqueada."
+    assert not (tmp_path / "record.json").exists()
+    assert list(rig.agents.agent_dir("ana").glob("routine-*")) == []
 
 
 @pytest.fixture
@@ -596,7 +725,9 @@ async def test_print_runner_invocation(
     rig.agents.set_model("ana", "opus")
     agent = rig.agents.get("ana")
     routine = rig.routine(runner="print", read_only=read_only)
-    run = make_print_runner(agents=rig.agents, command=fake_devin)
+    rig.agents.add_rule("ana", "deny", "Read(**/secret.txt)")
+    policy = org(deny=["Exec(rm)"])
+    run = make_print_runner(agents=rig.agents, org_policy=lambda: policy, command=fake_devin)
     assert await run(routine, agent) == "the answer: é"
     seen = json.loads((tmp_path / "record.json").read_text())
     argv = seen["argv"]
@@ -605,7 +736,9 @@ async def test_print_runner_invocation(
     assert seen["prompt"] == "look around"
     assert Path(seen["cwd"]) == agent.workspace
     given = json.loads((tmp_path / "config.json").read_text())
-    assert given["config"] == print_config(read_only)
+    assert given["config"] == print_config(
+        read_only, org=policy, agent_rules=rig.agents.rules("ana")
+    )
     assert given["mode"] == 0o600
     assert Path(given["path"]).parent == rig.agents.agent_dir("ana")
     assert removed(given["path"])
@@ -616,7 +749,7 @@ async def test_timed_out_print_routine_leaves_no_process(
 ) -> None:
     monkeypatch.setenv("FAKE_PRINT_MODE", "hang")
     routine = rig.routine(runner="print", timeout_s=1)
-    runner = make_print_runner(agents=rig.agents, command=fake_devin)
+    runner = make_print_runner(agents=rig.agents, org_policy=OrgPolicy, command=fake_devin)
     scheduler = rig.new_scheduler(print_runner=runner)
     rig.clock.advance(minutes=1)
     await scheduler.tick()
@@ -631,7 +764,7 @@ async def test_stop_kills_the_print_process_tree(
 ) -> None:
     monkeypatch.setenv("FAKE_PRINT_MODE", "hang")
     rig.routine(runner="print")
-    runner = make_print_runner(agents=rig.agents, command=fake_devin)
+    runner = make_print_runner(agents=rig.agents, org_policy=OrgPolicy, command=fake_devin)
     scheduler = rig.new_scheduler(print_runner=runner)
     rig.clock.advance(minutes=1)
     await scheduler.tick()
