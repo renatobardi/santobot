@@ -56,7 +56,8 @@ Rotina com execução pendente não empilha outra.
 - **Webhook local**: `POST /hooks/<id>` em `127.0.0.1`, com o cabeçalho `X-SantoBot-Hook-Token`
   (mostrado uma vez na criação; só o hash é guardado). Corpo de até 16 KiB; pedido com `Origin` é
   recusado. A porta muda a cada `serve`. Logo após um agente usar mouse/teclado responde `409` com
-  `Retry-After`.
+  `Retry-After`. No máximo um disparo a cada 30 s por rotina (`429`). Guarde o token fora da pasta
+  de trabalho de qualquer agente: quem o lê dispara a rotina.
 - **Depois de outra rotina** do mesmo agente (concluiu, falhou ou ambos); no máximo 3 disparos
   seguidos. Cancelamento não dispara.
 - **Mensagem em canal** do agente, com filtro de texto opcional. Mensagem de outro agente segue a

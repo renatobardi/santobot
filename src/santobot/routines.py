@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import sqlite3
@@ -63,6 +64,17 @@ _DEVIN_KINDS = frozenset(
 )
 
 _log = logging.getLogger(__name__)
+
+# Each webhook call starts its own chain, so this is what keeps a script from looping agents.
+WEBHOOK_INTERVAL_S = 30
+
+
+class TooSoon(Exception):
+    """A webhook called again before its interval is over; ``seconds`` is what remains."""
+
+    def __init__(self, seconds: int) -> None:
+        super().__init__(seconds)
+        self.seconds = seconds
 
 
 def _hash(token: str) -> str:
@@ -472,10 +484,17 @@ class Scheduler:
                 self._close(routine, run_id, "failed", error=reason)
 
     def fire_webhook(self, routine_id: int, token: str, body: str) -> bool | None:
-        """None if this token may not fire that routine; False if it is already running."""
+        """None if this token may not fire that routine; False if nothing new was started.
+
+        Raises ``TooSoon``, only to whoever has the token.
+        """
         routine = self._store.webhook(routine_id, token)
         if routine is None:
             return None
+        if routine.last_run_at is not None:
+            since = (self._now() - datetime.fromisoformat(routine.last_run_at)).total_seconds()
+            if 0 <= since < WEBHOOK_INTERVAL_S:  # a clock set back must not block for hours
+                raise TooSoon(math.ceil(WEBHOOK_INTERVAL_S - since))
         return self._fire_on_event(routine, "webhook", _untrusted("de um webhook", body))
 
     def handle_channel_post(

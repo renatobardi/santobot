@@ -792,6 +792,7 @@ async def test_a_webhook_routine_shows_its_token_once(site: Site, hx: bool) -> N
     token = shown_token(created.text)
     assert f"{site.origin}/hooks/{routine.id}" in created.text
     assert "não será mostrado de novo" in created.text
+    assert "fora da pasta de trabalho" in created.text
     assert "X-SantoBot-Hook-Token" in created.text
     for later in (
         await site.get("/routines"),

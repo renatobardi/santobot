@@ -57,6 +57,7 @@
     {% if hook %}
     <div class="notice warn" role="status">
       <p>Rotina criada. Copie agora: o token não será mostrado de novo. A porta muda cada vez que o SantoBot é aberto.</p>
+      <p>Guarde o token fora da pasta de trabalho de qualquer agente: quem o lê dispara a rotina (no máximo uma vez a cada 30 s).</p>
       <p>Endereço: <code>POST {{ hook.url }}</code></p>
       <p>Cabeçalho <code>X-SantoBot-Hook-Token</code>: <code id="hook-token">{{ hook.token }}</code></p>
     </div>

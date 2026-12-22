@@ -24,9 +24,11 @@ from santobot.permissions.rules import parse_rule
 from santobot.providers.base import ProviderError, ProviderTimeout
 from santobot.routines import (
     MAX_CHAIN,
+    WEBHOOK_INTERVAL_S,
     Routine,
     RoutineStore,
     Scheduler,
+    TooSoon,
     make_print_runner,
     print_config,
 )
@@ -843,6 +845,7 @@ async def test_a_disabled_webhook_does_not_fire(rig: Rig) -> None:
 async def test_a_webhook_does_not_pile_up(rig: Rig) -> None:
     routine, token = hook(rig)
     assert rig.scheduler.fire_webhook(routine.id, token, "1") is True
+    rig.clock.advance(seconds=30)
     assert rig.scheduler.fire_webhook(routine.id, token, "2") is False
     assert len(rig.enqueued) == 1
     assert rig.statuses(routine) == ["queued", "missed"]
@@ -872,6 +875,7 @@ async def test_a_webhook_needs_its_own_token(rig: Rig) -> None:
 async def test_a_webhook_fires_a_print_routine_with_the_body(rig: Rig) -> None:
     routine, token = hook(rig, runner="print")
     assert rig.scheduler.fire_webhook(routine.id, token, "payload") is True
+    rig.clock.advance(seconds=30)
     assert rig.scheduler.fire_webhook(routine.id, token, "again") is False
     await until(lambda: rig.printer.pending)
     [(ran, _)] = rig.printer.calls
@@ -1240,3 +1244,25 @@ async def test_an_editing_row_from_before_is_never_fired_by_an_event(
     [event] = rig.audit.list(kind="routine.skipped")
     assert event.payload["routine_id"] == routine.id
     assert "somente leitura" in event.payload["reason"]
+
+
+# --- how often a webhook may fire ---------------------------------------------
+
+
+async def test_a_webhook_fires_at_most_once_per_interval(rig: Rig) -> None:
+    assert WEBHOOK_INTERVAL_S == 30
+    routine, token = hook(rig)
+    assert rig.scheduler.fire_webhook(routine.id, token, "1") is True
+    rig.finish()  # nothing pending: only the interval holds it back now
+    for elapsed, retry_after in ((0, 30), (12, 18), (17, 1)):
+        rig.clock.advance(seconds=elapsed)
+        with pytest.raises(TooSoon) as refused:
+            rig.scheduler.fire_webhook(routine.id, token, "2")
+        assert refused.value.seconds == retry_after
+    assert len(rig.enqueued) == 1 and rig.statuses(routine) == ["done"]
+    assert rig.scheduler.fire_webhook(routine.id, "wrong", "") is None  # tells nothing
+    rig.clock.advance(seconds=1)  # 30 s after the accepted one; the refused ones do not count
+    assert rig.scheduler.fire_webhook(routine.id, token, "3") is True
+    other, other_token = hook(rig)
+    assert rig.scheduler.fire_webhook(other.id, other_token, "") is True
+    assert token not in json.dumps([e.payload for e in rig.audit.list(limit=1000)])

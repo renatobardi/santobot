@@ -12,6 +12,7 @@ from fastapi import APIRouter, Request
 from starlette.responses import PlainTextResponse, Response
 
 from santobot.core import Core
+from santobot.routines import TooSoon
 
 router = APIRouter(prefix="/hooks")
 
@@ -26,7 +27,11 @@ async def fire(request: Request, routine_id: str) -> Response:
     body = (await request.body()).decode("utf-8", "replace")
     token = request.headers.get(TOKEN_HEADER, "")
     number = int(routine_id) if _ID.fullmatch(routine_id) else 0  # no routine has id 0
-    fired = core.scheduler.fire_webhook(number, token, body)
+    try:
+        fired = core.scheduler.fire_webhook(number, token, body)
+    except TooSoon as exc:
+        headers = {"Retry-After": str(exc.seconds)}
+        return PlainTextResponse("Aguarde antes de disparar de novo.", 429, headers)
     if fired is None:
         return PlainTextResponse("Não encontrado.", 404)
     if not fired:

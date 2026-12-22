@@ -46,6 +46,14 @@ async def test_the_token_alone_fires_it(site: Site, ana: None) -> None:
     assert reply.status == 202
     (task,) = site.core.queue.list("ana")
     assert "push na main ç" in task.prompt and "\ufffd" in task.prompt
+    soon = await call(site, routine_id, token)
+    assert (soon.status, soon.headers["Retry-After"]) == (429, "30")
+    assert "text/plain" in soon.headers["Content-Type"]
+    wrong = await call(site, routine_id, "wrong")
+    assert shape(wrong) == shape(await call(site, 999, "wrong")) and wrong.status == 404
+    assert "Retry-After" not in wrong.headers
+    past = "2000-01-01T00:00:00+00:00"
+    site.core.db.execute("UPDATE routines SET last_run_at = ?", (past,))
     assert (await call(site, routine_id, token)).status == 409  # one pending at a time
     assert len(site.core.queue.list("ana")) == 1
 
@@ -136,3 +144,14 @@ async def test_a_webhook_waits_for_the_input_to_settle(
     assert "text/plain" in reply.headers["Content-Type"]
     assert shape(await call(site, 999, None)) == shape(reply)
     assert site.core.queue.list("ana") == []
+
+
+async def test_the_token_is_in_no_log_line(
+    site: Site, ana: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    routine_id, token = hook(site)
+    with caplog.at_level("DEBUG"):
+        for _ in range(2):
+            await call(site, routine_id, token, b"x")
+    assert token not in caplog.text
+    assert all(token not in log.read_text() for log in (site.core.home / "audit").iterdir())
