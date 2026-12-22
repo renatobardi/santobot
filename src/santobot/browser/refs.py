@@ -165,6 +165,7 @@ class References:
         self._allowed = allowed
         self._numbers = itertools.count(1)
         self._targets: dict[str, _Target] = {}
+        self._main: Any = None  # the session of the top page's process
         self._sessions: list[Any] = []  # one per out-of-process frame
 
     def clear(self) -> None:
@@ -187,6 +188,7 @@ class References:
         """Render the tree and replace the reference table with its elements."""
         self.clear()
         await self._detach()
+        self._main = cdp
         frames = await _frames(cdp)
         main = next(iter(frames))  # the root comes first
         selected = None if selector is None else await self._subtree(cdp, selector)
@@ -360,6 +362,38 @@ class References:
         target, element, _, _ = await self._resolve(ref)
         by = f"{{left: {left:d}, top: {top:d}, behavior: 'instant'}}"
         await self._call(target, element, f"function () {{ this.scrollBy({by}); }}")
+
+    async def box(self, ref: str) -> dict[str, float]:
+        """Where the element is in the top page's viewport, after scrolling it into view."""
+        target, _, _, _ = await self._resolve(ref)
+        try:
+            await target.cdp.send("DOM.scrollIntoViewIfNeeded", {"backendNodeId": target.node})
+            found = await target.cdp.send("DOM.getContentQuads", {"backendNodeId": target.node})
+            quad = found["quads"][0]
+            left, top = await self._offset(target.cdp)
+        except Exception as error:
+            raise RefError(f"element {ref} is not visible on the page") from error
+        xs, ys = quad[0::2], quad[1::2]
+        return {
+            "x": left + min(xs),
+            "y": top + min(ys),
+            "width": max(xs) - min(xs),
+            "height": max(ys) - min(ys),
+        }
+
+    async def _offset(self, cdp: Any) -> tuple[float, float]:
+        """Where the viewport of ``cdp``'s process sits in the top page's viewport."""
+        left = top = 0.0
+        while cdp is not self._main:  # out-of-process frames measure from their own corner
+            root = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]
+            for parent in (self._main, *self._sessions):
+                if parent is not cdp and root["parentId"] in await _frames(parent):
+                    break
+            owner = await parent.send("DOM.getFrameOwner", {"frameId": root["id"]})
+            node = {"backendNodeId": owner["backendNodeId"]}
+            content = (await parent.send("DOM.getBoxModel", node))["model"]["content"]
+            left, top, cdp = left + content[0], top + content[1], parent
+        return left, top
 
     async def click(self, ref: str) -> None:
         """A real mouse click on the middle of the element, if nothing is on top of it."""

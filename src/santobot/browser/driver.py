@@ -18,7 +18,7 @@ import contextlib
 import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
@@ -80,6 +80,12 @@ _HELD = (
 }"""
 )
 _MAX_HELD = 500
+# Where the document of an <iframe> starts, from the corner of its border box.
+_CONTENT_OFFSET = """frame => {
+  const style = getComputedStyle(frame);
+  return ['Left', 'Top'].map(side =>
+    parseFloat(style['border' + side + 'Width']) + parseFloat(style['padding' + side]));
+}"""
 
 
 class BrowserUnavailable(Exception):
@@ -103,6 +109,7 @@ class PageSnapshot:
     url: str
     title: str
     text: str
+    png: bytes = b""  # only filled by ``screenshot``
 
 
 @dataclass
@@ -146,6 +153,18 @@ def clean_text(text: str) -> str:
     lines = (" ".join(line.split()) for line in text.splitlines())
     text = "\n".join(line for line in lines if line)
     return text if len(text) <= _MAX_TEXT else text[:_MAX_TEXT] + "…[truncated]"
+
+
+def _overlap(box: Mapping[str, float] | None, area: Mapping[str, float]) -> dict[str, float] | None:
+    """The part of ``box`` inside ``area``, both as Playwright boxes; ``None`` if there is none."""
+    if box is None:
+        return None
+    x, y = max(box["x"], area["x"]), max(box["y"], area["y"])
+    width = min(box["x"] + box["width"], area["x"] + area["width"]) - x
+    height = min(box["y"] + box["height"], area["y"] + area["height"]) - y
+    if width <= 0 or height <= 0:
+        return None
+    return {"x": x, "y": y, "width": width, "height": height}
 
 
 async def _bounded(operation: Awaitable[_T]) -> _T:
@@ -367,6 +386,36 @@ class BrowserSession:
             await self._ensure_page()
             return await self._run(act, read=report)
 
+    async def screenshot(self, *, ref: str = "", selector: str = "") -> PageSnapshot:
+        """PNG of the visible area, or of the visible part of one element, in CSS pixels.
+
+        Refused if a frame outside the approved sites would be in the picture.
+        """
+        png = b""
+
+        async def read(page: Any) -> str:
+            nonlocal png
+            view = page.viewport_size
+            box: dict[str, float] | None = {"x": 0, "y": 0, **view}
+            if ref:
+                box = await _bounded(self._refs.box(ref))
+            elif selector:
+                element = await self._element(page, selector)
+                await element.scroll_into_view_if_needed()
+                box = await self._box(page, element)
+            area = _overlap(box, {"x": 0, "y": 0, **view})
+            if area is None:
+                raise BrowserError("the element is not visible on the page")
+            await self._check_picture(page, area)
+            png = await page.screenshot(clip=area, scale="css")
+            await self._check_picture(page, area)  # a frame may have arrived or moved meanwhile
+            return ""
+
+        async with self._lock:
+            await self._ensure_page()
+            snapshot = await self._run(None, read=read)
+        return replace(snapshot, png=png)
+
     async def close(self) -> None:
         async with self._lock:
             await self._shutdown()
@@ -484,6 +533,37 @@ class BrowserSession:
             script = "element => element.getRootNode().activeElement === element"
             if await _bounded(element.evaluate(script)):
                 raise BrowserError(f"the focus is in {_OUTSIDE}")
+
+    async def _check_picture(self, page: Any, area: dict[str, float]) -> None:
+        """Pixels of a frame outside the scope would be read as much as its text."""
+        for frame in page.frames:
+            if not self._outside(page, frame):
+                continue
+            element = await frame.frame_element()
+            shown = _overlap(await self._box(page, element), area)
+            if shown and shown["width"] > 1 and shown["height"] > 1:  # tracking pixels show nothing
+                raise BrowserError(f"the picture would include {_OUTSIDE}")
+
+    async def _box(self, page: Any, element: Any) -> dict[str, float] | None:
+        """``element.bounding_box()``, put right for elements in another process's frames.
+
+        Playwright leaves out the border and padding of each ``<iframe>`` whose document runs
+        in a process of its own.
+        """
+        box: dict[str, float] | None = await element.bounding_box()
+        frame = await element.owner_frame()
+        while box is not None and frame is not page.main_frame:
+            try:
+                session = await self._browser_context().new_cdp_session(frame)
+            except Exception:  # noqa: S110 - same process as its parent: already right
+                pass
+            else:
+                await session.detach()
+                owner = await frame.frame_element()
+                left, top = await _bounded(owner.evaluate(_CONTENT_OFFSET))
+                box = {**box, "x": box["x"] + left, "y": box["y"] + top}
+            frame = frame.parent_frame
+        return box
 
     def _outside(self, page: Any, frame: Any) -> bool:
         """Whether ``frame``, or one it sits in, is outside the approved sites."""

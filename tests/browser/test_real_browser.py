@@ -15,6 +15,7 @@ import pytest
 
 from santobot.browser.channels import detect_channel
 from santobot.browser.driver import BrowserError, BrowserSession, NavigationBlocked, url_host
+from santobot.computer.capture import png_size
 
 pytestmark = [
     pytest.mark.browser,
@@ -119,6 +120,40 @@ def site() -> Iterator[Site]:
                 " onclick=\"this.setAttribute('aria-checked',"
                 "this.getAttribute('aria-checked')!='true')\">fancy</div>"
                 "<p id=out></p><script>s.onchange=()=>out.textContent='chose '+s.value</script>"
+            )
+            pages["/shot"] = (
+                "<title>Shot</title><body style=margin:0>"
+                "<div id=box style=width:200px;height:100px;background:red>box</div>"
+                "<div style=height:2000px></div>"
+                "<div id=low style=width:300px;height:50px;background:blue>low</div>"
+                "<div id=tall style=width:100px;height:3000px;background:green>tall</div>"
+                f"<iframe src='{state.other('/inner?away')}' style=width:300px;height:100px>"
+                "</iframe>"
+            )
+            pages["/nest"] = (
+                "<title>Nest</title><body style=margin:0>"
+                "<iframe src=/nested style=width:600px;height:300px></iframe>"
+            )
+            pages["/nested"] = f"<iframe src='{state.other('/inner?away')}'></iframe>"
+            pages["/embed"] = (
+                "<title>Embed</title><body style=margin:0><div style=height:40px></div>"
+                f"<iframe src='{state.other('/colour')}' style='margin-left:30px;width:400px;"
+                "height:200px;border:7px solid;padding:11px'></iframe>"
+            )
+            pages["/colour"] = (
+                "<body style=margin:0><div style=height:25px></div>"
+                "<button style='margin-left:15px;width:120px;height:60px;background:#f0f'>Pink"
+                "</button>"
+            )
+            pages["/deep"] = (
+                "<title>Deep</title><body style=margin:0>"
+                "<div id=under style=position:absolute;left:0;top:200px;width:300px;height:100px>"
+                f"</div><iframe src='{state.other('/mid')}' style='position:relative;border:0;"
+                "width:600px;height:200px;padding-top:200px'></iframe>"
+            )
+            pages["/mid"] = (
+                "<body style=margin:0>"
+                "<iframe src=/private style=border:0;width:300px;height:100px></iframe>"
             )
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
@@ -709,3 +744,66 @@ async def test_fill_stays_out_of_frames_outside_the_scope(
     await session.goto(site.ok("/frames"))
     with pytest.raises(BrowserError, match="frame outside the approved sites"):
         await session.fill([{"selector": _in_frame(1, "input"), "text": "x"}])
+
+
+# --- screenshots ------------------------------------------------------------------------
+
+
+async def test_screenshot_of_the_visible_area_and_of_an_element(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/shot"))
+    whole = await session.screenshot()
+    assert whole.png.startswith(b"\x89PNG") and png_size(whole.png) == (1280, 720)
+    assert png_size((await session.screenshot(selector="#box")).png) == (200, 100)
+    assert png_size((await session.screenshot(selector="#low")).png) == (300, 50)  # scrolled to
+    assert png_size((await session.screenshot(selector="#tall")).png)[1] <= 720  # visible part
+    with pytest.raises(BrowserError):
+        await session.screenshot(selector="title")  # nothing to see
+
+
+async def test_screenshot_by_reference_matches_the_one_by_selector_across_processes(
+    site: Site, session: BrowserSession
+) -> None:
+    session.is_allowed = lambda url: True
+    await session.goto(site.ok("/embed"))
+    tree = (await session.accessibility_tree()).text
+    by_ref = (await session.screenshot(ref=_ref(tree, "button", "Pink"))).png
+    by_selector = (await session.screenshot(selector=_in_frame(0, "button"))).png
+    assert png_size(by_ref) == (120, 60)
+    assert by_ref == by_selector
+
+
+async def test_screenshot_never_holds_a_frame_outside_the_scope(
+    site: Site, session: BrowserSession
+) -> None:
+    session.is_allowed = lambda url: url_host(url) == "127.0.0.1"
+    outside = "frame outside the approved sites"
+    await session.goto(site.ok("/frames"))
+    with pytest.raises(BrowserError, match=outside):
+        await session.screenshot()
+    with pytest.raises(BrowserError, match=outside):
+        await session.screenshot(selector="body")
+    with pytest.raises(BrowserError, match=outside):
+        await session.screenshot(selector=_in_frame(1, "button"))
+    assert (await session.screenshot(selector="iframe >> nth=0")).png
+
+    await session.goto(site.ok("/nest"))  # a frame outside, inside one that is not
+    with pytest.raises(BrowserError, match=outside):
+        await session.screenshot()
+
+    await session.goto(site.ok("/shot"))  # the frame is far below the fold
+    assert (await session.screenshot()).png
+    await session.scroll("down", 5000)
+    with pytest.raises(BrowserError, match=outside):
+        await session.screenshot()
+
+
+async def test_screenshot_places_frames_nested_in_another_process_correctly(
+    site: Site, session: BrowserSession
+) -> None:
+    # The frame outside is 200px lower than it looks without its parent's padding.
+    session.is_allowed = lambda url: "/private" not in url
+    await session.goto(site.ok("/deep"))
+    with pytest.raises(BrowserError, match="frame outside the approved sites"):
+        await session.screenshot(selector="#under")
