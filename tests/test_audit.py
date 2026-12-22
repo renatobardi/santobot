@@ -144,3 +144,26 @@ def test_list_filters_and_tail(audit: Audit) -> None:
     assert audit.list(limit=2) == [a, b]
     assert audit.tail(limit=2) == [b, c]
     assert audit.tail(agent_id="a") == [a, c]
+
+
+async def test_transient_events_only_reach_the_bus(
+    db: Database, tmp_path: Path, clock: Clock
+) -> None:
+    bus = EventBus()
+    audit = Audit(db, tmp_path / "logs", bus, now=clock)
+    async with bus.subscribe() as sub:
+        audit.publish_transient(
+            "stream.message", agent_id="bob", task_id=7, payload={"text": f"oi {GH}"}
+        )
+        published = await asyncio.wait_for(anext(sub), 0.2)
+    assert published == {
+        "id": None, "ts": "2026-03-04T23:59:59+00:00", "agent_id": "bob", "session_id": None,
+        "task_id": 7, "kind": "stream.message", "payload": {"text": f"oi {REDACTED}"},
+    }  # fmt: skip
+    assert audit.list() == []
+    assert not (tmp_path / "logs").exists()
+
+
+def test_transient_without_a_bus_is_a_no_op(audit: Audit) -> None:
+    audit.publish_transient("stream.message", agent_id="bob", payload={"text": "oi"})
+    assert audit.list() == []

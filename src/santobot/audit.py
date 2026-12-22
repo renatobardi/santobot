@@ -86,8 +86,7 @@ class Audit:
         task_id: int | None = None,
         payload: Mapping[str, Any] | None = None,
     ) -> Event:
-        # Redact first, truncate second: a cut must never leave half a secret behind.
-        clean = _truncate(redact_obj(_jsonable(payload or {}), self._secrets))
+        clean = self._clean(payload or {})
         ts = to_iso(self._now())
         row_id = self._db.execute(
             "INSERT INTO events(ts, agent_id, session_id, task_id, kind, payload) "
@@ -100,6 +99,29 @@ class Audit:
             self._bus.publish(asdict(event))
         self._append(event)
         return event
+
+    def publish_transient(
+        self, kind: str, *, agent_id: str, task_id: int | None = None, payload: Mapping[str, Any]
+    ) -> None:
+        """Show something live without keeping it: bus only, no row and no log line."""
+        if self._bus is None:
+            return
+        self._bus.publish(
+            {
+                "id": None,
+                "ts": to_iso(self._now()),
+                "agent_id": agent_id,
+                "session_id": None,
+                "task_id": task_id,
+                "kind": kind,
+                "payload": self._clean(payload),
+            }
+        )
+
+    def _clean(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        # Redact first, truncate second: a cut must never leave half a secret behind.
+        clean: dict[str, Any] = _truncate(redact_obj(_jsonable(payload), self._secrets))
+        return clean
 
     def _append(self, event: Event) -> None:
         ensure_private_dir(self._log_dir)
