@@ -41,7 +41,7 @@ CREATE TABLE work_items (
     channel_id     INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
     title          TEXT NOT NULL,
     body           TEXT NOT NULL DEFAULT '',
-    owner_agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+    owner_agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     status         TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done')),
     created_by     TEXT NOT NULL,
     created_at     TEXT NOT NULL,
