@@ -1,4 +1,5 @@
 <!doctype html>
+{% import "_macros.html" as ui %}
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8">
@@ -11,18 +12,18 @@
   <script src="/static/vendor/htmx.min.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
-<body>
+<body{% block body_class %}{% endblock %}>
 {% block body %}
   <a class="skip" href="#conteudo">Pular para o conteúdo</a>
   <header class="side">
-    <a class="brand" href="/">SantoBot</a>
+    <a class="brand" href="/">{{ ui.sakura() }}<span>SantoBot</span></a>
     <nav aria-label="Principal">
       <ul>
       {% set here = request.url.path %}
-      {% for url, label in [("/", "Agentes"), ("/approvals", "Aprovações"), ("/routines", "Routines"), ("/channels", "Canais"), ("/audit", "Auditoria"), ("/doctor", "Diagnóstico")] %}
+      {% for url, label, glyph in [("/", "Agentes", "bot"), ("/approvals", "Aprovações", "circle-check"), ("/routines", "Routines", "clock"), ("/channels", "Canais", "hash"), ("/audit", "Auditoria", "list"), ("/doctor", "Diagnóstico", "activity")] %}
         {% set current = here == url or (url != "/" and here.startswith(url)) or (url == "/" and here.startswith("/agents")) %}
         <li>
-          <a href="{{ url }}"{% if current %} aria-current="page"{% endif %}>{{ label }}
+          <a href="{{ url }}"{% if current %} aria-current="page"{% endif %}>{{ ui.icon(glyph) }}<span>{{ label }}</span>
           {%- if url == "/approvals" %}
 
             {% include "_badge.html" %}

@@ -19,7 +19,7 @@
       {% endif %}
       {% if item.status == "open" %}
       <details class="row-foot" id="agir-{{ item.id }}">
-        <summary>Delegar ou concluir</summary>
+        {{ ui.summary("Delegar ou concluir") }}
         {% if members | reject("equalto", item.owner_agent_id) | list %}
         <form class="inline" {{ ui.posts("/work-items/" ~ item.id ~ "/delegate", "tarefas") }}>
           <label>Para

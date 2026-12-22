@@ -1,4 +1,5 @@
 <!doctype html>
+{% import "_macros.html" as ui %}
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8">
@@ -9,6 +10,7 @@
 </head>
 <body class="standalone">
   <main class="card">
+    <p class="brand">{{ ui.sakura() }}<span>SantoBot</span></p>
     <h1>Acesso restrito</h1>
     <p>Abra o SantoBot pelo link mostrado no terminal em que ele foi iniciado.</p>
     <p class="muted">O link vale uma única vez e só para o navegador que o abriu primeiro. Para receber outro, encerre o SantoBot no terminal e inicie de novo.</p>

@@ -1,9 +1,7 @@
 {% extends "base.html" %}
+{% import "_macros.html" as ui %}
 {% block title %}Routines{% endblock %}
 {% block content %}
-<header class="page-head">
-  <h1>Routines</h1>
-  <p class="muted">Routines só rodam com o SantoBot aberto. O que venceu com ele fechado fica marcado como perdido.</p>
-</header>
+{% call ui.page_head("Routines") %}Routines só rodam com o SantoBot aberto. O que venceu com ele fechado fica marcado como perdido.{% endcall %}
 {% include "_routines.html" %}
 {% endblock %}

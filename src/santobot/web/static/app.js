@@ -252,6 +252,25 @@ document.addEventListener("change", (event) => {
   }
 });
 
+// Every send shows on the button that made it, and is not made twice while it is on its way.
+const busyButtons = (root) => root.querySelectorAll("button[data-busy]");
+
+document.addEventListener("submit", (event) => {
+  const form = event.target;
+  if (busyButtons(form).length) {
+    event.preventDefault();
+    event.stopImmediatePropagation(); // before htmx, which listens on the form itself
+    return;
+  }
+  (event.submitter ?? form.querySelector("button"))?.setAttribute("data-busy", "");
+}, true);
+
+const rest = (root) => busyButtons(root).forEach((button) => button.removeAttribute("data-busy"));
+
+// A form that is still there after the answer (a refusal, an error) can be sent again.
+document.addEventListener("htmx:afterRequest", (event) => rest(event.target));
+window.addEventListener("pageshow", () => rest(document));
+
 document.addEventListener("htmx:beforeRequest", () => notice().replaceChildren());
 
 document.addEventListener("htmx:responseError", (event) => {
@@ -289,6 +308,7 @@ async function start() {
   const page = parse(text);
   title = page.title;
   document.title = title;
+  document.body.className = page.body.className; // the loading page has a layout of its own
   document.body.replaceChildren(...page.body.childNodes);
   htmx.process(document.body);
   const conversation = document.getElementById("historico");

@@ -1,6 +1,6 @@
 {# Attributes of a form that replaces the element `target`, and still posts without HTMX. #}
 {% macro posts(url, target) -%}
-method="post" action="{{ url }}" hx-post="{{ url }}" hx-target="#{{ target }}" hx-swap="outerHTML" hx-disabled-elt="find button"
+method="post" action="{{ url }}" hx-post="{{ url }}" hx-target="#{{ target }}" hx-swap="outerHTML"
 {%- endmacro %}
 
 {# An element that app.js fetches again from `url` when one of `kinds` happens. #}
@@ -23,3 +23,26 @@ data-from="{{ url }}" data-refresh="{{ kinds }}"{% if agent %} data-agent="{{ ag
 <option value="{{ value }}"{% if value == selected %} selected{% endif %}>{{ label }}</option>
 {% endfor %}
 {% endmacro %}
+
+{# A Lucide icon from the vendored sprite; decorative, so always next to its text. #}
+{% macro icon(name) -%}
+<svg class="icon" aria-hidden="true" focusable="false"><use href="/static/vendor/lucide.svg#{{ name }}"></use></svg>
+{%- endmacro %}
+
+{# The sakura of the Kubo DS (components/brand/Logo.jsx); its colours come from the stylesheet. #}
+{% macro sakura() -%}
+<svg class="sakura" viewBox="0 0 100 100" aria-hidden="true" focusable="false"><path d="M50,50 C38,43 33,27 39,15 C42,8 47,10 50,17 C53,10 58,8 61,15 C67,27 62,43 50,50 Z" transform="rotate(0 50 50)"/><path d="M50,50 C38,43 33,27 39,15 C42,8 47,10 50,17 C53,10 58,8 61,15 C67,27 62,43 50,50 Z" transform="rotate(72 50 50)"/><path d="M50,50 C38,43 33,27 39,15 C42,8 47,10 50,17 C53,10 58,8 61,15 C67,27 62,43 50,50 Z" transform="rotate(144 50 50)"/><path d="M50,50 C38,43 33,27 39,15 C42,8 47,10 50,17 C53,10 58,8 61,15 C67,27 62,43 50,50 Z" transform="rotate(216 50 50)"/><path d="M50,50 C38,43 33,27 39,15 C42,8 47,10 50,17 C53,10 58,8 61,15 C67,27 62,43 50,50 Z" transform="rotate(288 50 50)"/><line x1="50" y1="50" x2="50" y2="34" transform="rotate(36 50 50)"/><line x1="50" y1="50" x2="50" y2="34" transform="rotate(108 50 50)"/><line x1="50" y1="50" x2="50" y2="34" transform="rotate(180 50 50)"/><line x1="50" y1="50" x2="50" y2="34" transform="rotate(252 50 50)"/><line x1="50" y1="50" x2="50" y2="34" transform="rotate(324 50 50)"/><circle cx="50" cy="33" r="3" transform="rotate(36 50 50)"/><circle cx="50" cy="33" r="3" transform="rotate(108 50 50)"/><circle cx="50" cy="33" r="3" transform="rotate(180 50 50)"/><circle cx="50" cy="33" r="3" transform="rotate(252 50 50)"/><circle cx="50" cy="33" r="3" transform="rotate(324 50 50)"/><circle cx="50" cy="50" r="5.4"/></svg>
+{%- endmacro %}
+
+{# The same header on every page; the caller's body is the supporting line. #}
+{% macro page_head(title) %}
+<header class="page-head">
+  <h1>{{ title }}</h1>
+  {% if caller is defined %}<p class="muted">{{ caller() }}</p>{% endif %}
+</header>
+{% endmacro %}
+
+{# The summary of a <details>, with the arrow that turns when it opens. #}
+{% macro summary(label) -%}
+<summary>{{ icon("chevron-right") }}{{ label }}</summary>
+{%- endmacro %}

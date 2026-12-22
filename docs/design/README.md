@@ -48,10 +48,36 @@ Inter Variable servida daqui (`static/vendor/InterVariable.woff2`, cópia de
 `kubo/docs/design/v3/fonts/`, OFL-1.1), sem pedido externo. Corpo em 14 px; h1 20 px/600,
 h2 16 px/500, h3 14 px/600, com `letter-spacing: -0.025em`; meta e dicas em 12 px.
 
+## Componentes
+
+Sem build de frontend: as receitas do DS (`kubo-design-system.md` §3 e `v3/components/`) são
+classes escritas à mão em `static/app.css`. Os templates não carregam estilo nenhum (a CSP é
+`default-src 'self'` e um teste proíbe `style=`).
+
+| Componente | Receita aplicada |
+|---|---|
+| Botão | pílula `--radius-4xl`, 36 px (`.sm` 32 px nas linhas), 14 px/500, afunda 1 px, `disabled` a 50% |
+| `button.primary` | `--primary` / `--primary-foreground`, hover a 80% |
+| Botão sem classe | variante *outline*: `--border`, fundo `--input` a 30% |
+| `button.danger` | tingido: `--destructive` a 10% (20% no escuro), hover +10% |
+| Campo, select | pílula, borda `--input`, fundo transparente; textarea em `--radius-2xl` |
+| Card | `--radius-2xl`, anel de 1 px em `--foreground` a 10%, sem borda nem sombra |
+| Tag e contador | pílula 12 px/500; variantes secondary, destrutiva tingida, `--status-*` |
+| Aviso | `--radius-xl`, tingido por variante |
+| Foco | anel de 3 px em `--ring` a 50%, igual em todo controle |
+| Progresso | `data-busy` no botão que enviou: rótulo some, spinner na cor do rótulo, opacidade 0,7; o segundo envio é engolido. Um ouvinte de `submit` em `app.js` cobre todo formulário. Com `prefers-reduced-motion` o giro desacelera, não some |
+| Ícones | Lucide (ISC), num sprite em `static/vendor/lucide.svg`; sempre decorativos, ao lado do texto |
+| Cabeçalho de página | macro `page_head` em `_macros.html`: h1, linha de apoio, separador |
+| Composer | padrão `ChatInput`: textarea e botão redondo no mesmo contêiner, dica em 12 px |
+
 ## Desvios do DS
 
 | Desvio | Motivo |
 |---|---|
 | `--destructive-foreground` e `--destructive-tint`, tokens novos | O texto `--destructive` sobre o próprio tom a 10% fica em 4,0:1 no claro e 4,5:1 no escuro sobre card: abaixo do AA. O fundo continua sendo o `--destructive` do DS; só o texto é mais escuro (mais claro no tema escuro). |
 | Mono pela pilha do sistema | O DS não define fonte mono. |
+| Sem bottom tab bar abaixo de 48 rem | São 6 destinos e o uso é em desktop local; a navegação vai para o topo, em linha. |
+| Sem sidebar colapsável e sem breadcrumb | Não há hierarquia que peça. |
+| Composer sem botão de anexo; dica em 12 px, não 10 px | Não há anexos; 10 px fica abaixo do mínimo legível adotado aqui. |
+| Meta da mensagem fora da bolha | `--muted-foreground` sobre `--muted` dá 4,4:1, abaixo do AA; sobre o card dá 4,8:1. |
 | Tema pelo sistema, sem classe `.dark` nem botão | A CSP proíbe script inline; a classe só entraria depois do `app.js` e a tela piscaria clara a cada navegação. |

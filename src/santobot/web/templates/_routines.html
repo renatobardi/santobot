@@ -9,16 +9,16 @@
         <span class="tag{% if routine.enabled %} live{% endif %}">{{ "Ativa" if routine.enabled else "Desativada" }}</span>
         <span class="row-side">
           <form {{ ui.posts("/routines/" ~ routine.id ~ ("/disable" if routine.enabled else "/enable"), "routines") }}>
-            <button aria-label="{{ "Desativar" if routine.enabled else "Ativar" }} {{ routine.name }}">{{ "Desativar" if routine.enabled else "Ativar" }}</button>
+            <button class="sm" aria-label="{{ "Desativar" if routine.enabled else "Ativar" }} {{ routine.name }}">{{ "Desativar" if routine.enabled else "Ativar" }}</button>
           </form>
           <form {{ ui.posts("/routines/" ~ routine.id ~ "/delete", "routines") }}>
-            <button class="danger" aria-label="Excluir {{ routine.name }}">Excluir</button>
+            <button class="danger sm" aria-label="Excluir {{ routine.name }}">Excluir</button>
           </form>
         </span>
         <span class="row-foot muted">{{ SCHEDULES[routine.schedule_kind] }} <code>{{ routine.schedule_expr }}</code> · {{ RUNNERS[routine.runner] }}
           {%- if routine.runner == "print" %} · {{ "somente leitura" if routine.read_only else "pode editar a pasta" }}{% endif %} · próxima: {% if routine.next_run_at %}{{ ui.when(routine.next_run_at) }}{% else %}nenhuma{% endif %}</span>
         <details class="row-foot" id="historico-routine-{{ routine.id }}">
-          <summary>Prompt e últimas execuções</summary>
+          {{ ui.summary("Prompt e últimas execuções") }}
           <p class="text">{{ routine.prompt }}</p>
           {% if runs %}
           <table>

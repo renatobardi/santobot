@@ -31,7 +31,7 @@
               <p class="notice warn">Conteúdo ocultado pela redação — revise antes de aprovar. Aqui aparece o pedido completo; os registros guardam só a versão ocultada.</p>
               {% endif %}
               <details id="detalhe-pedido-{{ approval.id }}">
-                <summary>Detalhes</summary>
+                {{ ui.summary("Detalhes") }}
                 <pre>{{ shown.detail | pretty | reveal }}</pre>
               </details>
             </td>
@@ -44,7 +44,7 @@
         </tbody>
       </table>
       <div class="actions">
-        <button name="decision" value="reject">Rejeitar selecionadas</button>
+        <button name="decision" value="reject" class="danger">Rejeitar selecionadas</button>
         <button name="decision" value="approve" class="primary">Aprovar selecionadas</button>
       </div>
     </form>

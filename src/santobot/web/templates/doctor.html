@@ -1,10 +1,8 @@
 {% extends "base.html" %}
+{% import "_macros.html" as ui %}
 {% block title %}Diagnóstico{% endblock %}
 {% block content %}
-<header class="page-head">
-  <h1>Diagnóstico</h1>
-  <p class="muted">O que o SantoBot precisa nesta máquina, verificado agora.</p>
-</header>
+{% call ui.page_head("Diagnóstico") %}O que o SantoBot precisa nesta máquina, verificado agora.{% endcall %}
 <section class="card" aria-label="Resultados">
   <table>
     <thead><tr><th scope="col">Situação</th><th scope="col">Verificação</th><th scope="col">Detalhe</th></tr></thead>

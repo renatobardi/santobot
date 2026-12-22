@@ -2,10 +2,7 @@
 {% import "_macros.html" as ui %}
 {% block title %}Auditoria{% endblock %}
 {% block content %}
-<header class="page-head">
-  <h1>Auditoria</h1>
-  <p class="muted">Tudo o que os agentes fizeram, com segredos ocultados. O registro completo fica em <code>{{ folder }}</code>, um arquivo JSONL por dia.</p>
-</header>
+{% call ui.page_head("Auditoria") %}Tudo o que os agentes fizeram, com segredos ocultados. O registro completo fica em <code>{{ folder }}</code>, um arquivo JSONL por dia.{% endcall %}
 <section class="card" aria-label="Filtros">
   <form class="inline" method="get" action="/audit">
     <label>Agente
@@ -29,7 +26,7 @@
         <td class="muted">{{ ui.when(event.ts) }}</td>
         <td>{{ names.get(event.agent_id, event.agent_id or "—") }}</td>
         <td class="kind">{{ event.kind }}</td>
-        <td>{% if event.payload %}<details><summary>Ver dados</summary><pre>{{ event.payload | pretty }}</pre></details>{% else %}—{% endif %}</td>
+        <td>{% if event.payload %}<details>{{ ui.summary("Ver dados") }}<pre>{{ event.payload | pretty }}</pre></details>{% else %}—{% endif %}</td>
       </tr>
     {% endfor %}
     </tbody>
