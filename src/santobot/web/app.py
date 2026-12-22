@@ -9,7 +9,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
-from starlette.responses import Response
+from starlette.responses import FileResponse, Response
 from starlette.staticfiles import StaticFiles
 
 from santobot.core import Core
@@ -17,7 +17,10 @@ from santobot.web import routes_bridge, routes_ui
 from santobot.web.auth import Guard, Keys
 from santobot.web.quiet import wait_for_quiet
 
-_MESSAGES = {404: "Página não encontrada.", 405: "Método não permitido."}
+_MESSAGES = {
+    404: "Página não encontrada.",
+    405: "Esta ação não é aceita aqui. Volte e tente de novo.",
+}
 
 
 def create_app(core: Core, *, keys: Keys, port: int) -> FastAPI:
@@ -36,7 +39,12 @@ def create_app(core: Core, *, keys: Keys, port: int) -> FastAPI:
     app.state.closing = asyncio.Event()  # set when the server starts to shut down
     app.include_router(routes_ui.router)
     app.include_router(routes_bridge.router)
-    app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"))
+    static = Path(__file__).parent / "static"
+    app.mount("/static", StaticFiles(directory=static))
+    # The plain-text answers of the guard name no icon, so the browser asks for this one.
+    app.add_api_route(
+        "/favicon.ico", lambda: FileResponse(static / "favicon.svg", media_type="image/svg+xml")
+    )
     app.add_exception_handler(HTTPException, _http_error)
     app.add_exception_handler(RequestValidationError, _invalid_input)
     app.add_middleware(
@@ -55,7 +63,9 @@ async def _http_error(request: Request, exc: Exception) -> Response:
     if isinstance(exc, routes_ui.NotFound | routes_ui.Busy):
         message = exc.detail
     else:  # the framework's own, in English
-        message = _MESSAGES.get(exc.status_code, "Não foi possível atender à requisição.")
+        message = _MESSAGES.get(
+            exc.status_code, "Não foi possível atender ao pedido. Volte e tente de novo."
+        )
     return routes_ui.error_page(request, exc.status_code, message)
 
 

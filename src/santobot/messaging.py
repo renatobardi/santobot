@@ -200,11 +200,11 @@ class Messaging:
         if asked is None:
             return
         if task.status != "done":
-            body = f"[sem resposta: tarefa {task.status}]"
+            body = f"[sem resposta: pedido {task.status}]"
         elif task.result and task.result.strip():
             body = redact(task.result)[:_MAX_BODY]
         else:
-            body = "[tarefa concluída sem texto]"
+            body = "[pedido concluído sem texto]"
         message = self._insert_message(
             asked["to_agent"], asked["from_agent"], body, asked["depth"], reply_to=asked["id"]
         )
@@ -247,7 +247,7 @@ class Messaging:
             elif task.source.startswith("channel:"):
                 wake = self._wake_event(task.id)
                 if wake is None:
-                    reason = "não foi possível confirmar quem pediu esta tarefa"
+                    reason = "não foi possível confirmar quem fez este pedido"
                 elif wake["by"] != _HUMAN:
                     sender = wake["by"]
         if sender is not None:
@@ -447,7 +447,7 @@ class Messaging:
         if _MODE_RANK[theirs] > _MODE_RANK[mine]:
             if theirs in ("full", "full_sandbox"):
                 return (
-                    f"{target_id} está em modo full e só aceita tarefas de agentes em modo full "
+                    f"{target_id} está em modo total e só aceita pedidos de agentes em modo total "
                     "ou do usuário"
                 )
             return f"{target_id} está em um modo de permissão mais amplo que o de {sender_id}"
@@ -464,7 +464,9 @@ class Messaging:
         if mine == "full" and not restrictions:  # it already does anything without asking
             return None
         if not same_workspace and self._holds_workspace(target, theirs):
-            return f"{target_id} tem acesso a um workspace que {sender_id} não pode acessar"
+            return (
+                f"{target_id} tem acesso a uma pasta de trabalho que {sender_id} não pode acessar"
+            )
         if mine == "full":
             return None
         if mine == "full_sandbox" and theirs != "full_sandbox":

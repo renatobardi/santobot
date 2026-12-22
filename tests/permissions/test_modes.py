@@ -18,10 +18,10 @@ M = PermissionMode
 def test_labels() -> None:
     assert [MODE_LABELS_PT[m] for m in M] == [
         "Perguntar",
-        "Editar livre",
-        "Smart",
-        "Full (perigoso)",
-        "Full em sandbox",
+        "Edição livre",
+        "Automático",
+        "Total (perigoso)",
+        "Total em sandbox",
     ]
 
 

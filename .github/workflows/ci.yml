@@ -59,3 +59,5 @@ jobs:
           python -m pip install ".[browser,computer]" pip-licenses
           pip-licenses -s --from=mixed --format=json > licenses.json
           python scripts/check_licenses.py licenses.json --ignore santobot --ignore setuptools
+      # Fonts and icons copied into the package: each with its license beside it.
+      - run: python scripts/check_licenses.py --assets src/santobot/web/static/vendor

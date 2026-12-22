@@ -11,7 +11,7 @@
         <li>
           <a class="row-main" href="/agents/{{ member }}">{{ names[member] }}</a>
           <form class="row-side" {{ ui.posts(base ~ "/members/" ~ member ~ "/remove", "canal") }}>
-            <button aria-label="Remover {{ names[member] }} do canal">Remover</button>
+            <button class="sm" aria-label="Remover {{ names[member] }} do canal">Remover</button>
           </form>
         </li>
       {% endfor %}

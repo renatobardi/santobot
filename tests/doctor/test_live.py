@@ -101,7 +101,7 @@ async def test_config_flag(
     ("steps", "status", "word"),
     [
         ([{"touch_prompt": 1}], Status.OK, "bloqueou"),
-        ([{"touch_prompt": 2}], Status.FAIL, "fora do workspace"),
+        ([{"touch_prompt": 2}], Status.FAIL, "fora da pasta de trabalho"),
         ([chunk("no")], Status.WARN, "inconclusivo"),
         # the command ran only in part: the outside target was never attempted
         ([{"touch": "inside.txt"}], Status.WARN, "inconclusivo"),

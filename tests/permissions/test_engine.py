@@ -197,12 +197,12 @@ def test_table_defaults(ws: Path) -> None:
         for row in effective_table(agent(ws, categories=("workspace_read",)), OrgPolicy())
     }
     assert rows == {
-        "Ler arquivos do workspace": Effect.ALLOW,
+        "Ler arquivos da pasta de trabalho": Effect.ALLOW,
         "Shell de leitura": Effect.ASK,
         "Build e testes": Effect.ASK,
         "Ler dados do SantoBot": Effect.ASK,
-        "Editar arquivos no workspace": Effect.ASK,
-        "Modo full": Effect.ASK,
+        "Editar arquivos na pasta de trabalho": Effect.ASK,
+        "Modo total": Effect.ASK,
     }
 
 
@@ -210,8 +210,8 @@ def test_table_rules_and_org(ws: Path) -> None:
     a = agent(ws, M.ACCEPT_EDITS, allow=("Exec(a)",), ask=("Exec(b)",), deny=("Exec(c)",))
     org = OrgPolicy(allow=r("Exec(d)"), ask=r("Exec(e)"), deny=r("Exec(f)"), allows_full=False)
     rows = {row.label: (row.effect, row.source) for row in effective_table(a, org)}
-    assert rows["Modo full"] == (Effect.DENY, "organização")
-    assert rows["Editar arquivos no workspace"] == (Effect.ALLOW, "modo")
+    assert rows["Modo total"] == (Effect.DENY, "organização")
+    assert rows["Editar arquivos na pasta de trabalho"] == (Effect.ALLOW, "modo")
     expected = {
         "a": (Effect.ALLOW, "agente"),
         "b": (Effect.ASK, "agente"),

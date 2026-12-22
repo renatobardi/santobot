@@ -3,39 +3,40 @@
 {% set kind = event.kind %}
 <li id="evento-{{ event.id }}">
 {% if kind == "turn.started" %}
-  <div class="bubble user">
+  <div class="message user">
     <p class="meta">{{ p.source | source }} · {{ ui.when(event.ts) }}</p>
-    <p class="text">{{ p.prompt }}</p>
+    <div class="bubble"><p class="text">{{ p.prompt }}</p></div>
   </div>
 {% elif kind == "agent.message" %}
-  <div class="bubble agent">
-    <p class="meta">agente · {{ ui.when(event.ts) }}</p>
-    <p class="text">{{ p.text }}</p>
+  <div class="message agent">
+    <p class="meta">{{ agent.name if agent else "agente" }} · {{ ui.when(event.ts) }}</p>
+    <div class="bubble"><p class="text">{{ p.text }}</p></div>
   </div>
 {% elif kind == "tool.call" %}
   <details id="detalhe-{{ event.id }}" class="tool">
-    <summary>Ferramenta: {{ p.title or p.command or p.tool_kind or "sem nome" }}</summary>
+    {% set name = p.title or p.command or p.tool_kind %}
+    {{ ui.summary("Ferramenta: " ~ name if name else "Ferramenta sem nome") }}
     <pre>{{ p.command or p.path or "" }}
 {{ p.raw_input | pretty }}</pre>
   </details>
 {% elif kind == "tool.result" %}
   <details id="detalhe-{{ event.id }}" class="tool">
-    <summary>Resultado: {{ "falhou" if p.status == "failed" else "concluído" }}</summary>
+    {{ ui.summary("Falhou" if p.status == "failed" else "Concluído") }}
     <pre>{{ p.output or "(sem saída)" }}</pre>
   </details>
 {% elif kind == "approval.requested" %}
-  <p class="note warn">Aguardando sua aprovação: <span class="text">{{ p.title | reveal }}</span> <a href="/approvals">Ver aprovações</a></p>
+  <p class="note warn"><span>Aguardando sua aprovação: <span class="text">{{ p.title | reveal }}</span> <a href="/approvals">Ver aprovações</a></span></p>
 {% elif kind.startswith("approval.") %}
-  <p class="note">{{ {"approval.approved": "Aprovado", "approval.rejected": "Rejeitado", "approval.expired": "Expirou sem resposta"}[kind] }}: <span class="text">{{ p.title | reveal }}</span></p>
+  <p class="note{{ {"approval.approved": " ok", "approval.rejected": " error"}.get(kind, "") }}"><span>{{ {"approval.approved": "Aprovado", "approval.rejected": "Rejeitado", "approval.expired": "Expirou sem resposta"}[kind] }}: <span class="text">{{ p.title | reveal }}</span></span></p>
 {% elif kind in ("permission.allowed", "permission.denied") %}
-  <p class="note{% if kind == "permission.denied" %} error{% endif %}">{{ "Permitido" if kind == "permission.allowed" else "Bloqueado" }}: <code>{{ p.command or p.path or p.url or p.rule or p.tool }}</code> — {{ p.reason }}</p>
+  <p class="note {{ "error" if kind == "permission.denied" else "ok" }}"><span>{{ "Permitido" if kind == "permission.allowed" else "Bloqueado" }}: <code>{{ p.command or p.path or p.url or p.rule or p.tool }}</code> — {{ p.reason }}</span></p>
 {% elif kind in ("gate.allowed", "gate.denied") %}
-  <p class="note{% if kind == "gate.denied" %} error{% endif %}">{{ "Permitido" if kind == "gate.allowed" else "Bloqueado" }}: <span class="text">{{ p.title | reveal }}</span>{% if kind == "gate.denied" %} — {{ p.reason }}{% endif %}</p>
+  <p class="note {{ "error" if kind == "gate.denied" else "ok" }}"><span>{{ "Permitido" if kind == "gate.allowed" else "Bloqueado" }}: <span class="text">{{ p.title | reveal }}</span>{% if kind == "gate.denied" %} — {{ p.reason }}{% endif %}</span></p>
 {% elif kind in ("fs.read", "fs.write") %}
-  <p class="note{% if not p.allowed %} error{% endif %}">{{ "Leitura" if kind == "fs.read" else "Gravação" }}{% if not p.allowed %} bloqueada{% endif %}: <code>{{ p.path }}</code></p>
+  <p class="note{% if not p.allowed %} error{% endif %}"><span>{{ "Leitura" if kind == "fs.read" else "Gravação" }}{% if not p.allowed %} bloqueada{% endif %}: <code>{{ p.path }}</code></span></p>
 {% elif kind == "turn.finished" %}
-  <p class="note">{{ "Resposta cancelada." if p.stop_reason == "cancelled" else "O agente parou antes do fim: " ~ p.stop_reason }}</p>
+  <p class="note"><span>{{ "Resposta cancelada." if p.stop_reason == "cancelled" else "O agente parou antes do fim: " ~ p.stop_reason }}</span></p>
 {% else %}
-  <p class="note error">{{ {"turn.failed": "A resposta falhou", "provider.crashed": "O Devin caiu", "policy.error": "Política da organização ilegível"}[kind] }}: {{ p.error }}</p>
+  <p class="note error"><span>{{ {"turn.failed": "A resposta falhou", "provider.crashed": "O Devin parou de funcionar", "policy.error": "Política da organização ilegível"}[kind] }}: {{ p.error }}</span></p>
 {% endif %}
 </li>

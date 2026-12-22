@@ -3,7 +3,7 @@
 <section id="memoria" class="card" aria-labelledby="titulo-memoria">
   <h2 id="titulo-memoria">Memória</h2>
   <form class="inline" role="search" method="get" action="{{ base }}" hx-get="{{ base }}" hx-target="#memoria" hx-swap="outerHTML">
-    <label class="grow">Buscar
+    <label class="grow">Buscar na memória
       <input type="search" name="q" value="{{ q }}" autocomplete="off">
     </label>
     <button>Buscar</button>
@@ -15,7 +15,7 @@
       <span class="row-main text">{{ memory.content }}</span>
       <span class="row-foot muted">{{ ui.when(memory.created_at) }}{% for tag in memory.tags %} <span class="tag">{{ tag }}</span>{% endfor %}</span>
       <form class="row-side" {{ ui.posts(base ~ "/" ~ memory.id ~ "/delete", "memoria") }}>
-        <button aria-label="Esquecer a memória {{ memory.id }}">Esquecer</button>
+        <button class="sm" aria-label="Esquecer a memória {{ memory.id }}">Esquecer</button>
       </form>
     </li>
   {% endfor %}

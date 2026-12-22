@@ -18,10 +18,10 @@ class PermissionMode(StrEnum):
 
 MODE_LABELS_PT: dict[PermissionMode, str] = {
     PermissionMode.ASK: "Perguntar",
-    PermissionMode.ACCEPT_EDITS: "Editar livre",
-    PermissionMode.SMART: "Smart",
-    PermissionMode.FULL: "Full (perigoso)",
-    PermissionMode.FULL_SANDBOX: "Full em sandbox",
+    PermissionMode.ACCEPT_EDITS: "Edição livre",
+    PermissionMode.SMART: "Automático",
+    PermissionMode.FULL: "Total (perigoso)",
+    PermissionMode.FULL_SANDBOX: "Total em sandbox",
 }
 
 # Devin has no stricter interactive mode than accept-edits (its "ask" only answers questions);
@@ -66,7 +66,7 @@ def resolve_mode(
     full = requested in (PermissionMode.FULL, PermissionMode.FULL_SANDBOX)
     reason = None
     if full and not org_allows_full:
-        reason = "A política da organização não libera o modo full."
+        reason = "A política da organização não libera o modo total."
     elif requested is not PermissionMode.ASK and acp_mode_id(requested) not in available_acp_modes:
         reason = f"O Devin não oferece o modo necessário para {MODE_LABELS_PT[requested]}."
     elif needs_sandbox(requested) and not sandbox_available:

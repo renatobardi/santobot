@@ -1,9 +1,7 @@
 {% extends "base.html" %}
+{% import "_macros.html" as ui %}
 {% block title %}Agentes{% endblock %}
 {% block content %}
-<header class="page-head">
-  <h1>Agentes</h1>
-  <p class="muted">Cada agente tem sua pasta, sua fila, sua memória e suas permissões.</p>
-</header>
+{% call ui.page_head("Agentes") %}Cada agente tem sua pasta, sua fila, sua memória e suas permissões.{% endcall %}
 {% include "_agents.html" %}
 {% endblock %}

@@ -1,9 +1,7 @@
 {% extends "base.html" %}
+{% import "_macros.html" as ui %}
 {% block title %}Aprovações{% endblock %}
 {% block content %}
-<header class="page-head">
-  <h1>Aprovações</h1>
-  <p class="muted">O agente fica parado até você decidir. Nada é aprovado sozinho.</p>
-</header>
+{% call ui.page_head("Aprovações") %}O agente fica parado até você decidir. Nada é aprovado sozinho.{% endcall %}
 {% include "_approvals.html" %}
 {% endblock %}

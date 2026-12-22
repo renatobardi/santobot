@@ -3,7 +3,7 @@
 SantoBot — workspace local de agentes em Python, orquestrando o Devin CLI (clean-room).
 
 Um app local, de um usuário só: você cria agentes, cada um com seu workspace, modo de permissão e
-memória; conversa com eles, agenda routines, deixa que troquem mensagens e delega tarefas — tudo
+memória; conversa com eles, agenda rotinas, deixa que troquem mensagens e delega tarefas — tudo
 auditado em SQLite, com aprovação humana onde a política pede.
 
 > Estado: primeira implementação completa das fases 0–6 (issues #1–#32). Validado em macOS com o
@@ -160,4 +160,4 @@ Segurança — riscos residuais aceitos nesta versão:
 - Um agente com controle de tela sobre o **seu** navegador ainda pode agir por vias indiretas
   (devtools, agendar um clique). Não dê `App(<navegador>)` a agentes em quem não confia.
 - Mudança no arquivo de política da organização só vale a partir do próximo turno.
-- Prompts de routines ficam gravados sem redação; dependências sem lockfile.
+- Prompts de rotinas ficam gravados sem redação; dependências sem lockfile.

@@ -24,7 +24,7 @@ pytestmark = [
     ),
 ]
 
-LINK_NOTICE = "Abra o link impresso pelo `santobot serve`"
+LINK_NOTICE = "Abra o link impresso pelo santobot serve"
 
 
 @pytest.fixture
@@ -161,3 +161,38 @@ async def test_without_the_token_the_page_asks_for_the_link(site: Site, context:
         await page.reload()
         await page.wait_for_selector(f"#aviso >> text={LINK_NOTICE}")
         await eventually(lambda: not site.core.bus._subscribers)
+
+
+async def test_a_send_shows_progress_and_is_not_repeated(site: Site, context: Any) -> None:
+    page, errors = await launch(site, context)
+    posts: list[str] = []
+    answer = asyncio.Event()
+
+    async def hold(route: Any) -> None:
+        posts.append(route.request.method)
+        await answer.wait()
+        await route.continue_()
+
+    await page.route("**/agents", hold)
+    await page.fill("input[name=name]", "Ana")
+    await page.click("button:text('Criar agente')")
+    await page.wait_for_selector("button[data-busy]:text('Criar agente')")
+    await page.click("button:text('Criar agente')", force=True)  # an impatient second click
+    await page.press("input[name=name]", "Enter")  # and the keyboard
+    answer.set()
+    await page.wait_for_selector("a.row-main:has-text('Ana')")
+    assert posts == ["POST"]
+    assert await page.locator("button[data-busy]").count() == 0
+    assert errors == []
+
+
+async def test_a_refused_send_gives_the_button_back(site: Site, context: Any) -> None:
+    site.core.create_agent("Ana")
+    page, _ = await launch(site, context)
+    await page.fill("input[name=name]", "Ana")  # the name is taken
+    await page.click("button:text('Criar agente')")
+    await page.wait_for_selector("text=Já existe um agente com este nome.")
+    assert await page.locator("button[data-busy]").count() == 0
+    await page.fill("input[name=name]", "Bia")
+    await page.click("button:text('Criar agente')")
+    await page.wait_for_selector("a.row-main:has-text('Bia')")

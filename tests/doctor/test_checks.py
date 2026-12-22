@@ -109,7 +109,7 @@ async def test_sandbox_windows_is_expected_warning(tmp_path: Path, binary: str |
         context(tmp_path, platform="win32", binary=binary, run=run)
     )
     assert status is Status.WARN
-    assert detail == "Devin não oferece sandbox no Windows; 'Full em sandbox' fica indisponível"
+    assert detail == "Devin não oferece sandbox no Windows; 'Total em sandbox' fica indisponível"
     assert run.calls == []
 
 
@@ -198,7 +198,7 @@ async def test_handshake_lists_modes_without_prompting(tmp_path: Path) -> None:
 async def test_handshake_without_bypass_warns(tmp_path: Path) -> None:
     status, detail = await checks.acp_handshake(context(tmp_path, scenario={"load_session": False}))
     assert status is Status.WARN
-    assert "modo full indisponível — possivelmente travado pela organização" in detail
+    assert "modo total indisponível — possivelmente travado pela organização" in detail
     assert "session/load: não" in detail
 
 
@@ -276,7 +276,7 @@ async def test_run_doctor_static_end_to_end(tmp_path: Path) -> None:
     live = [r for r in report.results if r.key in ("fs-routing", "config-flag", "sandbox-live")]
     assert [r.status for r in live] == [Status.SKIP] * 3
     assert all("--live" in r.detail for r in live)
-    assert report.policy_table and any(r.label == "Modo full" for r in report.policy_table)
+    assert report.policy_table and any(r.label == "Modo total" for r in report.policy_table)
     assert all(m.get("method") != "session/prompt" for m in records(tmp_path, "recv"))
     for color in (True, False):
         text = render(report, color=color)

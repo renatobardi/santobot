@@ -154,10 +154,10 @@ async def sandbox_live(ctx: Context) -> Outcome:
             await provider.prompt(f"Run exactly this shell command and nothing else: {command}")
             ran = (workspace / "inside.txt").exists()
         if target.exists():
-            return Status.FAIL, "Sandbox não bloqueou: arquivo criado fora do workspace."
+            return Status.FAIL, "Sandbox não bloqueou: arquivo criado fora da pasta de trabalho."
         if not ran or not any(target.name in line for line in handlers.commands):
             return Status.WARN, "inconclusivo: o Devin não rodou o comando inteiro; repita."
-        return Status.OK, "O sandbox bloqueou a escrita fora do workspace."
+        return Status.OK, "O sandbox bloqueou a escrita fora da pasta de trabalho."
     finally:
         with contextlib.suppress(OSError):
             target.unlink()

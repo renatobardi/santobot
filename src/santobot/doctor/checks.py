@@ -137,7 +137,7 @@ async def acp_handshake(ctx: Context) -> Outcome:
             return Status.OK, detail
         return (
             Status.WARN,
-            f"{detail}\nmodo full indisponível — possivelmente travado pela organização",
+            f"{detail}\nmodo total indisponível — possivelmente travado pela organização",
         )
 
 
@@ -167,7 +167,7 @@ async def org_policy(ctx: Context) -> Outcome:
         return Status.OK, "nenhuma política de organização encontrada"
     count = len(policy.allow) + len(policy.ask) + len(policy.deny)
     sources = ", ".join(tilde(source, ctx.home) for source in policy.sources)
-    full = "" if policy.allows_full else "; modo full vetado"
+    full = "" if policy.allows_full else "; modo total vetado"
     return Status.OK, f"{count} regra(s) em {sources}{full}"
 
 
@@ -175,10 +175,13 @@ async def sandbox(ctx: Context) -> Outcome:
     if ctx.platform == "win32":
         return (
             Status.WARN,
-            "Devin não oferece sandbox no Windows; 'Full em sandbox' fica indisponível",
+            "Devin não oferece sandbox no Windows; 'Total em sandbox' fica indisponível",
         )
     if not sandbox_available(ctx.platform):
-        return Status.WARN, "Sandbox indisponível neste sistema; 'Full em sandbox' não é oferecido."
+        return (
+            Status.WARN,
+            "Sandbox indisponível neste sistema; 'Total em sandbox' não é oferecido.",
+        )
     if ctx.binary is None:
         return NOT_INSTALLED
     result = await asyncio.to_thread(ctx.run, [*ctx.argv, "sandbox", "setup"])

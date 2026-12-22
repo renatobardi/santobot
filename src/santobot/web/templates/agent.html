@@ -2,10 +2,7 @@
 {% import "_macros.html" as ui %}
 {% block title %}{{ agent.name }}{% endblock %}
 {% block content %}
-<header class="page-head">
-  <h1>{{ agent.name }}</h1>
-  <p class="muted"><code>{{ agent.workspace }}</code>{% if agent.model %} · modelo {{ agent.model }}{% endif %}</p>
-</header>
+{% call ui.page_head(agent.name) %}<code>{{ agent.workspace }}</code>{% if agent.model %} · modelo {{ agent.model }}{% endif %}{% endcall %}
 <div class="columns">
   <section id="conversa" class="card chat" aria-labelledby="titulo-conversa">
     <h2 id="titulo-conversa">Conversa</h2>
@@ -17,9 +14,9 @@
         <li class="empty">Nenhuma mensagem ainda. Escreva a primeira abaixo.</li>
       {% endfor %}
       </ol>
-      <div id="digitando" class="bubble agent" hidden>
+      <div id="digitando" class="message agent" hidden>
         <p class="meta">digitando…</p>
-        <p class="text"></p>
+        <div class="bubble"><p class="text"></p></div>
       </div>
     </div>
     {% include "_composer.html" %}
@@ -28,15 +25,12 @@
     {% include "_queue.html" %}
     {% include "_permissions.html" %}
     {% include "_memory.html" %}
-    <section class="card" aria-labelledby="titulo-excluir">
-      <h2 id="titulo-excluir">Excluir</h2>
-      <details id="excluir">
-        <summary>Excluir agente</summary>
-        <p>Apaga o agente, sua fila, sua memória, suas regras e suas routines. A pasta de trabalho não é apagada, e a auditoria permanece.</p>
-        <form method="post" action="/agents/{{ agent.id }}/delete" hx-post="/agents/{{ agent.id }}/delete" hx-disabled-elt="find button">
-          <button class="danger">Excluir {{ agent.name }} definitivamente</button>
-        </form>
-      </details>
+    <section id="excluir" class="card" aria-labelledby="titulo-excluir">
+      <h2 id="titulo-excluir">Excluir agente</h2>
+      <p class="muted">Apaga o agente, sua fila, sua memória, suas regras e suas rotinas. A pasta de trabalho não é apagada, e a auditoria permanece.</p>
+      <form method="post" action="/agents/{{ agent.id }}/delete" hx-post="/agents/{{ agent.id }}/delete">
+        <button class="danger">Excluir {{ agent.name }} definitivamente</button>
+      </form>
     </section>
   </div>
 </div>

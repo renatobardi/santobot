@@ -46,14 +46,14 @@ def test_policy_table_is_rendered() -> None:
     table = (
         TableRow("Ler arquivos", Effect.ALLOW, "agente"),
         TableRow("Exec(rm)", Effect.DENY, "organização"),
-        TableRow("Modo full", Effect.ASK, "padrão"),
+        TableRow("Modo total", Effect.ASK, "padrão"),
     )
     lines = render(report(Status.OK, table=table), color=False).splitlines()
     assert "Categorias efetivas nesta máquina" in lines
     row = next(line for line in lines if "Exec(rm)" in line)
     assert "bloqueado" in row and "organização" in row
     assert any("Ler arquivos" in line and "liberado" in line for line in lines)
-    assert any("Modo full" in line and "pergunta" in line for line in lines)
+    assert any("Modo total" in line and "pergunta" in line for line in lines)
 
 
 def test_no_table_heading_without_table() -> None:

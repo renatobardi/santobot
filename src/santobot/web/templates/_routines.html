@@ -1,6 +1,6 @@
 {% import "_macros.html" as ui %}
 <div id="routines" class="stack">
-  <section id="lista-routines" class="card" aria-label="Lista de routines" {{ ui.refreshed("/routines", "routine.fired routine.finished routine.failed routine.timeout routine.missed routine.skipped routine.disabled") }}>
+  <section id="lista-routines" class="card" aria-label="Lista de rotinas" {{ ui.refreshed("/routines", "routine.fired routine.finished routine.failed routine.timeout routine.missed routine.skipped routine.disabled") }}>
   {% if rows %}
     <ul class="rows">
     {% for routine, runs in rows %}
@@ -9,16 +9,16 @@
         <span class="tag{% if routine.enabled %} live{% endif %}">{{ "Ativa" if routine.enabled else "Desativada" }}</span>
         <span class="row-side">
           <form {{ ui.posts("/routines/" ~ routine.id ~ ("/disable" if routine.enabled else "/enable"), "routines") }}>
-            <button aria-label="{{ "Desativar" if routine.enabled else "Ativar" }} {{ routine.name }}">{{ "Desativar" if routine.enabled else "Ativar" }}</button>
+            <button class="sm" aria-label="{{ "Desativar" if routine.enabled else "Ativar" }} {{ routine.name }}">{{ "Desativar" if routine.enabled else "Ativar" }}</button>
           </form>
           <form {{ ui.posts("/routines/" ~ routine.id ~ "/delete", "routines") }}>
-            <button class="danger" aria-label="Excluir {{ routine.name }}">Excluir</button>
+            <button class="danger sm" aria-label="Excluir {{ routine.name }}">Excluir</button>
           </form>
         </span>
         <span class="row-foot muted">{{ SCHEDULES[routine.schedule_kind] }} <code>{{ routine.schedule_expr }}</code> · {{ RUNNERS[routine.runner] }}
-          {%- if routine.runner == "print" %} · {{ "somente leitura" if routine.read_only else "pode editar a pasta" }}{% endif %} · próxima: {% if routine.next_run_at %}{{ ui.when(routine.next_run_at) }}{% else %}nenhuma{% endif %}</span>
+          {%- if routine.runner == "print" %} · {{ "somente leitura" if routine.read_only else "pode editar a pasta" }}{% endif %} · {% if routine.next_run_at %}próxima: {{ ui.when(routine.next_run_at) }}{% else %}sem próxima execução{% endif %}</span>
         <details class="row-foot" id="historico-routine-{{ routine.id }}">
-          <summary>Prompt e últimas execuções</summary>
+          {{ ui.summary("Prompt e últimas execuções") }}
           <p class="text">{{ routine.prompt }}</p>
           {% if runs %}
           <table>
@@ -41,12 +41,12 @@
     {% endfor %}
     </ul>
   {% else %}
-    <p class="empty">Nenhuma routine ainda.</p>
+    <p class="empty">Nenhuma rotina ainda.</p>
   {% endif %}
   </section>
 
   <section class="card" aria-labelledby="nova-routine">
-    <h2 id="nova-routine">Nova routine</h2>
+    <h2 id="nova-routine">Nova rotina</h2>
     {{ ui.problem(error) }}
     {% if names %}
     <form class="grid" {{ ui.posts("/routines", "routines") }}>
@@ -74,12 +74,12 @@
       </label>
       <label class="check wide print-only">
         <input type="checkbox" name="read_only" value="on"{% if form.read_only %} checked{% endif %}>
-        <span>Somente leitura<span class="hint">O Print não tem como pedir aprovação: sem esta opção, ele pode editar a pasta de trabalho por conta própria.</span></span>
+        <span>Somente leitura<span class="hint">A execução avulsa não tem como pedir aprovação: sem esta opção, ela pode editar a pasta de trabalho por conta própria.</span></span>
       </label>
-      <div class="actions wide"><button class="primary">Criar routine</button></div>
+      <div class="actions wide"><button class="primary">Criar rotina</button></div>
     </form>
     {% else %}
-    <p class="empty"><a href="/">Crie um agente</a> antes de agendar uma routine.</p>
+    <p class="empty"><a href="/">Crie um agente</a> antes de agendar uma rotina.</p>
     {% endif %}
   </section>
 </div>

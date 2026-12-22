@@ -225,14 +225,14 @@ async def test_bridge_tools_only_work_during_a_turn(core: Core, devin: FakeDevin
 
     async def script(provider: FakeProvider, prompt: str) -> None:
         await provider.say(await core.tools.call(ana.id, "santo_memory_search", {"query": "x"}))
-        with pytest.raises(ToolError, match="Nenhuma tarefa em execução"):
+        with pytest.raises(ToolError, match="Nenhum pedido em execução"):
             await core.tools.call(bia.id, "santo_memory_search", {"query": "x"})
 
     devin.script = script
     task = core.send(ana.id, "oi")
     await core.supervisor.wait_idle(ana.id)
     assert core.queue.get(task.id).status == "done"
-    with pytest.raises(ToolError, match="Nenhuma tarefa em execução"):
+    with pytest.raises(ToolError, match="Nenhum pedido em execução"):
         await core.tools.call(ana.id, "santo_memory_search", {"query": "x"})
 
 

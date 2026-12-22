@@ -84,11 +84,11 @@ def _reveal(text: str) -> str:
 def _source(source: str) -> str:
     """Who asked for a turn, in the words of the UI."""
     kind, _, name = source.partition(":")
-    label = {"agent": "agente", "channel": "canal", "routine": "routine nº"}.get(kind)
+    label = {"agent": "agente", "channel": "canal", "routine": "rotina nº"}.get(kind)
     return f"{label} {name}" if label else "você"
 
 
-_RUNNERS = {"queue": "Fila do agente", "print": "Print (devin -p)"}
+_RUNNERS = {"queue": "Fila do agente", "print": "Execução avulsa (devin -p)"}
 _MAX_TIMEOUT_S = 86_400
 _AUDIT_ROWS = 300
 _AUDIT_SEARCHED = 5000  # how far back a filter by kind looks
@@ -107,14 +107,14 @@ _templates = Jinja2Templates(
 _templates.env.filters |= {"local": _local, "pretty": _pretty, "reveal": _reveal, "source": _source}
 _templates.env.globals |= {
     "MODES": {mode.value: label for mode, label in MODE_LABELS_PT.items()},
-    "STATUS": {  # of tasks and of routine runs
+    "STATUS": {  # of tasks and of routine runs; masculine, as in "pedido"
         "queued": "Na fila",
         "running": "Em execução",
-        "done": "Concluída",
+        "done": "Concluído",
         "failed": "Falhou",
-        "cancelled": "Cancelada",
+        "cancelled": "Cancelado",
         "timeout": "Tempo esgotado",
-        "missed": "Perdida",
+        "missed": "Perdido",
     },
     "APPROVAL_STATUS": {"approved": "Aprovada", "rejected": "Rejeitada", "expired": "Expirada"},
     "EFFECTS": {"allow": "Permitir", "ask": "Perguntar", "deny": "Bloquear"},
@@ -351,7 +351,8 @@ async def event_fragment(request: Request, core: CoreDep, agent_id: str, event_i
         raise NotFound("Este evento não existe.")
     if not _is_shown(found[0]):
         return Response(status_code=204)
-    return render(request, "_event.html", {"event": found[0]})
+    context = {"event": found[0], "agent": core.agents.find(agent_id)}
+    return render(request, "_event.html", context)
 
 
 def _agent_changed(
@@ -400,7 +401,7 @@ async def cancel_task(request: Request, core: CoreDep, task_id: int) -> Response
     try:
         task = await core.supervisor.cancel(task_id)
     except LookupError as exc:
-        raise NotFound("Esta tarefa não existe.") from exc
+        raise NotFound("Este pedido não existe.") from exc
     return _agent_changed(request, core, task.agent_id, "_queue.html")
 
 
@@ -579,8 +580,8 @@ def _decide(core: Core, chosen: set[int], *, approve: bool) -> list[str]:
             notes.append(
                 _count(
                     len(hidden),
-                    "pedido com conteúdo ocultado ficou de fora",
-                    "pedidos com conteúdo ocultado ficaram de fora",
+                    "pedido com segredos ocultados ficou de fora",
+                    "pedidos com segredos ocultados ficaram de fora",
                 )
                 + ": revise e aprove um de cada vez."
             )
@@ -669,7 +670,7 @@ def _create_routine(core: Core, form: dict[str, Any]) -> str:
     if core.agents.find(form["agent_id"]) is None:
         return "Escolha um agente."
     if not form["name"].strip() or not form["prompt"].strip():
-        return "A routine precisa de um nome e um prompt."
+        return "A rotina precisa de um nome e um prompt."
     if form["runner"] not in _RUNNERS:
         return "Executor inválido."
     if not re.fullmatch("[0-9]{1,5}", seconds) or not 0 < int(seconds) <= _MAX_TIMEOUT_S:
@@ -686,7 +687,7 @@ async def enable_routine(request: Request, core: CoreDep, routine_id: int) -> Re
     try:
         core.routines.set_enabled(routine_id, True)
     except LookupError as exc:
-        raise NotFound("Esta routine não existe.") from exc
+        raise NotFound("Esta rotina não existe.") from exc
     except ScheduleError as exc:
         return error_page(request, 422, str(exc))
     return _routines_changed(request, core)
@@ -697,7 +698,7 @@ async def disable_routine(request: Request, core: CoreDep, routine_id: int) -> R
     try:
         core.routines.set_enabled(routine_id, False)
     except LookupError as exc:
-        raise NotFound("Esta routine não existe.") from exc
+        raise NotFound("Esta rotina não existe.") from exc
     return _routines_changed(request, core)
 
 
@@ -706,7 +707,7 @@ async def delete_routine(request: Request, core: CoreDep, routine_id: int) -> Re
     try:
         core.routines.delete(routine_id)
     except LookupError as exc:
-        raise NotFound("Esta routine não existe.") from exc
+        raise NotFound("Esta rotina não existe.") from exc
     return _routines_changed(request, core)
 
 

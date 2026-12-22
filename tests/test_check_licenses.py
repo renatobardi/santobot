@@ -163,3 +163,55 @@ def test_cli_empty_report_fails(tmp_path: Path) -> None:
     path = tmp_path / "licenses.json"
     path.write_text("[]", encoding="utf-8")
     assert check_licenses.main([str(path)]) == 1
+
+
+# --- static assets ---------------------------------------------------------------------------
+
+VENDOR = Path(__file__).parent.parent / "src" / "santobot" / "web" / "static" / "vendor"
+OFL_TEXT = (VENDOR / "InterVariable.LICENSE").read_text(encoding="utf-8")
+ISC_TEXT = (VENDOR / "lucide.LICENSE").read_text(encoding="utf-8")
+
+
+def vendor(tmp_path: Path, files: dict[str, str]) -> Path:
+    for name, content in files.items():
+        (tmp_path / name).write_text(content, encoding="utf-8")
+    return tmp_path
+
+
+def test_the_shipped_vendor_folder_is_covered() -> None:
+    names = {path.name for path in VENDOR.iterdir()}
+    assert {"InterVariable.woff2", "lucide.svg", "htmx.min.js"} <= names
+    assert check_licenses.asset_violations(VENDOR) == []
+
+
+def test_asset_without_a_license_file_is_a_violation(tmp_path: Path) -> None:
+    folder = vendor(tmp_path, {"thing.min.js": "x"})
+    assert check_licenses.asset_violations(folder) == [("thing.min.js", "no thing.LICENSE")]
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "allowed"),
+    [
+        ("font.woff2", OFL_TEXT, True),
+        ("icons.svg", ISC_TEXT, True),
+        ("lib.js", MIT_TEXT, True),
+        ("lib.js", OFL_TEXT, False),  # the exceptions are for fonts and icons only
+        ("lib.js", ISC_TEXT, False),
+        ("font.woff2", ISC_TEXT, False),
+        ("font.woff2", "GNU GENERAL PUBLIC LICENSE Version 3", False),
+        ("font.woff2", "", False),
+    ],
+)
+def test_asset_license_must_fit_the_kind_of_file(
+    tmp_path: Path, name: str, text: str, allowed: bool
+) -> None:
+    folder = vendor(tmp_path, {name: "x", name.split(".")[0] + ".LICENSE": text})
+    assert (check_licenses.asset_violations(folder) == []) is allowed
+
+
+def test_cli_assets(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert check_licenses.main(["--assets", str(VENDOR)]) == 0
+    assert "OK" in capsys.readouterr().out
+    folder = vendor(tmp_path, {"thing.js": "x"})
+    assert check_licenses.main(["--assets", str(folder)]) == 1
+    assert "thing.js" in capsys.readouterr().out
