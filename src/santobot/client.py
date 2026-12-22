@@ -1,0 +1,203 @@
+"""The commands that talk to a running ``santobot serve``, over ``/api/v1/`` on this machine.
+
+Results go to stdout; progress and errors to stderr. Exit status: 0 done; 1 the task failed or was
+cancelled, or the server would not do it now; 2 wrong usage or no server.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import http.client
+import io
+import json
+import sys
+import time
+import unicodedata
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlencode
+
+from santobot import credential
+from santobot.paths import santobot_home
+
+POLL_S = 1.0
+_TIMEOUT_S = 30
+_FINAL = ("done", "failed", "cancelled")
+_STATUS = {
+    "queued": "na fila",
+    "running": "em execução",
+    "done": "concluído",
+    "failed": "falhou",
+    "cancelled": "cancelado",
+}
+_START = "Inicie com `santobot serve` e tente de novo (com o mesmo SANTOBOT_HOME, se usar um)."
+Data = dict[str, Any]
+
+
+class _Failed(Exception):
+    def __init__(self, message: str, code: int = 2) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class _Api:
+    credential: credential.Credential
+
+    def __call__(self, method: str, path: str, body: Data | None = None) -> Data:
+        # http.client, not urllib: no proxy of the environment ever sees the token.
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", self.credential.port, timeout=_TIMEOUT_S
+        )
+        headers = {"Authorization": f"Bearer {self.credential.token}"}
+        try:
+            with contextlib.closing(connection):
+                data = None if body is None else json.dumps(body).encode()
+                connection.request(method, f"/api/v1{path}", data, headers)
+                response = connection.getresponse()
+                text = response.read().decode("utf-8", "replace")
+            if response.status == 401:
+                raise _Failed(f"O SantoBot recusou a credencial antiga. {_START}")
+            if response.status >= 400:
+                # 409 is "not now": the request itself is fine.
+                raise _Failed(text, 1 if response.status == 409 else 2)
+            answer: Data = json.loads(text)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise _Failed(f"O SantoBot não respondeu. {_START}") from exc
+        return answer
+
+
+def _connect() -> _Api:
+    home = santobot_home()
+    try:
+        return _Api(credential.read(home))
+    except FileNotFoundError as exc:
+        raise _Failed(f"O SantoBot não está rodando. {_START}") from exc
+    except (OSError, ValueError) as exc:
+        message = f"Não foi possível ler a credencial em {home}. {_START}"
+        raise _Failed(message) from exc
+
+
+def execute(args: argparse.Namespace) -> int:
+    """Run the command chosen on the command line; ``args.call`` is one of those below."""
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="replace")  # a Windows pipe may not draw every character
+    try:
+        code: int = args.call(_connect(), args)
+    except _Failed as exc:
+        _say(str(exc))
+        return exc.code
+    except KeyboardInterrupt:
+        return 130
+    return code
+
+
+def agents(api: _Api, args: argparse.Namespace) -> int:
+    answer = api("GET", "/agents")
+    lines = []
+    for agent in answer["agents"]:
+        state = ["em execução" if agent["running"] else "livre"]
+        if agent["paused"]:
+            state = ["pausado", *(state if agent["running"] else [])]
+        if agent["queued"]:
+            state.append(f"{agent['queued']} na fila")
+        if agent["approvals"]:
+            state.append(f"{agent['approvals']} aguardando aprovação")
+        lines.append(f"{agent['id']}  {agent['name']}  {' · '.join(state)}")
+    return _show(args, answer, lines or ["Nenhum agente."])
+
+
+def run(api: _Api, args: argparse.Namespace) -> int:
+    prompt = args.request
+    if prompt == "-":
+        # The bytes, as UTF-8: the encoding Windows gives a pipe is another one.
+        prompt = sys.stdin.buffer.read().decode("utf-8-sig", "replace").replace("\r\n", "\n")
+    task = api("POST", "/tasks", {"agent": args.agent, "prompt": prompt})
+    if not args.wait:
+        return _show(args, task, [f"Pedido {task['id']} na fila."])
+    try:
+        task = _wait(api, task)
+    except KeyboardInterrupt:
+        _say(f"Parei de esperar. O pedido {task['id']} continua no SantoBot.")
+        return 130
+    if task["status"] != "done":
+        why = f"falhou: {task['error']}" if task["status"] == "failed" else "cancelado."
+        _say(f"Pedido {task['id']} {why}")
+    lines = [task["result"]] if task["result"] else []
+    _show(args, task, lines)
+    return 0 if task["status"] == "done" else 1
+
+
+def _wait(api: _Api, task: Data) -> Data:
+    number, said = task["id"], ""
+    while task["status"] not in _FINAL:
+        state = _STATUS[task["status"]]
+        if task["waiting_approval"]:
+            state = "aguardando aprovação no painel"
+        elif task["status"] == "queued" and task["agent_paused"]:
+            state = "na fila, e o agente está pausado"
+        if state != said:
+            _say(f"Pedido {number}: {state}")
+            said = state
+        time.sleep(POLL_S)
+        task = api("GET", f"/tasks/{number}")
+    return task
+
+
+def status(api: _Api, args: argparse.Namespace) -> int:
+    task = api("GET", f"/tasks/{args.task}")
+    state = _STATUS[task["status"]]
+    if task["waiting_approval"]:
+        state += ", aguardando aprovação no painel"
+    lines = [f"Pedido {task['id']} ({task['agent_id']}): {state}"]
+    lines += [text for text in (task["error"], task["result"]) if text]
+    return _show(args, task, lines)
+
+
+def list_routines(api: _Api, args: argparse.Namespace) -> int:
+    query = "" if args.agent is None else f"?{urlencode({'agent': args.agent})}"
+    answer = api("GET", f"/routines{query}")
+    lines = []
+    for routine in answer["routines"]:
+        when = f"{routine['schedule_kind']} {routine['schedule_expr']}".strip()
+        state = "ativada" if routine["enabled"] else "desativada"
+        parts = (str(routine["id"]), routine["agent_id"], routine["name"], when, state)
+        lines.append("  ".join(parts))
+    return _show(args, answer, lines or ["Nenhuma rotina."])
+
+
+def run_routine(api: _Api, args: argparse.Namespace) -> int:
+    answer = api("POST", f"/routines/{args.routine}/run", {})
+    return _show(args, answer, [f"Rotina {args.routine} disparada."])
+
+
+def approvals(api: _Api, args: argparse.Namespace) -> int:
+    answer = api("GET", "/approvals")
+    lines = []
+    for approval in answer["approvals"]:
+        why = " · ".join(filter(None, (approval["rule"], approval["reason"])))
+        lines.append(f"{approval['id']}  {approval['agent_id']}  {approval['title']}")
+        lines.append(f"   {why}")
+    return _show(args, answer, lines or ["Nenhuma aprovação pendente."])
+
+
+def _show(args: argparse.Namespace, data: Data, lines: list[str]) -> int:
+    if args.json:
+        print(json.dumps(data))  # ASCII: safe on any terminal and for any parser
+    else:
+        for line in lines:
+            print(_printable(line))
+    return 0
+
+
+def _say(message: str) -> None:
+    print(_printable(message), file=sys.stderr, flush=True)
+
+
+def _printable(text: str) -> str:
+    """Agents and web pages write some of this: no sequence of theirs drives the terminal."""
+    return "".join(
+        f"\\u{ord(c):04x}" if c not in "\n\t" and unicodedata.category(c) == "Cc" else c
+        for c in text.replace("\r\n", "\n")
+    )

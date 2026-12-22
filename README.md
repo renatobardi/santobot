@@ -48,6 +48,40 @@ tarefas delegadas, auditoria e o doctor.
 Dados ficam em `~/.santobot` (ou `SANTOBOT_HOME`): `santobot.db`, perfis de navegador, capturas de
 tela e a configuração do Devin de cada agente.
 
+## Uso por scripts
+
+Com o `santobot serve` rodando, outro terminal, um script ou um atalho pode pedir coisas a um agente:
+`santobot agents`, `santobot run <agente> "<pedido>"`, `santobot status <pedido>`,
+`santobot routine list [<agente>]`, `santobot routine run <id>` e `santobot approvals`. Todos aceitam
+`--json`.
+
+Pedir e esperar o resultado num script de build (`-` lê o pedido da entrada padrão):
+
+```bash
+git log -20 --oneline | santobot run redator - --wait > notas.md
+```
+
+Disparar uma rotina por um atalho do sistema:
+
+```bash
+santobot routine run 3
+```
+
+Com `--wait`, o progresso vai para a saída de erro (inclusive quando o pedido espera uma aprovação) e
+Ctrl+C para de esperar sem cancelar o pedido. Código de saída: `0` concluído; `1` falhou, foi
+cancelado ou o SantoBot não pôde atender agora (rotina em execução, entrada sintética recente);
+`2` uso errado ou SantoBot parado; `130` Ctrl+C.
+
+O pedido entra como seu (origem `cli` na auditoria). A linha de comando não aprova, não muda
+permissões e não cria nem exclui nada. O `serve` grava a credencial em `~/.santobot/cli.json` (só o
+dono lê; no Windows vale a proteção da pasta) e a apaga ao sair; quem tem outro `SANTOBOT_HOME` ou
+usou `--home` precisa definir `SANTOBOT_HOME` também nos scripts.
+
+**Atenção:** um agente que pode rodar comandos sem perguntar (modos totais, ou uma regra que libere
+`santobot`) pode usar esses comandos e falar em seu nome com outros agentes, sem a trava de quem
+pode acordar quem. Para impedir, crie nele a regra `deny` `Exec(santobot)` — ela não cobre todos os
+jeitos de chamar o programa.
+
 ## Rotinas
 
 Disparam por relógio (intervalo, cron, uma vez) ou por acontecimento, sempre com o SantoBot aberto.
