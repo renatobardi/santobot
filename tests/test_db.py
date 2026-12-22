@@ -108,3 +108,36 @@ def test_failed_migration_leaves_previous_version(tmp_path: Path) -> None:
         assert "ok" in names and "half" not in names
     finally:
         raw.close()
+
+
+def test_the_trigger_migration_keeps_routines_runs_and_the_id_counter(tmp_path: Path) -> None:
+    before = tmp_path / "before"
+    before.mkdir()
+    for migration in available_migrations()[:5]:
+        (before / migration.path.name).write_bytes(migration.path.read_bytes())
+    old = Database.open(tmp_path / "s.db", migrations_dir=before)
+    old.execute(
+        "INSERT INTO agents(id, name, workspace, created_at) VALUES ('ana', 'ana', '/w', 'now')"
+    )
+    for name in ("kept", "deleted"):
+        old.execute(
+            "INSERT INTO routines(agent_id, name, prompt, schedule_kind, schedule_expr, "
+            "created_at) VALUES ('ana', ?, 'p', 'interval', '1m', 'now')",
+            (name,),
+        )
+    old.execute("INSERT INTO routine_runs(routine_id, status, started_at) VALUES (1, 'done', 'x')")
+    old.execute("DELETE FROM routines WHERE name = 'deleted'")
+    old.close()
+
+    new = Database.open(tmp_path / "s.db")
+    assert new.schema_version() == 6
+    assert [row["name"] for row in new.query("SELECT name FROM routines")] == ["kept"]
+    [run] = new.query("SELECT routine_id, status, chain, origin FROM routine_runs")
+    assert tuple(run) == (1, "done", 0, None)
+    # A deleted routine's id never comes back: its webhook address must not be taken over.
+    added = new.execute(
+        "INSERT INTO routines(agent_id, name, prompt, schedule_kind, schedule_expr, created_at) "
+        "VALUES ('ana', 'hook', 'p', 'webhook', '', 'now')"
+    ).lastrowid
+    assert added == 3
+    new.close()

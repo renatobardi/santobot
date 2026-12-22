@@ -42,6 +42,7 @@ class Busy(HTTPException):
             409,
             "Um agente acabou de usar o mouse ou o teclado — "
             f"entrada sintética recente: aguarde {seconds} s e tente de novo.",
+            {"Retry-After": str(seconds)},
         )
 
 

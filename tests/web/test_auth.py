@@ -96,7 +96,7 @@ ICON = "/favicon.ico"  # a file like those of /static: the same for everybody, n
 async def test_every_route_but_static_needs_the_session(site: Site) -> None:
     checked = 0
     for route in routes(site.app):
-        if route.path.startswith("/static") or route.path == ICON:
+        if route.path.startswith(("/static", "/hooks/")) or route.path == ICON:  # test_hooks.py
             continue
         for method in route.methods:
             reply = await site.raw(method, example(route.path), {"Origin": site.origin})
@@ -205,7 +205,7 @@ async def test_every_mutating_route_needs_our_origin(site: Site) -> None:
         example(route.path)
         for route in routes(site.app)
         if set(getattr(route, "methods", None) or ()) - {"GET", "HEAD"}
-        and not route.path.startswith("/bridge")
+        and not route.path.startswith(("/bridge", "/hooks/"))  # test_hooks.py
     ]
     assert paths
     for path in paths:
