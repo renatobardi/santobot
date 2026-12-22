@@ -76,7 +76,7 @@ def test_workspace_may_not_contain_the_home(store: AgentStore, home: Path) -> No
     (home / "agents").mkdir(parents=True)
     link = home.parent / "link"
     link.symlink_to(home)
-    for workspace in (home, home.parent, Path("/"), link):
+    for workspace in (home, home.parent, Path(home.anchor), link):  # the root of its own drive
         with pytest.raises(ValueError, match="dados do SantoBot"):
             store.create("p", workspace=workspace)
     assert store.list() == []

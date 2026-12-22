@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from fakes import wait_gone
+from fakes import PRIVATE, wait_gone
 from santobot.agents import Agent, AgentStore
 from santobot.audit import Audit
 from santobot.db import Database
@@ -739,7 +739,7 @@ async def test_print_runner_invocation(
     assert given["config"] == print_config(
         read_only, org=policy, agent_rules=rig.agents.rules("ana")
     )
-    assert given["mode"] == 0o600
+    assert given["mode"] == PRIVATE
     assert Path(given["path"]).parent == rig.agents.agent_dir("ana")
     assert removed(given["path"])
 

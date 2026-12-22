@@ -140,7 +140,8 @@ async def test_run_doctor_live_runs_the_live_checks(tmp_path: Path) -> None:
     from santobot.doctor import run_doctor
 
     env = scenario_env(tmp_path, {"turns": [[chunk("no")]], "modes": MODES})
-    report = await run_doctor(live=True, command=COMMAND, env=env, home=tmp_path)
+    # A platform that has a sandbox: on Windows that proof is skipped, not run.
+    report = await run_doctor(live=True, command=COMMAND, env=env, home=tmp_path, platform="darwin")
     by_key = {r.key: r for r in report.results}
     for key in ("fs-routing", "config-flag", "sandbox-live"):
         assert by_key[key].status is Status.WARN, by_key[key].detail
