@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import threading
@@ -154,6 +155,13 @@ def site() -> Iterator[Site]:
             pages["/mid"] = (
                 "<body style=margin:0>"
                 "<iframe src=/private style=border:0;width:300px;height:100px></iframe>"
+            )
+            pages["/hang"] = (
+                "<title>Hang</title><button onclick='setTimeout(()=>{for(;;){}},1000)'>Go</button>"
+            )
+            pages["/slow"] = (
+                "<title>Slow</title><input id=a oninput="
+                "'const end=Date.now()+800;while(Date.now()<end);'>"
             )
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
@@ -807,3 +815,62 @@ async def test_screenshot_places_frames_nested_in_another_process_correctly(
     await session.goto(site.ok("/deep"))
     with pytest.raises(BrowserError, match="frame outside the approved sites"):
         await session.screenshot(selector="#under")
+
+
+# --- no action holds the session for ever -----------------------------------------------
+
+
+async def _ends_within(seconds: float, *tasks: asyncio.Task[object]) -> None:
+    _done, pending = await asyncio.wait(tasks, timeout=seconds)
+    for task in pending:
+        task.cancel()
+    assert not pending, f"still running after {seconds} s"
+
+
+async def _hang(session: BrowserSession, site: Site) -> None:
+    """Leave the page in an endless loop."""
+    await session.goto(site.ok("/hang"))
+    await session.click("button")
+    await asyncio.sleep(1.5)
+
+
+@pytest.mark.parametrize("action", ["screenshot", "key", "read", "open"])
+async def test_an_action_on_a_stuck_page_ends_at_the_deadline(
+    site: Site, session: BrowserSession, action: str
+) -> None:
+    await _hang(session, site)
+    session.deadline_s = 3
+    actions = {
+        "screenshot": session.screenshot,
+        "key": lambda: session.press_key("Tab"),
+        "read": session.snapshot,
+        "open": lambda: session.goto(site.ok("/hang")),
+    }
+    task = asyncio.ensure_future(actions[action]())
+    await _ends_within(12, task)
+    if action != "open":  # navigating away may well work
+        with pytest.raises(BrowserError, match=r"did not finish within 3 s"):
+            task.result()
+    session.deadline_s = 30
+    assert (await session.goto(site.ok("/"))).title == "Home"  # a fresh browser
+
+
+async def test_close_does_not_wait_for_a_stuck_action(site: Site, session: BrowserSession) -> None:
+    await _hang(session, site)
+    stuck = asyncio.ensure_future(session.press_key("Tab"))
+    queued = asyncio.ensure_future(session.snapshot())
+    await asyncio.sleep(1)
+    closing = asyncio.ensure_future(session.close())
+    await _ends_within(12, closing, stuck, queued)
+    for task in (stuck, queued):
+        with pytest.raises(BrowserError, match="the browser was closed"):
+            task.result()
+    assert session._browser is None
+
+
+async def test_the_deadline_covers_the_whole_of_fill(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/slow"))
+    session.deadline_s = 3
+    fields = [{"selector": "#a", "text": "x"}] * 20
+    with pytest.raises(BrowserError, match=r"did not finish within 3 s"):
+        await session.fill(fields)

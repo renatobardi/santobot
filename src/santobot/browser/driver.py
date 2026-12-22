@@ -30,6 +30,10 @@ from santobot.paths import ensure_private_dir
 _MAX_TEXT = 20_000
 _NAVIGATION_TIMEOUT_MS = 30_000
 _ACTION_TIMEOUT_MS = 10_000
+# Everything one action may take, a whole ``fill`` included: it holds the agent's page meanwhile.
+_DEADLINE_S = 30.0
+_STOP_S = 5.0  # for a cancelled action to unwind, and for the browser to close
+_CLOSED = "the browser was closed"
 _HOST = re.compile(r"[a-z0-9._-]+|[0-9a-f]*:[0-9a-f:.]+")
 _T = TypeVar("_T")
 _POLL_MS = 100
@@ -176,6 +180,7 @@ class BrowserSession:
     """Lazily started browser with a persistent profile of its own."""
 
     settle_ms = 500  # time for a click or script to start a navigation
+    deadline_s = _DEADLINE_S
 
     def __init__(
         self,
@@ -192,6 +197,8 @@ class BrowserSession:
         self.is_allowed = is_allowed
         self.is_forbidden = is_forbidden
         self._lock = asyncio.Lock()
+        self._running: asyncio.Future[PageSnapshot] | None = None  # the action holding the lock
+        self._closes = 0  # how many times ``close`` was called: queued actions give up
         self._browser: Launched | None = None
         self._page: Any = None
         self._blocked: str | None = None
@@ -200,50 +207,34 @@ class BrowserSession:
 
     async def goto(self, url: str) -> PageSnapshot:
         url_host(url)
-        async with self._lock:
-            await self._ensure_page()
-            self._blocked = None
-            return await self._run(lambda page: page.goto(url))
+        return await self._locked(lambda page: page.goto(url), fresh=True)
 
     async def snapshot(self, selector: str | None = None) -> PageSnapshot:
         """Visible text of the page, or of the first element matching ``selector``."""
-        async with self._lock:
-            await self._ensure_page()
-            return await self._run(None, selector)
+        return await self._locked(None, selector)
 
     async def accessibility_tree(self, selector: str | None = None) -> PageSnapshot:
         """Accessibility tree of the page, or of the first element matching a CSS selector.
 
         Its references replace those of any earlier snapshot.
         """
-        async with self._lock:
-            await self._ensure_page()
-            return await self._run(
-                None,
-                read=lambda page: _bounded(
-                    self._refs.snapshot(self._browser_context(), page, self._cdp, selector)
-                ),
+        return await self._locked(
+            read=lambda page: _bounded(
+                self._refs.snapshot(self._browser_context(), page, self._cdp, selector)
             )
+        )
 
     async def click_ref(self, ref: str) -> PageSnapshot:
-        async with self._lock:
-            await self._ensure_page()
-            return await self._run(lambda page: _bounded(self._refs.click(ref)))
+        return await self._locked(lambda page: _bounded(self._refs.click(ref)))
 
     async def type_ref(self, ref: str, text: str) -> PageSnapshot:
-        async with self._lock:
-            await self._ensure_page()
-            return await self._run(lambda page: _bounded(self._refs.type(ref, text)))
+        return await self._locked(lambda page: _bounded(self._refs.type(ref, text)))
 
     async def click(self, selector: str) -> PageSnapshot:
-        async with self._lock:
-            await self._ensure_page()
-            return await self._run(lambda page: self._on_element(page, selector, "click"))
+        return await self._locked(lambda page: self._on_element(page, selector, "click"))
 
     async def type(self, selector: str, text: str) -> PageSnapshot:
-        async with self._lock:
-            await self._ensure_page()
-            return await self._run(lambda page: self._fill(page, selector, text))
+        return await self._locked(lambda page: self._fill(page, selector, text))
 
     async def back(self) -> PageSnapshot:
         return await self._move(lambda page: page.go_back())
@@ -269,9 +260,7 @@ class BrowserSession:
                 raise BrowserError(f"timed out after {timeout_s:g} s waiting for {what}") from None
             return clean_text(await self._on_element(page, "body", "inner_text"))
 
-        async with self._lock:
-            await self._ensure_page()
-            return await self._run(None, read=read)
+        return await self._locked(read=read)
 
     async def scroll(
         self, direction: str, amount: int, *, ref: str = "", selector: str = ""
@@ -291,7 +280,7 @@ class BrowserSession:
                 script = "([left, top]) => window.scrollBy({left, top, behavior: 'instant'})"
                 await _bounded(page.evaluate(script, by))
 
-        return await self._act(act)
+        return await self._locked(act)
 
     async def press_key(self, key: str) -> PageSnapshot:
         """Press one key of the allowed list, on whatever has the focus."""
@@ -307,7 +296,7 @@ class BrowserSession:
             await self._check_focus(page)
             await _bounded(page.keyboard.press(key))
 
-        return await self._act(act)
+        return await self._locked(act)
 
     async def select(
         self,
@@ -333,7 +322,7 @@ class BrowserSession:
                 option = {"label": label} if value is None else {"value": value}
                 await (await self._element(page, selector)).select_option(**option)
 
-        return await self._act(act)
+        return await self._locked(act)
 
     async def fill(self, fields: Sequence[Mapping[str, str]]) -> PageSnapshot:
         """Type into several fields in order; the text returned says what each one holds.
@@ -382,9 +371,7 @@ class BrowserSession:
                 raise BrowserError(f"{failure}\n{earlier}")
             return "\n".join(lines)
 
-        async with self._lock:
-            await self._ensure_page()
-            return await self._run(act, read=report)
+        return await self._locked(act, read=report)
 
     async def screenshot(self, *, ref: str = "", selector: str = "") -> PageSnapshot:
         """PNG of the visible area, or of the visible part of one element, in CSS pixels.
@@ -411,14 +398,23 @@ class BrowserSession:
             await self._check_picture(page, area)  # a frame may have arrived or moved meanwhile
             return ""
 
-        async with self._lock:
-            await self._ensure_page()
-            snapshot = await self._run(None, read=read)
+        snapshot = await self._locked(read=read)
         return replace(snapshot, png=png)
 
     async def close(self) -> None:
-        async with self._lock:
+        """Shut the browser down, giving up on whatever action is using it."""
+        self._closes += 1
+        if self._running is not None:
+            self._running.cancel()
+        try:
+            await asyncio.wait_for(self._lock.acquire(), _STOP_S)
+        except TimeoutError:  # the action would not let go: close under its feet
             await self._shutdown()
+            return
+        try:
+            await self._shutdown()
+        finally:
+            self._lock.release()
 
     # --- internals -------------------------------------------------------------------------
 
@@ -434,12 +430,49 @@ class BrowserSession:
                 await page.wait_for_timeout(self.settle_ms)
                 raise
 
-        return await self._act(act)
+        return await self._locked(act)
 
-    async def _act(self, act: Callable[[Any], Awaitable[object]]) -> PageSnapshot:
-        async with self._lock:
+    async def _locked(
+        self,
+        act: Callable[[Any], Awaitable[object]] | None = None,
+        selector: str | None = None,
+        *,
+        read: Callable[[Any], Awaitable[str]] | None = None,
+        fresh: bool = False,
+    ) -> PageSnapshot:
+        """``_run`` as the only action on the page, and only until the deadline.
+
+        A page in an endless loop answers nothing, and many calls have no timeout of their own:
+        past the deadline the browser is closed. ``fresh`` forgets an earlier blocked navigation.
+        """
+
+        async def action() -> PageSnapshot:
             await self._ensure_page()
-            return await self._run(act)
+            if fresh:
+                self._blocked = None
+            return await self._run(act, selector, read=read)
+
+        closes = self._closes
+        async with self._lock:
+            if closes != self._closes:
+                raise BrowserError(_CLOSED)
+            task = self._running = asyncio.ensure_future(action())
+            try:
+                done, _ = await asyncio.wait({task}, timeout=self.deadline_s)
+            finally:
+                self._running = None
+                if not task.done():
+                    task.cancel()
+                    await asyncio.wait({task}, timeout=_STOP_S)
+            if not done:
+                await self._shutdown()
+                raise BrowserError(
+                    f"the action did not finish within {self.deadline_s:g} s: "
+                    f"{_CLOSED}, open the page again"
+                )
+            if task.cancelled():
+                raise BrowserError(_CLOSED)
+            return task.result()
 
     async def _appears(self, page: Any, text: str, ref: str, selector: str) -> None:
         """Return once what is awaited is there, or a blocked navigation ends the wait."""
@@ -722,7 +755,6 @@ class BrowserSession:
         self._refs.clear()
         if browser is None:
             return
-        with contextlib.suppress(browser.error):
-            await browser.context.close()
-        with contextlib.suppress(browser.error):
-            await browser.stop()
+        for close in (browser.context.close, browser.stop):
+            with contextlib.suppress(browser.error, TimeoutError):
+                await asyncio.wait_for(close(), _STOP_S)
