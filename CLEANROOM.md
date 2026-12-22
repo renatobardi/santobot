@@ -1,0 +1,79 @@
+# Política clean-room do SantoBot
+
+Política de engenharia do projeto. **Não é parecer jurídico.**
+
+## Princípio
+
+O SantoBot é uma implementação independente, escrita do zero. Ele orquestra o
+**Devin CLI** como programa externo, instalado separadamente pelo usuário, apenas
+pelas interfaces públicas:
+
+- `devin acp` — Agent Client Protocol sobre stdio;
+- `devin -p` — modo de impressão;
+- flags e arquivos de configuração documentados.
+
+## O que clean-room significa aqui
+
+Não entra no repositório:
+
+- código, prompts, assets ou textos copiados de produtos proprietários ou de outros
+  produtos de workspace de agentes, **mesmo que o código-fonte esteja visível**;
+- nada obtido por descompilação ou engenharia reversa de binários.
+
+## Fontes permitidas
+
+- Documentação pública (Devin CLI, Python, bibliotecas usadas, sistemas operacionais).
+- Especificações públicas de protocolos (ex.: Agent Client Protocol, JSON-RPC 2.0, MCP).
+- Observação caixa-preta do comportamento do CLI pela interface pública: o que se
+  envia e o que se recebe.
+
+Fatos observados que viram requisito devem ser registrados em `docs/`, com versão
+do CLI e sistema operacional.
+
+## Licenças de dependências
+
+Permitidas: **MIT, BSD, Apache-2.0 e PSF**.
+
+- Vale para todo o fecho de runtime distribuído, inclusive dependências transitivas
+  e os extras `browser` e `computer`.
+- Copyleft e afins (**GPL, LGPL, MPL**) não são permitidos, nem como transitivos.
+- Qualquer outra licença (ex.: ISC) ou licença não identificada também é recusada.
+- O CI aplica a regra com `scripts/check_licenses.py` em Linux, macOS e Windows,
+  pois as dependências mudam por plataforma. Na dúvida, o script reprova.
+- Ferramentas de desenvolvimento (extra `dev`) não são distribuídas e ficam fora
+  da checagem.
+
+### Exemplo real
+
+O `pyautogui` foi rejeitado: depende de `MouseInfo` e `PyMsgBox`, que se declaram
+GPLv3+. No lugar usamos APIs nativas: Quartz via `pyobjc` no macOS e `pywinauto`
+no Windows.
+
+## Sem redistribuir Devin nem navegadores
+
+- O Devin CLI não é empacotado nem redistribuído.
+- Navegadores também não. O Playwright controla o Edge/Chrome já instalado;
+  **nunca baixar o Chromium** (não rodar `playwright install`).
+
+## Regras para quem contribui
+
+1. Declare a procedência de tudo que você não escreveu (origem e licença).
+2. Código assistido por IA é aceito, desde que cumpra as mesmas regras. Quem abre
+   o PR responde pelo conteúdo.
+3. Não use como referência o código de outro produto de workspace de agentes.
+4. Na dúvida, pergunte **antes** do commit.
+
+## Como adicionar uma dependência
+
+1. Confirme que ela é necessária (a biblioteca padrão não resolve).
+2. Verifique a licença dela e das transitivas, em todas as plataformas suportadas.
+3. Adicione em `pyproject.toml`.
+4. Rode a checagem localmente, em um ambiente virtual só com o que é distribuído:
+
+```bash
+pip install ".[browser,computer]" pip-licenses
+pip-licenses -s --from=mixed --format=json > licenses.json
+python scripts/check_licenses.py licenses.json --ignore santobot
+```
+
+5. Abra o PR. O CI repete a checagem nas três plataformas; só entra se passar.

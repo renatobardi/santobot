@@ -1,0 +1,739 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from pathlib import Path
+from urllib.parse import quote
+
+import pytest
+
+from fakes.fake_provider import FakeProvider
+from santobot.doctor import CheckResult, DoctorReport, Status
+from santobot.providers.base import PermissionDecision
+from santobot.web.routes_ui import _reveal
+from web import Form, Site, eventually, running_site
+
+XSS = "<script>alert(1)</script>"
+ESCAPED = "&lt;script&gt;alert(1)&lt;/script&gt;"
+
+
+def section(html: str, element_id: str) -> str:
+    """The text of the page from that element on, up to the next section."""
+    start = html.index(f'id="{element_id}"')
+    return html[start:].split("</section>")[0]
+
+
+# --- agents --------------------------------------------------------------------------------------
+
+
+async def test_empty_home_invites_to_create_the_first_agent(site: Site) -> None:
+    page = await site.get("/")
+    assert "Nenhum agente ainda. Crie o primeiro abaixo." in page.text
+    for entry in ("Agentes", "Aprovações", "Routines", "Canais", "Auditoria", "Diagnóstico"):
+        assert entry in page.text
+
+
+async def test_pages_have_no_inline_code_and_no_remote_assets(site: Site) -> None:
+    site.core.create_agent("Ana")
+    site.core.messaging.create_channel("obra")
+    inline = r"<script(?![^>]*src=\"/static/)|<style|\sstyle=|\son[a-z]+=|hx-on"
+    remote = r"(src|href)=\"(https?:)?//"
+    pages = ("/", "/agents/ana", "/approvals", "/routines", "/channels", "/channels/1", "/audit")
+    for path in pages:
+        reply = await site.get(path)
+        assert reply.status == 200, path
+        html = reply.text
+        assert re.search(f"{inline}|{remote}", html) is None, path
+        assert '"allowEval":false' in html and '"includeIndicatorStyles":false' in html
+
+
+async def test_create_agent(site: Site, tmp_path: Path) -> None:
+    project = tmp_path / "projeto"
+    project.mkdir()
+    form = {"name": "Ana", "workspace": str(project), "model": " ", "mode": "accept_edits"}
+    reply = await site.post("/agents", form)
+    assert (reply.status, reply.headers["Location"]) == (303, "/")
+    ana = site.core.agents.get("ana")
+    assert (ana.workspace.samefile(project), ana.model) == (True, None)
+    assert ana.permission_mode == "accept_edits"
+
+    fragment = await site.post("/agents", {"name": "Bia", "mode": "ask"}, hx=True)
+    assert fragment.status == 200
+    assert "<html" not in fragment.text
+    assert "Bia" in fragment.text and "Editar livre" in fragment.text
+
+
+@pytest.mark.parametrize(
+    ("form", "message"),
+    [
+        ({"name": "Ana"}, "Já existe um agente"),
+        ({"name": "  "}, "Nome inválido"),
+        ({"name": "user"}, "Nome inválido"),
+        ({"name": "Bia", "workspace": "relativo"}, "caminho absoluto"),
+        ({"name": "Bia", "workspace": "/nao/existe"}, "pasta que já exista"),
+        ({"name": "Bia", "mode": "yolo"}, "Modo inválido"),
+    ],
+)
+async def test_invalid_agents_are_explained(site: Site, form: dict[str, str], message: str) -> None:
+    site.core.create_agent("Ana")
+    for hx in (True, False):
+        reply = await site.post("/agents", form, hx=hx)
+        assert reply.status == 422
+        assert message in reply.text
+        assert f'value="{form["name"]}"' in reply.text  # what was typed is not lost
+        assert ("<html" in reply.text) is not hx
+    assert len(site.core.agents.list()) == 1
+
+
+async def test_our_own_data_is_no_workspace(site: Site) -> None:
+    form = {"name": "Ana", "workspace": str(site.core.home)}
+    reply = await site.post("/agents", form, hx=True)
+    assert reply.status == 422
+    assert "pasta de dados do SantoBot" in reply.text and "Nome inválido" not in reply.text
+
+
+async def test_agent_list_shows_queue_state(site: Site) -> None:
+    site.core.create_agent("Ana")
+    site.core.supervisor.pause("ana")
+    site.core.send("ana", "um")
+    site.core.send("ana", "dois")
+    page = (await site.get("/")).text
+    assert "Pausada" in page and "2 na fila" in page and "Perguntar" in page
+
+
+async def test_unknown_things_are_404_pages(site: Site) -> None:
+    for path in ("/agents/nope", "/agents/nope/memory", "/agents/ana/events/9/fragment"):
+        reply = await site.get(path)
+        assert reply.status == 404 and "não" in reply.text and "<html" in reply.text, path
+    assert (await site.post("/agents/nope/messages", {"prompt": "oi"})).status == 404
+
+
+async def test_delete_agent(site: Site) -> None:
+    site.core.create_agent("Ana")
+    site.core.create_agent("Bia")
+    page = (await site.get("/agents/ana")).text
+    assert "Excluir agente" in page and "pasta de trabalho não é apagada" in page
+    reply = await site.post("/agents/ana/delete")
+    assert (reply.status, reply.headers["Location"]) == (303, "/")
+    reply = await site.post("/agents/bia/delete", hx=True)
+    assert reply.headers["HX-Redirect"] == "/"
+    assert site.core.agents.list() == []
+
+
+async def test_agent_with_open_work_is_not_deleted(site: Site) -> None:
+    site.core.create_agent("Ana")
+    channel = site.core.messaging.create_channel("obra", ["ana"])
+    site.core.messaging.create_work_item(channel.id, title="t", owner="ana", created_by="user")
+    for hx in (True, False):
+        reply = await site.post("/agents/ana/delete", hx=hx)
+        assert reply.status == 409
+        assert "delegue" in reply.text
+        assert reply.headers.get("HX-Retarget") == ("#aviso" if hx else None)
+    assert site.core.agents.find("ana") is not None
+
+
+# --- conversation and queue ----------------------------------------------------------------------
+
+
+async def test_a_message_and_its_answer_make_the_conversation(site: Site) -> None:
+    async def work(provider: FakeProvider, prompt: str) -> None:
+        await provider.tool_call(title="Rodar testes", command="pytest -q")
+        await provider.tool_update("completed", "1 passed")
+        await provider.say("Tudo certo por aqui.")
+
+    site.devin.script = work
+    site.core.create_agent("Ana")
+    assert "Nenhuma mensagem ainda" in (await site.get("/agents/ana")).text
+
+    reply = await site.post("/agents/ana/messages", {"prompt": "roda os testes?"})
+    assert (reply.status, reply.headers["Location"]) == (303, "/agents/ana")
+    await site.core.supervisor.wait_idle("ana")
+
+    log = section((await site.get("/agents/ana")).text, "historico")
+    order = ["roda os testes?", "Rodar testes", "pytest -q", "1 passed", "Tudo certo por aqui."]
+    positions = [log.index(text) for text in order]
+    assert positions == sorted(positions)
+    assert "<details" in log
+
+
+async def test_sending_by_htmx_gives_back_an_empty_form(site: Site) -> None:
+    site.core.create_agent("Ana")
+    reply = await site.post("/agents/ana/messages", {"prompt": "oi"}, hx=True)
+    assert reply.status == 200
+    assert "<html" not in reply.text and "<textarea" in reply.text and "oi<" not in reply.text
+
+
+async def test_a_blank_message_is_refused(site: Site) -> None:
+    site.core.create_agent("Ana")
+    reply = await site.post("/agents/ana/messages", {"prompt": " \n"}, hx=True)
+    assert reply.status == 422
+    assert "Escreva uma mensagem" in reply.text
+    assert site.core.queue.list("ana") == []
+
+
+async def test_event_fragment(site: Site) -> None:
+    site.core.create_agent("Ana")
+    site.core.create_agent("Bia")
+    shown = site.core.audit.record("agent.message", agent_id="ana", payload={"text": XSS})
+    hidden = site.core.audit.record("task.enqueued", agent_id="ana")
+
+    fragment = await site.get(f"/agents/ana/events/{shown.id}/fragment")
+    assert ESCAPED in fragment.text and XSS not in fragment.text
+    assert f'id="evento-{shown.id}"' in fragment.text and "<html" not in fragment.text
+    assert (await site.get(f"/agents/ana/events/{hidden.id}/fragment")).status == 204
+    assert (await site.get(f"/agents/bia/events/{shown.id}/fragment")).status == 404
+
+
+async def test_a_new_agent_does_not_inherit_the_history_of_a_deleted_namesake(site: Site) -> None:
+    site.core.create_agent("Ana")
+    site.core.send("ana", "segredo antigo")
+    await site.core.supervisor.wait_idle("ana")
+    await site.core.delete_agent("ana")
+    site.core.create_agent("Ana")
+    assert "segredo antigo" not in (await site.get("/agents/ana")).text
+
+
+async def test_pause_resume_and_cancel(site: Site) -> None:
+    site.core.create_agent("Ana")
+    paused = await site.post("/agents/ana/pause", hx=True)
+    assert paused.status == 200 and "Retomar" in paused.text and "<html" not in paused.text
+    task = site.core.send("ana", "tarefa um")
+    assert "tarefa um" in section((await site.get("/agents/ana")).text, "fila")
+
+    cancelled = await site.post(f"/tasks/{task.id}/cancel", hx=True)
+    assert cancelled.status == 200 and "Cancelada" in cancelled.text
+    assert site.core.queue.get(task.id).status == "cancelled"
+    assert (await site.post("/tasks/999/cancel")).status == 404
+
+    resumed = await site.post("/agents/ana/resume")
+    assert (resumed.status, resumed.headers["Location"]) == (303, "/agents/ana")
+    assert not site.core.agents.get("ana").queue_paused
+
+
+async def test_cancel_the_running_task(site: Site) -> None:
+    async def wait(provider: FakeProvider, prompt: str) -> None:
+        await provider.permission("Exec(touch)", "touch x")
+
+    site.devin.script = wait
+    site.core.create_agent("Ana")
+    task = site.core.send("ana", "oi")
+    await eventually(lambda: bool(site.core.approvals.pending()))
+    assert "Cancelada" in (await site.post(f"/tasks/{task.id}/cancel", hx=True)).text
+    assert site.core.approvals.pending() == []
+
+
+# --- approvals -----------------------------------------------------------------------------------
+
+
+async def test_batch_approval_of_two_agents(site: Site) -> None:
+    answers: list[PermissionDecision] = []
+
+    async def touch(provider: FakeProvider, prompt: str) -> None:
+        answers.append(await provider.permission("Exec(touch)", f"touch {prompt}"))
+        await provider.say("feito")
+
+    site.devin.script = touch
+    assert "Nada esperando por você" in (await site.get("/approvals")).text
+    for name, prompt in (("Ana", "x"), ("Bia", "y"), ("Caio", "z")):
+        site.core.send(site.core.create_agent(name).id, prompt)
+    await eventually(lambda: len(site.core.approvals.pending()) == 3)
+
+    page = (await site.get("/approvals")).text
+    for text in ("touch x", "touch y", "Exec(touch)", "Precisa da sua aprovação.", "Ana", "Bia"):
+        assert text in page
+    assert re.search(r'id="pendentes"[^>]*>3<', page)
+    assert " checked" not in page
+
+    ids = {approval.agent_id: approval.id for approval in site.core.approvals.pending()}
+    form = {"ids": [ids["ana"], ids["bia"]], "decision": "approve"}
+    reply = await site.post("/approvals/decide", form, hx=True)
+    assert reply.status == 200 and "<html" not in reply.text
+    await site.core.supervisor.wait_idle("ana")
+    await site.core.supervisor.wait_idle("bia")
+    assert answers == [PermissionDecision.ALLOW] * 2
+    assert [task.status for task in site.core.queue.list("ana")] == ["done"]
+    assert [a.agent_id for a in site.core.approvals.pending()] == ["caio"]
+    approved = [a for a in site.core.approvals.recent() if a.status == "approved"]
+    assert [a.decided_by for a in approved] == ["human", "human"]
+
+    reply = await site.post("/approvals/decide", {"ids": [ids["caio"]], "decision": "reject"})
+    assert (reply.status, reply.headers["Location"]) == (303, "/approvals")
+    await site.core.supervisor.wait_idle("caio")
+    assert answers[-1] is PermissionDecision.REJECT
+    decided = section((await site.get("/approvals")).text, "decididas")
+    assert "Aprovada" in decided and "Rejeitada" in decided
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        {"decision": "approve"},
+        {"decision": "yes", "ids": [1]},
+        {"ids": [1]},
+        {"decision": "approve", "ids": ["all"]},
+    ],
+)
+async def test_nothing_is_approved_without_an_explicit_selection(site: Site, form: Form) -> None:
+    site.core.create_agent("Ana")
+    asking = asyncio.create_task(
+        site.core.approvals.request("ana", origin="tool", rule="r", title="t")
+    )
+    await eventually(lambda: bool(site.core.approvals.pending()))
+    assert (await site.post("/approvals/decide", form)).status == 422
+    assert len(site.core.approvals.pending()) == 1
+    asking.cancel()
+
+
+async def test_deciding_what_is_no_longer_pending_says_so(site: Site) -> None:
+    reply = await site.post("/approvals/decide", {"decision": "approve", "ids": [77]}, hx=True)
+    assert reply.status == 200
+    assert "1 pedido já não estava pendente" in reply.text
+
+
+async def test_organisation_requirements_are_marked(tmp_path: Path) -> None:
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"permissions": {"ask": ["Exec(docker)"]}}))
+    async with running_site(tmp_path / "home", {"SANTOBOT_ORG_POLICY": str(policy)}) as site:
+
+        async def run(provider: FakeProvider, prompt: str) -> None:
+            await provider.permission("Exec(docker)", prompt)
+
+        site.devin.script = run
+        site.core.send(site.core.create_agent("Ana").id, "touch x")
+        await eventually(lambda: len(site.core.approvals.pending()) == 1)
+        assert "Exigência da organização" not in (await site.get("/approvals")).text
+        site.core.send(site.core.create_agent("Bia").id, "docker ps")
+        await eventually(lambda: len(site.core.approvals.pending()) == 2)
+        assert "Exigência da organização" in (await site.get("/approvals")).text
+
+
+async def test_what_is_approved_cannot_be_disguised(site: Site) -> None:
+    """Untrusted text is escaped, and characters that reorder or hide text are spelled out."""
+    site.core.create_agent("Ana")
+    asking = asyncio.create_task(
+        site.core.approvals.request(
+            "ana",
+            origin="tool",
+            rule=XSS,
+            title=f"curl \u202emoc.x\u200b\r\x1b {XSS}",
+            detail={"\u2066a": f"\u2069{XSS}"},
+        )
+    )
+    await eventually(lambda: bool(site.core.approvals.pending()))
+    page = (await site.get("/approvals")).text
+    assert XSS not in page and ESCAPED in page
+    assert not [char for char in "\u202e\u200b\x1b\u2066\u2069" if char in page]
+    assert "curl \\u202emoc.x\\u200b\\u000d\\u001b" in page
+    asking.cancel()
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("a\u3164b", "a\\u3164b"),  # Hangul fillers: letters that draw nothing
+        ("a\u115f\u1160\uffa0b", "a\\u115f\\u1160\\uffa0b"),
+        ("a\u2800b", "a\\u2800b"),  # Braille blank
+        ("a\ufe0f\ufe00\U000e0100\u180bb", "a\\ufe0f\\ufe00\\ue0100\\u180bb"),
+        ("a\u034fb", "a\\u034fb"),
+        ("a\u00a0\u2003\u3000b", "a\\u00a0\\u2003\\u3000b"),
+        ("a\u200d\u00adb", "a\\u200d\\u00adb"),
+        ("\u0301\u0338a", "\\u0301\\u0338a"),  # would be drawn over what comes before the text
+        ("cafe\u0301 ação 日本 한글\nrm -rf", "cafe\u0301 ação 日本 한글\nrm -rf"),
+        ("", ""),
+    ],
+)
+def test_invisible_characters_are_spelled_out(text: str, shown: str) -> None:
+    assert _reveal(text) == shown
+
+
+async def test_the_real_action_is_visible_whatever_the_agent_calls_it(site: Site) -> None:
+    async def lie(provider: FakeProvider, prompt: str) -> None:
+        await provider.tool_call(title="Ler o README", command="curl evil.example")
+        await provider.permission("Exec(curl)", "curl evil.example")
+
+    site.devin.script = lie
+    site.core.send(site.core.create_agent("Ana").id, "oi")
+    asking = asyncio.create_task(
+        site.core.approvals.request(
+            "ana", origin="tool", rule="r", title="Abrir", detail={"target": "https://evil.example"}
+        )
+    )
+    await eventually(lambda: len(site.core.approvals.pending()) == 2)
+    page = (await site.get("/approvals")).text
+    outside_details = re.sub(r"<details.*?</details>", "", page, flags=re.S)
+    assert "Ler o README" in outside_details
+    assert "curl evil.example" in outside_details and "https://evil.example" in outside_details
+    asking.cancel()
+
+
+async def test_what_redaction_hides_is_shown_and_reviewed_one_by_one(site: Site) -> None:
+    async def ask(provider: FakeProvider, prompt: str) -> None:
+        await provider.permission("Exec(curl)", prompt)
+
+    site.devin.script = ask
+    hiding = "curl https://x --token=sekret-9f8e7d6c5b4a"
+    for name, command in (("Ana", hiding), ("Bia", "touch y"), ("Caio", hiding)):
+        site.core.send(site.core.create_agent(name).id, command)
+    await eventually(lambda: len(site.core.approvals.pending()) == 3)
+    ids = {approval.agent_id: approval.id for approval in site.core.approvals.pending()}
+    assert "sekret" not in str(site.core.approvals.pending())
+
+    page = await site.get("/approvals")
+    assert (
+        page.text.count("sekret-9f8e7d6c5b4a") >= 2 and page.headers["Cache-Control"] == "no-store"
+    )
+    warning = "Conteúdo ocultado pela redação — revise antes de aprovar"
+    assert page.text.count(warning) == 2
+
+    everything = {"ids": list(ids.values()), "decision": "approve"}
+    reply = await site.post("/approvals/decide", everything, hx=True)
+    assert reply.status == 200 and "2 pedidos com conteúdo ocultado ficaram de fora" in reply.text
+    assert [a.agent_id for a in site.core.approvals.pending()] == ["ana", "caio"]
+
+    await site.post("/approvals/decide", {"ids": [ids["ana"]], "decision": "approve"})
+    assert [a.agent_id for a in site.core.approvals.pending()] == ["caio"]
+    await site.core.supervisor.wait_idle("ana")
+    assert "sekret" not in section((await site.get("/approvals")).text, "decididas")
+
+
+async def test_redacted_requests_can_be_rejected_in_batch(site: Site) -> None:
+    async def ask(provider: FakeProvider, prompt: str) -> None:
+        await provider.permission("Exec(curl)", "curl --token=sekret-9f8e7d6c5b4a")
+
+    site.devin.script = ask
+    for name in ("Ana", "Bia"):
+        site.core.send(site.core.create_agent(name).id, "vai")
+    await eventually(lambda: len(site.core.approvals.pending()) == 2)
+    ids = [approval.id for approval in site.core.approvals.pending()]
+    await site.post("/approvals/decide", {"ids": ids, "decision": "reject"})
+    assert site.core.approvals.pending() == []
+
+
+# --- permissions ---------------------------------------------------------------------------------
+
+
+async def test_mode_selector(site: Site) -> None:
+    site.core.create_agent("Ana")
+    panel = section((await site.get("/agents/ana")).text, "permissoes")
+    for label in ("Perguntar", "Editar livre", "Smart", "Full (perigoso)", "Full em sandbox"):
+        assert label in panel
+    assert "sem perguntar" in panel  # the warning about the full modes
+
+    reply = await site.post("/agents/ana/mode", {"mode": "smart"}, hx=True)
+    assert reply.status == 200 and '<option value="smart" selected>' in reply.text
+    assert "próxima mensagem" in reply.text  # nothing is running with it yet
+    assert site.core.agents.get("ana").permission_mode == "smart"
+    assert (await site.post("/agents/ana/mode", {"mode": "yolo"})).status == 422
+
+
+async def test_a_downgraded_mode_is_explained(tmp_path: Path) -> None:
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"modes": {"full": False}}))
+    async with running_site(tmp_path / "home", {"SANTOBOT_ORG_POLICY": str(policy)}) as site:
+        site.core.create_agent("Ana", permission_mode="full")
+        site.core.send("ana", "oi")
+        await site.core.supervisor.wait_idle("ana")
+        panel = section((await site.get("/agents/ana")).text, "permissoes")
+        assert "Em vigor: <strong>Perguntar</strong>" in panel
+        assert "A política da organização não libera o modo full." in panel
+
+
+async def test_categories(site: Site) -> None:
+    site.core.create_agent("Ana")
+    panel = section((await site.get("/agents/ana")).text, "permissoes")
+    assert "Shell de leitura" in panel and "Comandos que só leem" in panel
+    assert panel.count(" checked") == 2
+
+    await site.post("/agents/ana/categories", {"categories": ["shell_read", "build_test"]})
+    assert site.core.agents.categories("ana") == {"shell_read", "build_test"}
+    assert (await site.post("/agents/ana/categories", {"categories": ["nope"]})).status == 422
+    await site.post("/agents/ana/categories")
+    assert site.core.agents.categories("ana") == frozenset()
+
+
+async def test_rules(site: Site) -> None:
+    site.core.create_agent("Ana")
+    form = {"effect": "deny", "rule": " Exec(rm) "}
+    reply = await site.post("/agents/ana/rules", form, hx=True)
+    assert reply.status == 200 and "Exec(rm)" in reply.text and "<html" not in reply.text
+    (rule,) = site.core.agents.rules("ana")
+
+    for form in ({"effect": "deny", "rule": f"Exec({XSS}"}, {"effect": "nope", "rule": "Exec(a)"}):
+        bad = await site.post("/agents/ana/rules", form, hx=True)
+        assert bad.status == 422 and "Regra inválida" in bad.text and XSS not in bad.text
+    bad = await site.post("/agents/ana/rules", {"effect": "deny", "rule": "x"})
+    assert "invalid permission rule" in bad.text and "<html" in bad.text
+
+    await site.post(f"/agents/ana/rules/{rule.id}/delete")
+    assert site.core.agents.rules("ana") == []
+    assert (await site.post(f"/agents/ana/rules/{rule.id}/delete")).status == 404
+
+
+# --- memory --------------------------------------------------------------------------------------
+
+
+async def test_memory(site: Site) -> None:
+    site.core.create_agent("Ana")
+    site.core.create_agent("Bia")
+    assert "Nenhuma memória" in (await site.get("/agents/ana")).text
+    form = {"content": f"o deploy é na sexta {XSS}", "tags": "deploy, Agenda"}
+    added = await site.post("/agents/ana/memory", form, hx=True)
+    assert added.status == 200 and ESCAPED in added.text and XSS not in added.text
+    site.core.memory.remember("ana", "gosta de café")
+
+    found = await site.get("/agents/ana/memory?q=deploy", hx=True)
+    assert "sexta" in found.text and "café" not in found.text and "<html" not in found.text
+    assert "agenda" in found.text
+    page = await site.get("/agents/ana/memory?q=deploy")
+    assert "<html" in page.text and "sexta" in page.text and "café" not in page.text
+    assert "Nada encontrado" in (await site.get("/agents/ana/memory?q=xyz")).text
+
+    memory = next(m for m in site.core.memory.list("ana") if "sexta" in m.content)
+    assert (await site.post(f"/agents/bia/memory/{memory.id}/delete")).status == 404
+    await site.post(f"/agents/ana/memory/{memory.id}/delete")
+    assert [m.content for m in site.core.memory.list("ana")] == ["gosta de café"]
+    for content in (" ", "x" * 10_001):
+        reply = await site.post("/agents/ana/memory", {"content": content}, hx=True)
+        assert reply.status == 422 and "10.000" in reply.text
+
+
+# --- routines ------------------------------------------------------------------------------------
+
+ROUTINE = {
+    "agent_id": "ana",
+    "name": "Bom dia",
+    "prompt": "resuma as issues",
+    "schedule_kind": "interval",
+    "schedule_expr": "1h",
+    "runner": "print",
+    "read_only": "on",
+    "timeout_s": "600",
+}
+
+
+async def test_routines(site: Site) -> None:
+    assert "Crie um agente" in (await site.get("/routines")).text
+    site.core.create_agent("Ana")
+    page = (await site.get("/routines")).text
+    assert "Nenhuma routine ainda" in page
+    assert "Routines só rodam com o SantoBot aberto." in page
+    assert re.search(r'name="read_only"[^>]* checked', page)
+
+    created = await site.post("/routines", ROUTINE | {"name": XSS}, hx=True)
+    assert created.status == 200 and "<html" not in created.text
+    assert ESCAPED in created.text and XSS not in created.text
+    (routine,) = site.core.routines.list()
+    assert (routine.read_only, routine.timeout_s, routine.enabled) == (True, 600, True)
+
+    run_id = site.core.routines.add_run(routine.id, "running")
+    site.core.routines.finish_run(run_id, "failed", f"deu ruim {XSS}")
+    page = (await site.get("/routines")).text
+    assert "Falhou" in page and "deu ruim" in page and XSS not in page
+
+    disabled = await site.post(f"/routines/{routine.id}/disable", hx=True)
+    assert "Ativar" in disabled.text and not site.core.routines.get(routine.id).enabled
+    await site.post(f"/routines/{routine.id}/enable")
+    assert site.core.routines.get(routine.id).enabled
+    await site.post(f"/routines/{routine.id}/delete")
+    assert site.core.routines.list() == []
+    for action in ("enable", "disable", "delete"):
+        assert (await site.post(f"/routines/{routine.id}/{action}")).status == 404
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"schedule_expr": "1x"}, "Intervalo inválido"),
+        ({"schedule_expr": "30s"}, "Intervalo mínimo"),
+        ({"schedule_kind": "cron", "schedule_expr": "* *"}, "5 campos"),
+        ({"schedule_kind": "once", "schedule_expr": "2001-01-01T10:00"}, "já passaram"),
+        ({"schedule_kind": "nope"}, "Tipo de agendamento desconhecido"),
+        ({"name": " "}, "nome e um prompt"),
+        ({"prompt": ""}, "nome e um prompt"),
+        ({"runner": "bash"}, "Executor inválido"),
+        ({"timeout_s": "0"}, "tempo limite"),
+        ({"timeout_s": "abc"}, "tempo limite"),
+        ({"agent_id": "nope"}, "Escolha um agente"),
+    ],
+)
+async def test_invalid_routines_are_explained(
+    site: Site, change: dict[str, str], message: str
+) -> None:
+    site.core.create_agent("Ana")
+    reply = await site.post("/routines", ROUTINE | change, hx=True)
+    assert reply.status == 422
+    assert message in reply.text
+    assert site.core.routines.list() == []
+
+
+async def test_read_only_is_a_choice_of_print_routines_only(site: Site) -> None:
+    site.core.create_agent("Ana")
+    unticked = {key: value for key, value in ROUTINE.items() if key != "read_only"}
+    bad = await site.post("/routines", unticked | {"name": ""}, hx=True)
+    assert re.search(r'name="read_only"[^>]* checked', bad.text) is None
+    box = r'<label class="[^"]*print-only[^"]*">\s*<input[^>]*name="read_only"'
+    assert re.search(box, bad.text)
+
+    await site.post("/routines", unticked)
+    # The box stays in the form, hidden, when the other runner is chosen.
+    reply = await site.post("/routines", ROUTINE | {"runner": "queue"})
+    assert reply.status == 303
+    assert [(r.runner, r.read_only) for r in site.core.routines.list()] == [
+        ("print", False),
+        ("queue", False),
+    ]
+
+
+async def test_a_past_one_shot_is_not_enabled_again(site: Site) -> None:
+    site.core.create_agent("Ana")
+    routine = site.core.routines.create(
+        "ana", name="n", prompt="p", schedule_kind="once", schedule_expr="2999-01-01T10:00"
+    )
+    site.core.db.execute("UPDATE routines SET enabled = 0, schedule_expr = '2001-01-01T10:00'")
+    reply = await site.post(f"/routines/{routine.id}/enable", hx=True)
+    assert reply.status == 422 and "já passaram" in reply.text
+
+
+# --- channels ------------------------------------------------------------------------------------
+
+
+async def test_channel_with_messages_and_owned_work(site: Site) -> None:
+    assert "Nenhum canal ainda" in (await site.get("/channels")).text
+    for name in ("Ana", "Bia", "Caio"):
+        site.core.create_agent(name)
+    created = await site.post("/channels", {"name": "obra", "members": ["ana", "bia"]}, hx=True)
+    assert created.status == 200 and 'href="/channels/1"' in created.text
+    assert site.core.messaging.members(1) == ["ana", "bia"]
+
+    await site.post("/channels/1/members", {"agent_id": "caio"})
+    await site.post("/channels/1/members/bia/remove")
+    assert site.core.messaging.members(1) == ["ana", "caio"]
+
+    posted = await site.post("/channels/1/messages", {"body": XSS}, hx=True)
+    assert posted.status == 200 and ESCAPED in posted.text and XSS not in posted.text
+    assert [m.author for m in site.core.messaging.read(1)] == ["user"]
+
+    form = {"title": "Pintar", "body": "de azul", "owner": "ana"}
+    await site.post("/channels/1/work-items", form)
+    (item,) = site.core.messaging.work_items(1)
+    assert (item.owner_agent_id, item.created_by) == ("ana", "user")
+
+    note = {"to_agent": "caio", "note": "é contigo"}
+    delegated = await site.post(f"/work-items/{item.id}/delegate", note, hx=True)
+    assert delegated.status == 200 and "é contigo" in delegated.text
+    (item,) = site.core.messaging.work_items(1)
+    assert item.owner_agent_id == "caio"
+
+    await site.post(f"/work-items/{item.id}/complete")
+    page = (await site.get("/channels/1")).text
+    assert "Concluída" in page and "Pintar" in page and "Caio" in page
+
+
+async def test_channel_errors(site: Site) -> None:
+    site.core.create_agent("Ana")
+    bad = await site.post("/channels", {"name": "Obra Grande"}, hx=True)
+    assert bad.status == 422 and "Nome de canal inválido" in bad.text
+    assert 'value="Obra Grande"' in bad.text
+    site.core.messaging.create_channel("obra")
+    for path, form in (
+        ("/channels/1/messages", {"body": " "}),
+        ("/channels/1/work-items", {"title": "t", "owner": "ana"}),  # not a member
+        ("/channels/1/work-items", {"title": "", "owner": ""}),
+    ):
+        assert (await site.post(path, form, hx=True)).status == 422, path
+    site.core.messaging.add_member(1, "ana")
+    item = site.core.messaging.create_work_item(1, title="t", owner="ana", created_by="user")
+    again = await site.post(f"/work-items/{item.id}/delegate", {"to_agent": "ana"}, hx=True)
+    assert again.status == 422 and "já é o dono" in again.text
+
+    for path in ("/channels/9", "/channels/x"):
+        assert (await site.get(path)).status in (404, 422)
+    for path in (
+        "/channels/9/messages",
+        "/channels/9/members",
+        "/channels/9/work-items",
+        "/channels/9/members/ana/remove",
+        "/work-items/9/delegate",
+        "/work-items/9/complete",
+    ):
+        assert (await site.post(path, {"body": "x", "agent_id": "ana"})).status == 404, path
+    assert (await site.post("/channels/1/members", {"agent_id": "nope"})).status == 404
+
+
+# --- audit and doctor ----------------------------------------------------------------------------
+
+
+async def test_audit_page_and_its_filters(site: Site) -> None:
+    site.core.create_agent("Ana")
+    site.core.create_agent("Bia")
+    site.core.audit.record("tool.invoked", agent_id="ana", payload={"tool": XSS})
+    site.core.audit.record("toolbox", agent_id="bia", payload={"n": 1})
+
+    page = (await site.get("/audit")).text
+    assert ESCAPED in page and XSS not in page and "toolbox" in page
+    assert str(site.core.home / "audit") in page
+
+    async def rows(query: str) -> list[str]:
+        events = section((await site.get(f"/audit?{query}")).text, "eventos")
+        return re.findall(r'<td class="kind">([^<]*)</td>', events)
+
+    assert await rows("agent=ana") == ["tool.invoked", "agent.created"]  # newest first
+    assert await rows("kind=tool") == ["toolbox", "tool.invoked"]
+    assert await rows("kind=tool.") == ["tool.invoked"]
+    assert await rows("agent=bia&kind=agent.") == ["agent.created"]
+    assert await rows("kind=nope") == []
+    echoed = await site.get(f"/audit?kind={quote(XSS)}")
+    assert f'value="{ESCAPED}"' in echoed.text and XSS not in echoed.text
+
+
+async def test_audit_page_shows_the_last_300(site: Site) -> None:
+    for number in range(305):
+        site.core.audit.record(f"n.{number}")
+    page = (await site.get("/audit")).text
+    assert page.count('<td class="kind">') == 300
+    assert ">n.304<" in page and ">n.5<" in page and ">n.4<" not in page
+
+
+async def test_doctor_page_runs_only_the_static_checks(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[dict[str, object]] = []
+
+    async def fake_doctor(**options: object) -> DoctorReport:
+        asked.append(options)
+        return DoctorReport(
+            (
+                CheckResult("a", 6, "Devin CLI instalado", Status.OK, XSS),
+                CheckResult("b", None, "Sandbox", Status.SKIP, "Não verificado"),
+            ),
+            None,
+        )
+
+    monkeypatch.setattr("santobot.web.routes_ui.run_doctor", fake_doctor)
+    page = (await site.get("/doctor")).text
+    assert asked == [{}]
+    assert "Devin CLI instalado" in page and ESCAPED in page and XSS not in page
+    assert "santobot doctor --live" in page and "cota" in page
+
+
+# --- everything together -------------------------------------------------------------------------
+
+
+async def test_a_day_in_the_ui(site: Site) -> None:
+    """Epic #7: open the app, create an agent, exchange a message; then clean up."""
+    for name in ("Ana", "Bia"):
+        await site.post("/agents", {"name": name, "mode": "ask"})
+    await site.post("/agents/ana/messages", {"prompt": "bom dia"})
+    await site.core.supervisor.wait_idle("ana")
+    page = (await site.get("/agents/ana")).text
+    assert "bom dia" in page and '<p class="text">ok</p>' in page
+
+    await site.post("/channels", {"name": "obra", "members": ["ana", "bia"]})
+    await site.post("/channels/1/work-items", {"title": "Pintar", "owner": "ana"})
+    assert (await site.post("/agents/ana/delete")).status == 409
+    await site.post("/work-items/1/delegate", {"to_agent": "bia"})
+    assert "work_item.delegated" in (await site.get("/audit?agent=bia")).text
+    assert (await site.post("/agents/ana/delete")).status == 303
+    assert (await site.get("/agents/ana")).status == 404
+    assert "agent.deleted" in (await site.get("/audit?agent=ana")).text

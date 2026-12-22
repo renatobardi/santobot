@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+  # The license report has non-ASCII author names; Windows would default to cp1252.
+  PYTHONUTF8: "1"
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows is not supported yet: 32 tests fail there (issue #43).
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.13"]
+    runs-on: ${{ matrix.os }}
+    # The suite takes about two minutes; a hang must not hold a runner for hours.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e ".[dev]"
+      - run: ruff check src tests scripts
+      - run: ruff format --check src tests scripts
+      - run: mypy
+      - run: pytest -q
+
+  licenses:
+    # Platform markers pull in different dependencies, so each OS is checked.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # Only what is shipped (plus the report tool): no dev dependencies here.
+      # A fresh venv, because runner images preinstall packages we do not ship.
+      # setuptools is the venv's own seed on Python 3.11 and declares no license field.
+      # -s lists packages pip-licenses hides by default, so nothing escapes the check.
+      # Redirect instead of --output-file, which exits non-zero on success.
+      - shell: bash
+        run: |
+          python -m venv .venv-licenses
+          . .venv-licenses/bin/activate 2>/dev/null || . .venv-licenses/Scripts/activate
+          python -m pip install ".[browser,computer]" pip-licenses
+          pip-licenses -s --from=mixed --format=json > licenses.json
+          python scripts/check_licenses.py licenses.json --ignore santobot --ignore setuptools

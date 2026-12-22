@@ -1,0 +1,193 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import signal
+import subprocess
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fakes.fake_provider import FakeDevin, FakeProvider
+from santobot.db import Database
+from santobot.web import server
+from santobot.web.auth import Keys
+from santobot.web.server import Running, serve
+from web import COOKIE, Reply, eventually, fetch
+
+
+async def start(home: Path, **options: Any) -> tuple[asyncio.Task[None], Running]:
+    ready: asyncio.Future[Running] = asyncio.get_running_loop().create_future()
+    task = asyncio.create_task(serve(home, ready=ready.set_result, **options))
+    await asyncio.wait({task, ready}, return_when=asyncio.FIRST_COMPLETED)
+    if task.done():
+        await task
+    return task, ready.result()
+
+
+async def stop(task: asyncio.Task[None]) -> None:
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+class Browser:
+    """Opens the link like a browser would and then uses what it was given."""
+
+    def __init__(self, running: Running) -> None:
+        self._port = running.port
+        self._headers: dict[str, str] = {"Origin": f"http://127.0.0.1:{running.port}"}
+        self.secrets: list[str] = []
+
+    async def open(self, url: str) -> Reply:
+        first = await self._fetch("GET", url.partition(str(self._port))[2])
+        # The part after the # stays in the browser, out of reach of any server.
+        page, _, csrf = first.headers["Location"].partition("#csrf=")
+        assert (first.status, page) == (303, "/") and csrf
+        cookie = first.headers["Set-Cookie"].split(";")[0]
+        self._headers["Cookie"] = cookie
+        self._headers["X-CSRF-Token"] = csrf
+        self.secrets = [cookie.removeprefix(f"{COOKIE}="), csrf]
+        return await self._fetch("GET", "/")
+
+    async def get(self, path: str) -> Reply:
+        return await self._fetch("GET", path)
+
+    async def post(self, path: str, body: str) -> Reply:
+        kind = {"Content-Type": "application/x-www-form-urlencoded"}
+        return await self._fetch("POST", path, body.encode(), kind)
+
+    async def _fetch(
+        self, method: str, path: str, body: bytes | None = None, extra: Mapping[str, str] = {}
+    ) -> Reply:
+        headers = {**self._headers, **extra}
+        return await asyncio.to_thread(fetch, self._port, method, path, body=body, headers=headers)
+
+
+async def test_serve_gives_a_working_url_and_stops_cleanly(tmp_path: Path) -> None:
+    devin = FakeDevin()
+    task, running = await start(tmp_path / "home", provider_factory=devin.factory)
+    assert running.url == f"http://127.0.0.1:{running.port}/?token={running.token}"
+    browser = Browser(running)
+    home = await browser.open(running.url)
+    assert home.status == 200 and "Agentes" in home.text
+
+    assert (await browser.post("/agents", "name=Ana&mode=ask")).status == 303
+    assert (await browser.post("/agents/ana/messages", "prompt=oi")).status == 303
+    await eventually(lambda: bool(devin.spawned and devin.last.prompts))
+    # The agents reach the bridge where the server really listens.
+    env = devin.last.mcp_servers[0].env
+    assert env["SANTOBOT_BRIDGE_URL"] == f"http://127.0.0.1:{running.port}"
+
+    await stop(task)
+    assert devin.last.closed
+    with pytest.raises(ConnectionError):
+        await browser.get("/")
+
+
+async def test_each_start_has_its_own_secrets_and_none_is_stored(tmp_path: Path) -> None:
+    secrets: list[str] = []
+    for _ in range(2):
+        task, running = await start(tmp_path / "home", provider_factory=FakeDevin().factory)
+        browser = Browser(running)
+        await browser.open(running.url)
+        secrets += [running.token, *browser.secrets]
+        await stop(task)
+    assert len(set(secrets)) == 6 and min(map(len, secrets)) >= 43
+    for path in (tmp_path / "home").rglob("*"):
+        if path.is_file():
+            content = path.read_bytes()
+            assert not [secret for secret in secrets if secret.encode() in content], path
+
+
+async def test_the_secrets_are_redacted_from_the_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keys = Keys("launch-9f8e7d6c5b", "session-9f8e7d6c5b", "csrf-9f8e7d6c5b")
+    monkeypatch.setattr(server, "Keys", lambda: keys)
+
+    async def leak(provider: FakeProvider, prompt: str) -> None:
+        await provider.say(f"achei {keys.launch}, {keys.session} e {keys.csrf}")
+
+    devin = FakeDevin()
+    devin.script = leak
+    task, running = await start(tmp_path / "home", provider_factory=devin.factory)
+    browser = Browser(running)
+    await browser.open(running.url)
+    await browser.post("/agents", "name=Ana")
+    await browser.post("/agents/ana/messages", "prompt=oi")
+    async with asyncio.timeout(5):
+        while "achei" not in (page := await browser.get("/agents/ana")).text:
+            pass
+    assert "achei [REDACTED], [REDACTED] e [REDACTED]" in page.text
+    await stop(task)
+
+
+async def test_open_uses_the_browser_only_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr("webbrowser.open", opened.append)
+    for wanted in (False, True):
+        task, running = await start(
+            tmp_path / "home", provider_factory=FakeDevin().factory, open_browser=wanted
+        )
+        await stop(task)
+    assert opened == [running.url]
+
+
+async def test_a_failed_start_releases_everything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed: list[Database] = []
+    close = Database.close
+
+    def spy(db: Database) -> None:
+        closed.append(db)
+        close(db)
+
+    def fail(*args: object, **options: object) -> None:
+        raise RuntimeError("no app")
+
+    monkeypatch.setattr(Database, "close", spy)
+    monkeypatch.setattr(server, "create_app", fail)
+    with pytest.raises(RuntimeError, match="no app"):
+        await serve(tmp_path / "home", provider_factory=FakeDevin().factory)
+    assert len(closed) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize(
+    ("name", "background"),
+    [("SIGINT", False), ("SIGTERM", False), ("SIGHUP", False), ("SIGTERM", True)],
+)
+def test_the_real_command_ends_well_on_signals(tmp_path: Path, name: str, background: bool) -> None:
+    home = tmp_path / "home"
+    command = [sys.executable, "-m", "santobot", "serve", "--home", str(home)]
+    if background:  # what a script's `santobot serve &` starts with
+        command = ["/bin/sh", "-c", "trap '' INT; exec \"$@\"", "sh", *command]
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONUNBUFFERED": ""},
+    )
+    try:
+        assert process.stdout is not None
+        line = process.stdout.readline()
+        found = re.fullmatch(r"SantoBot em http://127\.0\.0\.1:(\d+)/\?token=([\w-]{43})\n", line)
+        assert found is not None, line
+        assert "Ctrl-C" in process.stdout.readline()
+        assert fetch(int(found[1]), "GET", f"/?token={found[2]}").status == 303
+        process.send_signal(getattr(signal, name))
+        out, err = process.communicate(timeout=20)
+    finally:
+        process.kill()
+        process.wait()
+    assert (process.returncode, out, err) == (0, "", "")
+    assert not (home / "santobot.db-wal").exists()  # the database was closed, not abandoned

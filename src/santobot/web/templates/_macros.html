@@ -1,0 +1,25 @@
+{# Attributes of a form that replaces the element `target`, and still posts without HTMX. #}
+{% macro posts(url, target) -%}
+method="post" action="{{ url }}" hx-post="{{ url }}" hx-target="#{{ target }}" hx-swap="outerHTML" hx-disabled-elt="find button"
+{%- endmacro %}
+
+{# An element that app.js fetches again from `url` when one of `kinds` happens. #}
+{% macro refreshed(url, kinds, agent="") -%}
+data-from="{{ url }}" data-refresh="{{ kinds }}"{% if agent %} data-agent="{{ agent }}"{% endif %}
+{%- endmacro %}
+
+{% macro when(ts) -%}
+<time datetime="{{ ts }}">{{ ts | local }}</time>
+{%- endmacro %}
+
+{% macro problem(message) %}
+{% if message %}
+<p class="notice error" role="alert">{{ message }}</p>
+{% endif %}
+{% endmacro %}
+
+{% macro options(choices, selected) %}
+{% for value, label in choices.items() %}
+<option value="{{ value }}"{% if value == selected %} selected{% endif %}>{{ label }}</option>
+{% endfor %}
+{% endmacro %}

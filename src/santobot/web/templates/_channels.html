@@ -1,0 +1,38 @@
+{% import "_macros.html" as ui %}
+<div id="canais" class="stack">
+  <section class="card" aria-label="Lista de canais">
+  {% if rows %}
+    <ul class="rows">
+    {% for channel, members in rows %}
+      <li>
+        <a class="row-main" href="/channels/{{ channel.id }}"><strong>#{{ channel.name }}</strong></a>
+        <span class="muted">{% for member in members %}{{ names.get(member, member) }}{% if not loop.last %}, {% endif %}{% else %}sem membros{% endfor %}</span>
+      </li>
+    {% endfor %}
+    </ul>
+  {% else %}
+    <p class="empty">Nenhum canal ainda. Crie o primeiro abaixo.</p>
+  {% endif %}
+  </section>
+  <section class="card" aria-labelledby="novo-canal">
+    <h2 id="novo-canal">Novo canal</h2>
+    {{ ui.problem(error) }}
+    <form {{ ui.posts("/channels", "canais") }}>
+      <label>Nome <span class="hint">letras minúsculas, números e hífen</span>
+        <input name="name" value="{{ form.name }}" required maxlength="40" autocomplete="off" spellcheck="false">
+      </label>
+      {% if names %}
+      <fieldset>
+        <legend>Membros</legend>
+        {% for id, name in names.items() %}
+        <label class="check">
+          <input type="checkbox" name="members" value="{{ id }}"{% if id in form.members %} checked{% endif %}>
+          <span>{{ name }}</span>
+        </label>
+        {% endfor %}
+      </fieldset>
+      {% endif %}
+      <div class="actions"><button class="primary">Criar canal</button></div>
+    </form>
+  </section>
+</div>

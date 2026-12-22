@@ -1,0 +1,9 @@
+{# What every address answers to a mere navigation; app.js then asks for the real page. #}
+{% extends "base.html" %}
+{% block title %}Abrindo{% endblock %}
+{% block body %}
+  <main id="conteudo" tabindex="-1">
+    <div id="aviso" role="alert"><p class="muted">Carregando…</p></div>
+    <noscript><p class="notice error">O SantoBot precisa de JavaScript para funcionar.</p></noscript>
+  </main>
+{% endblock %}

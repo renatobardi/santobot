@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {# 404, 409 and 422 carry a message to show; htmx would drop them by default. #}
+  <meta name="htmx-config" content='{"allowEval":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"404|409|422","swap":true},{"code":"[45]..","swap":false,"error":true}]}'>
+  <title>{% block title %}{% endblock %} · SantoBot</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/vendor/htmx.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+{% block body %}
+  <a class="skip" href="#conteudo">Pular para o conteúdo</a>
+  <header class="side">
+    <a class="brand" href="/">SantoBot</a>
+    <nav aria-label="Principal">
+      <ul>
+      {% set here = request.url.path %}
+      {% for url, label in [("/", "Agentes"), ("/approvals", "Aprovações"), ("/routines", "Routines"), ("/channels", "Canais"), ("/audit", "Auditoria"), ("/doctor", "Diagnóstico")] %}
+        {% set current = here == url or (url != "/" and here.startswith(url)) or (url == "/" and here.startswith("/agents")) %}
+        <li>
+          <a href="{{ url }}"{% if current %} aria-current="page"{% endif %}>{{ label }}
+          {%- if url == "/approvals" %}
+
+            {% include "_badge.html" %}
+          {%- endif %}</a>
+        </li>
+      {% endfor %}
+      </ul>
+    </nav>
+  </header>
+  <main id="conteudo" tabindex="-1">
+    <div id="aviso" role="alert"></div>
+    {% block content %}{% endblock %}
+  </main>
+{% endblock %}
+</body>
+</html>

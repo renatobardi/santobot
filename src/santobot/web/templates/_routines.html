@@ -1,0 +1,85 @@
+{% import "_macros.html" as ui %}
+<div id="routines" class="stack">
+  <section id="lista-routines" class="card" aria-label="Lista de routines" {{ ui.refreshed("/routines", "routine.fired routine.finished routine.failed routine.timeout routine.missed routine.skipped routine.disabled") }}>
+  {% if rows %}
+    <ul class="rows">
+    {% for routine, runs in rows %}
+      <li>
+        <span class="row-main"><strong>{{ routine.name }}</strong> <span class="muted">· {{ names.get(routine.agent_id, routine.agent_id) }}</span></span>
+        <span class="tag{% if routine.enabled %} live{% endif %}">{{ "Ativa" if routine.enabled else "Desativada" }}</span>
+        <span class="row-side">
+          <form {{ ui.posts("/routines/" ~ routine.id ~ ("/disable" if routine.enabled else "/enable"), "routines") }}>
+            <button aria-label="{{ "Desativar" if routine.enabled else "Ativar" }} {{ routine.name }}">{{ "Desativar" if routine.enabled else "Ativar" }}</button>
+          </form>
+          <form {{ ui.posts("/routines/" ~ routine.id ~ "/delete", "routines") }}>
+            <button class="danger" aria-label="Excluir {{ routine.name }}">Excluir</button>
+          </form>
+        </span>
+        <span class="row-foot muted">{{ SCHEDULES[routine.schedule_kind] }} <code>{{ routine.schedule_expr }}</code> · {{ RUNNERS[routine.runner] }}
+          {%- if routine.runner == "print" %} · {{ "somente leitura" if routine.read_only else "pode editar a pasta" }}{% endif %} · próxima: {% if routine.next_run_at %}{{ ui.when(routine.next_run_at) }}{% else %}nenhuma{% endif %}</span>
+        <details class="row-foot" id="historico-routine-{{ routine.id }}">
+          <summary>Prompt e últimas execuções</summary>
+          <p class="text">{{ routine.prompt }}</p>
+          {% if runs %}
+          <table>
+            <thead><tr><th scope="col">Quando</th><th scope="col">Situação</th><th scope="col">Saída</th></tr></thead>
+            <tbody>
+            {% for run in runs %}
+              <tr>
+                <td>{{ ui.when(run.started_at) }}</td>
+                <td><span class="tag status-{{ run.status }}">{{ STATUS[run.status] }}</span></td>
+                <td><span class="text">{{ (run.output or "—")[:2000] }}</span></td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+          {% else %}
+          <p class="empty">Ainda não rodou.</p>
+          {% endif %}
+        </details>
+      </li>
+    {% endfor %}
+    </ul>
+  {% else %}
+    <p class="empty">Nenhuma routine ainda.</p>
+  {% endif %}
+  </section>
+
+  <section class="card" aria-labelledby="nova-routine">
+    <h2 id="nova-routine">Nova routine</h2>
+    {{ ui.problem(error) }}
+    {% if names %}
+    <form class="grid" {{ ui.posts("/routines", "routines") }}>
+      <label>Nome
+        <input name="name" value="{{ form.name }}" required autocomplete="off">
+      </label>
+      <label>Agente
+        <select name="agent_id">{{ ui.options(names, form.agent_id) }}</select>
+      </label>
+      <label class="wide">Prompt
+        <textarea name="prompt" rows="3" required>{{ form.prompt }}</textarea>
+      </label>
+      <label>Tipo
+        <select name="schedule_kind">{{ ui.options(SCHEDULES, form.schedule_kind) }}</select>
+      </label>
+      <label>Quando
+        <input name="schedule_expr" value="{{ form.schedule_expr }}" placeholder="1h30m" required autocomplete="off" spellcheck="false" aria-describedby="exemplos-quando">
+      </label>
+      <p class="hint wide" id="exemplos-quando">Intervalo: <code>30m</code>, <code>2h</code> · Cron: <code>0 9 * * 1-5</code> (min hora dia mês dia-semana) · Uma vez: <code>2027-01-31T14:30</code></p>
+      <label>Executor
+        <select name="runner">{{ ui.options(RUNNERS, form.runner) }}</select>
+      </label>
+      <label class="print-only">Tempo limite <span class="hint">em segundos</span>
+        <input name="timeout_s" type="number" min="1" max="86400" value="{{ form.timeout_s }}" required>
+      </label>
+      <label class="check wide print-only">
+        <input type="checkbox" name="read_only" value="on"{% if form.read_only %} checked{% endif %}>
+        <span>Somente leitura<span class="hint">O Print não tem como pedir aprovação: sem esta opção, ele pode editar a pasta de trabalho por conta própria.</span></span>
+      </label>
+      <div class="actions wide"><button class="primary">Criar routine</button></div>
+    </form>
+    {% else %}
+    <p class="empty"><a href="/">Crie um agente</a> antes de agendar uma routine.</p>
+    {% endif %}
+  </section>
+</div>

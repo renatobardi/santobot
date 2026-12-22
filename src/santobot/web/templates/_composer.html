@@ -1,0 +1,10 @@
+{% import "_macros.html" as ui %}
+<form id="escrever" class="composer" {{ ui.posts("/agents/" ~ agent.id ~ "/messages", "escrever") }}>
+  {{ ui.problem(prompt_error) }}
+  <label for="mensagem">Mensagem para {{ agent.name }}</label>
+  <textarea id="mensagem" name="prompt" rows="3" required data-submit-on-enter></textarea>
+  <div class="actions">
+    <span class="hint">Enter envia, Shift+Enter quebra a linha</span>
+    <button class="primary">Enviar</button>
+  </div>
+</form>

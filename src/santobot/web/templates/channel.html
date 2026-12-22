@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}#{{ channel.name }}{% endblock %}
+{% block content %}
+<header class="page-head">
+  <h1>#{{ channel.name }}</h1>
+  <p class="muted"><a href="/channels">Todos os canais</a></p>
+</header>
+{% include "_channel.html" %}
+{% endblock %}

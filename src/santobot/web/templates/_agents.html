@@ -1,0 +1,42 @@
+{% import "_macros.html" as ui %}
+<div id="agentes" class="stack">
+  <section id="lista-agentes" class="card" aria-label="Lista de agentes" {{ ui.refreshed("/", "agent.created agent.deleted task.enqueued task.finished turn.started queue.paused queue.resumed") }}>
+  {% if rows %}
+    <ul class="rows">
+    {% for row in rows %}
+      <li>
+        <a class="row-main" href="/agents/{{ row.agent.id }}"><strong>{{ row.agent.name }}</strong></a>
+        <span class="tag{% if row.agent.permission_mode.startswith("full") %} danger{% endif %}">{{ MODES[row.agent.permission_mode] }}</span>
+        <span class="row-side">
+          {% if row.agent.queue_paused %}<span class="tag warn">Pausada</span>{% endif %}
+          {% if row.running %}<span class="tag live">Trabalhando</span>{% endif %}
+          <span class="muted">{{ row.queued }} na fila</span>
+        </span>
+      </li>
+    {% endfor %}
+    </ul>
+  {% else %}
+    <p class="empty">Nenhum agente ainda. Crie o primeiro abaixo.</p>
+  {% endif %}
+  </section>
+
+  <section class="card" aria-labelledby="novo-agente">
+    <h2 id="novo-agente">Novo agente</h2>
+    {{ ui.problem(error) }}
+    <form class="grid" {{ ui.posts("/agents", "agentes") }}>
+      <label>Nome
+        <input name="name" value="{{ form.name }}" required maxlength="60" autocomplete="off">
+      </label>
+      <label>Modo de permissão
+        <select name="mode">{{ ui.options(MODES, form.mode) }}</select>
+      </label>
+      <label>Pasta de trabalho <span class="hint">opcional; em branco, cria uma nova</span>
+        <input name="workspace" value="{{ form.workspace }}" placeholder="/Users/voce/projeto" autocomplete="off" spellcheck="false">
+      </label>
+      <label>Modelo <span class="hint">opcional; em branco, o padrão do Devin</span>
+        <input name="model" value="{{ form.model }}" autocomplete="off" spellcheck="false">
+      </label>
+      <div class="actions"><button class="primary">Criar agente</button></div>
+    </form>
+  </section>
+</div>

@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Diagnóstico{% endblock %}
+{% block content %}
+<header class="page-head">
+  <h1>Diagnóstico</h1>
+  <p class="muted">O que o SantoBot precisa nesta máquina, verificado agora.</p>
+</header>
+<section class="card" aria-label="Resultados">
+  <table>
+    <thead><tr><th scope="col">Situação</th><th scope="col">Verificação</th><th scope="col">Detalhe</th></tr></thead>
+    <tbody>
+    {% for result in results %}
+      <tr>
+        <td><span class="tag check-{{ result.status }}">{{ CHECKS[result.status] }}</span></td>
+        <td>{{ result.title }}</td>
+        <td class="text">{{ result.detail }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="hint">As provas marcadas como não verificadas gastam cota do modelo. Para rodá-las, use <code>santobot doctor --live</code> no terminal.</p>
+</section>
+{% endblock %}
