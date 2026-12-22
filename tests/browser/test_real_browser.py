@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -202,6 +203,11 @@ def site() -> Iterator[Site]:
                 "<input id=now aria-label=Current autocomplete=current-password value=hunter2>"
                 "<input id=new aria-label=New autocomplete='section-a NEW-PASSWORD' value=hunter3>"
                 "<input id=user aria-label=User autocomplete=username value=ada>"
+            )
+            pages["/nesting"] = (
+                "<title>Nesting</title><div id=d></div><script>let n=d;"
+                "for(let i=0;i<600;i++){n=n.appendChild(document.createElement('div'))}"
+                "n.innerHTML='bottom <input id=q aria-label=Deep>'</script>"
             )
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
@@ -1160,3 +1166,54 @@ async def test_other_fields_still_take_the_editing_keys(
     await session.press_key("Control+a")
     await session.press_key("Meta+a")
     await session.press_key("Backspace")
+
+
+# --- the page's shape does not trap the session ---------------------------------------------
+
+
+async def test_a_deeply_nested_page_can_be_used_and_left(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/nesting"))
+    tree = (await session.accessibility_tree()).text
+    await session.type_ref(_ref(tree, "textbox", "Deep"), "down here")
+    assert "down here" in (await session.accessibility_tree("body")).text
+    await session.type("#q", "again")
+    assert "bottom" in (await session.snapshot()).text
+    assert (await session.screenshot()).png
+    assert (await session.goto(site.ok("/"))).title == "Home"
+
+
+@pytest.mark.parametrize("leave", ["goto", "back", "reload"])
+async def test_a_page_that_cannot_be_looked_through_can_be_left(
+    site: Site, session: BrowserSession, leave: str
+) -> None:
+    await session.goto(site.ok("/"))
+    await session.goto(site.ok("/form"))
+    survey = session._refs.survey
+
+    async def broken_on_the_form(context: object, page: Any, cdp: object) -> Any:
+        if page.url.endswith("/form") and not left:
+            raise BrowserError("the page cannot be looked through")
+        return await survey(context, page, cdp)
+
+    left = False
+    session._refs.survey = broken_on_the_form  # type: ignore[method-assign]
+    with pytest.raises(BrowserError, match="looked through"):
+        await session.snapshot()
+    actions = {
+        "goto": lambda: session.goto(site.ok("/")),
+        "back": session.back,
+        "reload": session.reload,
+    }
+    left = True  # whatever the survey would say of the page being left
+    before = broken_on_the_form
+    calls: list[str] = []
+
+    async def noting(context: object, page: Any, cdp: object) -> Any:
+        calls.append(page.url)
+        return await before(context, page, cdp)
+
+    session._refs.survey = noting  # type: ignore[method-assign]
+    await actions[leave]()
+    assert len(calls) == 1  # only of the page arrived at, never of the one being left

@@ -12,8 +12,9 @@ import json
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, TypeVar
 
+_T = TypeVar("_T")
 _MAX_TREE = 20_000
 _MAX_VALUE = 500
 _INTERACTIVE = frozenset(
@@ -223,6 +224,41 @@ async def _detach(sessions: list[Any]) -> None:
             await session.detach()
 
 
+async def _nodes(cdp: Any) -> list[dict[str, Any]]:
+    """The nodes of the documents in the session's process, shadow trees included.
+
+    As a flat list: asked for as a tree, a deeply nested page overflows the protocol's encoder.
+    """
+    await cdp.send("DOM.getDocument", {"depth": 0})  # the flat list needs the DOM to be known
+    whole = {"depth": -1, "pierce": True}
+    nodes: list[dict[str, Any]] = (await cdp.send("DOM.getFlattenedDocument", whole))["nodes"]
+    return nodes
+
+
+def _parents(nodes: list[dict[str, Any]]) -> dict[int, int]:
+    """Node id -> the node it hangs from: its parent, its host or the frame holding it."""
+    parents = {}
+    for node in nodes:
+        if "parentId" in node:
+            parents[node["nodeId"]] = node["parentId"]
+        inner = [*node.get("shadowRoots", []), *node.get("pseudoElements", [])]
+        if "contentDocument" in node:
+            inner.append(node["contentDocument"])
+        parents.update({child["nodeId"]: node["nodeId"] for child in inner})
+    return parents
+
+
+def _nearest(node_id: int, parents: dict[int, int], known: dict[int, _T], default: _T) -> _T:
+    """What ``known`` says of the node or of the closest one it hangs from; answers are kept."""
+    path = []
+    while node_id not in known and node_id in parents:
+        path.append(node_id)
+        node_id = parents[node_id]
+    answer = known.get(node_id, default)
+    known.update(dict.fromkeys(path, answer))
+    return answer
+
+
 async def _frames(cdp: Any) -> dict[str, tuple[Any, dict[str, Any]]]:
     """Frame id -> (session, CDP frame) for every frame living in the session's process."""
     pending = [(await cdp.send("Page.getFrameTree"))["frameTree"]]
@@ -347,16 +383,17 @@ class References:
         )
         if not found["nodeId"]:
             raise RefError(f"no element matches the CSS selector {selector!r}")
-        described = await cdp.send(
-            "DOM.describeNode", {"nodeId": found["nodeId"], "depth": -1, "pierce": True}
-        )
-        pending, ids = [described["node"]], set()
-        while pending:
-            node = pending.pop()
-            ids.add(node["backendNodeId"])
-            for key in ("children", "shadowRoots", "pseudoElements"):
-                pending.extend(node.get(key, []))
-        return ids
+        described = await cdp.send("DOM.describeNode", {"nodeId": found["nodeId"]})
+        wanted = described["node"]["backendNodeId"]
+        nodes = await _nodes(cdp)  # node ids are new from here on
+        parents = _parents(nodes)
+        start = next(node["nodeId"] for node in nodes if node["backendNodeId"] == wanted)
+        under = {start: True}
+        return {
+            node["backendNodeId"]
+            for node in nodes
+            if _nearest(node["nodeId"], parents, under, False)
+        }
 
     async def _remote_frames(
         self, context: Any, page: Any, sessions: list[Any]
@@ -478,34 +515,39 @@ class References:
         attached = False
         outside: list[dict[str, float]] = []
         revealed: list[dict[str, float]] = []
-        whole = {"depth": -1, "pierce": True}
         try:
-            top = next(iter(frames))
-            pending = [(cdp, top, (await cdp.send("DOM.getDocument", whole))["root"])]
+            pending = [(cdp, next(iter(frames)))]  # a process and the frame at its root
             while pending:
-                session, frame, node = pending.pop()
-                for key in ("children", "shadowRoots"):
-                    pending.extend((session, frame, child) for child in node.get(key, []))
-                name = node["nodeName"].upper()
-                if name == "INPUT":
-                    loader = frames[frame][1]["loaderId"]
-                    if await self._shows_secret(session, frame, loader, node):
-                        revealed.extend(await self._places(session, node, cdp, sessions))
-                if name not in _FRAME_OWNERS or "frameId" not in node:
-                    continue
-                child = node["frameId"]
-                if child not in frames and not attached:
-                    attached = True
-                    frames |= await self._remote_frames(context, page, sessions)
-                if child in frames and self._in_scope(frames[child][1]):
-                    if "contentDocument" in node:
-                        pending.append((session, child, node["contentDocument"]))
-                    else:  # a process of its own
-                        inner = frames[child][0]
-                        document = await inner.send("DOM.getDocument", whole)
-                        pending.append((inner, child, document["root"]))
-                else:
-                    outside.extend(await self._places(session, node, cdp, sessions))
+                session, root = pending.pop()
+                nodes = await _nodes(session)
+                parents = _parents(nodes)
+                documents = {  # each frame's document -> the frame
+                    n["contentDocument"]["nodeId"]: n["frameId"]
+                    for n in nodes
+                    if "contentDocument" in n and "frameId" in n
+                }
+                for node in nodes:
+                    frame = _nearest(node["nodeId"], parents, documents, root)
+                    if frame not in frames or not (
+                        frame == root or self._in_scope(frames[frame][1])
+                    ):
+                        continue  # nothing is read from it
+                    name = node["nodeName"].upper()
+                    if name == "INPUT":
+                        loader = frames[frame][1]["loaderId"]
+                        if await self._shows_secret(session, frame, loader, node):
+                            revealed.extend(await self._places(session, node, cdp, sessions))
+                    if name not in _FRAME_OWNERS or "frameId" not in node:
+                        continue
+                    child = node["frameId"]
+                    if child not in frames and not attached:
+                        attached = True
+                        frames |= await self._remote_frames(context, page, sessions)
+                    if child in frames and self._in_scope(frames[child][1]):
+                        if "contentDocument" not in node:  # a process of its own
+                            pending.append((frames[child][0], child))
+                    else:
+                        outside.extend(await self._places(session, node, cdp, sessions))
         finally:
             await _detach(sessions)
         return outside, revealed

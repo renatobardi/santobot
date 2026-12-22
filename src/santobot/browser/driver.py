@@ -183,7 +183,7 @@ class BrowserSession:
 
     async def goto(self, url: str) -> PageSnapshot:
         url_host(url)
-        return await self._locked(lambda page: page.goto(url), fresh=True)
+        return await self._locked(lambda page: page.goto(url), leaving=True)
 
     async def snapshot(self, selector: str | None = None) -> PageSnapshot:
         """Visible text of the page, or of the first element matching ``selector``."""
@@ -408,7 +408,7 @@ class BrowserSession:
                 await page.wait_for_timeout(self.settle_ms)
                 raise
 
-        return await self._locked(act)
+        return await self._locked(act, leaving=True)
 
     async def _locked(
         self,
@@ -416,19 +416,18 @@ class BrowserSession:
         selector: str | None = None,
         *,
         read: Callable[[Any], Awaitable[str]] | None = None,
-        fresh: bool = False,
+        leaving: bool = False,
     ) -> PageSnapshot:
         """``_run`` as the only action on the page, and only until the deadline.
 
         A page in an endless loop answers nothing, and many calls have no timeout of their own:
-        past the deadline the browser is closed. ``fresh`` forgets an earlier blocked navigation.
+        past the deadline the browser is closed. ``leaving`` is for actions that go to another
+        document: nothing is asked of the one being left, so no page can hold the session.
         """
 
         async def action() -> PageSnapshot:
             await self._ensure_page()
-            if fresh:
-                self._blocked = None
-            return await self._run(act, selector, read=read)
+            return await self._run(act, selector, read=read, leaving=leaving)
 
         closes = self._closes
         async with self._lock:
@@ -484,13 +483,17 @@ class BrowserSession:
         selector: str | None = None,
         *,
         read: Callable[[Any], Awaitable[str]] | None = None,
+        leaving: bool = False,
     ) -> PageSnapshot:
         """Act on the page, then read it, turning any scope violation into an exception."""
         assert self._browser is not None
         page = self._page
         try:
-            await self._check_scope()  # something may have navigated since the last call
-            await self._survey()  # notes the password fields before the agent can change them
+            if leaving:
+                self._blocked = None  # whatever happened on the page being left
+            else:
+                await self._check_scope()  # something may have navigated since the last call
+                await self._survey()  # notes password fields before the agent can change them
             if act is not None:
                 await act(page)
                 await page.wait_for_timeout(self.settle_ms)
