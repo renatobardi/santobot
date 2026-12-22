@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+import ipaddress
+import socket
+from collections.abc import Awaitable, Callable, Collection
+from urllib.parse import urlsplit
 
 from santobot.agents import AgentStore
 from santobot.browser.channels import detect_channel
@@ -22,6 +25,37 @@ from santobot.tools import JsonDict, Tool, ToolError, ToolRegistry
 _Operation = Callable[[BrowserSession], Awaitable[PageSnapshot]]
 
 
+def _is_loopback(host: str) -> bool:
+    """Whether a browser would reach this machine through ``host``, however it is spelled."""
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        if ":" in host:
+            address: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.IPv6Address(host)
+        else:  # inet_aton reads the short, hexadecimal and octal forms browsers accept
+            address = ipaddress.IPv4Address(socket.inet_aton(host))
+    except (OSError, ValueError):
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return address.is_loopback or address.is_unspecified
+
+
+def _port(url: str) -> int:
+    parts = urlsplit(url)
+    if parts.port is not None:
+        return parts.port
+    return 443 if parts.scheme == "https" else 80
+
+
+def _scope(url: str) -> str:
+    """What an approval of ``url`` covers: the host, plus the port on this machine."""
+    host = url_host(url)
+    if not _is_loopback(host):
+        return host
+    return f"[{host}]:{_port(url)}" if ":" in host else f"{host}:{_port(url)}"
+
+
 class BrowserManager:
     """One browser session per agent, plus the hosts each one was let into."""
 
@@ -33,14 +67,17 @@ class BrowserManager:
         channel: str | None = None,
         headless: bool = False,
         session_factory: Callable[..., BrowserSession] = BrowserSession,
+        forbidden_ports: Collection[int] = (),
     ) -> None:
         self._agents = agents
         self._gate = gate
         self._channel = channel
         self._headless = headless
         self._factory = session_factory
+        self._forbidden_ports = frozenset(forbidden_ports)
         self._sessions: dict[str, BrowserSession] = {}
-        # Exact hosts that passed the gate; redirects and clicks may go there without asking.
+        # Scopes (see ``_scope``) that passed the gate; redirects and clicks may go there
+        # without asking.
         self._hosts: dict[str, set[str]] = {}
 
     async def open(self, agent_id: str, url: str) -> PageSnapshot:
@@ -54,29 +91,54 @@ class BrowserManager:
             raise ToolError("no page open: use santo_browser_open first")
         return await self._following(agent_id, session, operation)
 
-    async def close_agent(self, agent_id: str) -> None:
+    def forget_agent(self, agent_id: str) -> None:
+        """Ask again from now on; call when an agent's permissions change."""
         self._hosts.pop(agent_id, None)
+
+    async def close_agent(self, agent_id: str) -> None:
+        self.forget_agent(agent_id)
         session = self._sessions.pop(agent_id, None)
         if session is not None:
             await session.close()
 
     async def close_all(self) -> None:
-        await asyncio.gather(*(self.close_agent(agent_id) for agent_id in list(self._sessions)))
+        results = await asyncio.gather(
+            *(self.close_agent(agent_id) for agent_id in list(self._sessions)),
+            return_exceptions=True,  # one failing close must not leave the others running
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def _approve(self, agent_id: str, url: str) -> None:
-        host = url_host(url)  # reject before anyone is asked
+        scope = _scope(url)  # reject before anyone is asked
+        if self._is_forbidden(url):
+            raise ToolError("Acesso ao painel do próprio SantoBot não é permitido.")
+        # Held across the await: a forget_agent meanwhile orphans this set, so it stays forgotten.
+        approved = self._hosts.setdefault(agent_id, set())
         await self._gate.require(
             agent_id,
             Action(RuleKind.BROWSER, url),
-            title=f"Navegar para {host}",
+            title=f"Navegar para {scope}",
             detail={"url": url},
         )
-        self._hosts.setdefault(agent_id, set()).add(host)
+        approved.add(scope)
 
     def _is_allowed(self, agent_id: str, url: str) -> bool:
         try:
-            return url_host(url) in self._hosts.get(agent_id, set())
+            return (
+                not self._is_forbidden(url)
+                and _scope(url) in self._hosts.get(agent_id, set())
+                # Re-checked on every navigation: a deny added since the approval must hold.
+                and not self._gate.denies(agent_id, Action(RuleKind.BROWSER, url))
+            )
         except ValueError:
+            return False
+
+    def _is_forbidden(self, url: str) -> bool:
+        try:
+            return _is_loopback(url_host(url)) and _port(url) in self._forbidden_ports
+        except ValueError:  # not http(s): the scope check deals with it
             return False
 
     def _session(self, agent_id: str) -> BrowserSession:
@@ -92,6 +154,7 @@ class BrowserManager:
                 channel=channel,
                 headless=self._headless,
                 is_allowed=lambda url: self._is_allowed(agent_id, url),
+                is_forbidden=self._is_forbidden,
             )
         return session
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,6 +18,18 @@ class FakeNative:
         self.trusted = trusted
         self.posted: list[dict[str, Any]] = []
         self.app: tuple[str | None, str | None] = ("TextEdit", "com.apple.TextEdit")
+        self.window_list: list[dict[str, Any]] = []
+        self.apps: dict[int, str] = {}
+        self.frame: tuple[int, int, int, int] = (0, 25, 1470, 861)  # menu bar and Dock out
+
+    def windows(self) -> list[dict[str, Any]]:
+        return self.window_list
+
+    def bundle_id_of(self, pid: int) -> str | None:
+        return self.apps.get(pid)
+
+    def visible_frame(self) -> tuple[int, int, int, int]:
+        return self.frame
 
     def frontmost_application(self) -> tuple[str | None, str | None]:
         return self.app
@@ -216,3 +229,143 @@ def test_real_native_builds_events_without_posting() -> None:
     native.set_click_state(click, 2)
     assert quartz.CGEventGetIntegerValueField(click, quartz.kCGMouseEventClickState) == 2
     assert tuple(quartz.CGEventGetLocation(click)) == (5.0, 6.0)
+
+
+def window(
+    pid: int,
+    bounds: tuple[int, int, int, int],
+    *,
+    layer: int = 0,
+    owner: str = "app",
+    alpha: float = 1.0,
+) -> dict[str, Any]:
+    return {"pid": pid, "owner": owner, "layer": layer, "alpha": alpha, "bounds": bounds}
+
+
+SCREEN = (0, 0, 1470, 956)
+
+
+def owner_at(windows: list[dict[str, Any]], x: int = 100, y: int = 100) -> str | None:
+    backend, native = make()
+    native.window_list = windows
+    native.apps = {1: "com.apple.TextEdit", 2: "com.apple.Terminal"}
+    return backend.window_owner_at(x, y)
+
+
+def test_owner_of_the_frontmost_window_at_the_point() -> None:
+    windows = [window(2, (500, 500, 100, 100)), window(1, (0, 50, 400, 400)), window(2, SCREEN)]
+    assert owner_at(windows) == "com.apple.TextEdit"
+    assert owner_at(windows, 550, 550) == "com.apple.Terminal"
+    assert owner_at(windows, 401, 100) == "com.apple.Terminal"
+
+
+def test_owner_name_without_bundle_id() -> None:
+    assert owner_at([window(9, SCREEN, owner="tool")]) == "tool"
+
+
+def test_panels_above_apps_are_someone_else() -> None:
+    panel = window(7, (0, 50, 300, 300), layer=25, owner="Notification Center")
+    assert owner_at([panel, window(1, SCREEN)]) == "Notification Center"
+
+
+def test_overlays_cursor_and_invisible_windows_are_ignored() -> None:
+    windows = [
+        window(5, (90, 90, 20, 20), layer=2147483630, owner="Window Server"),  # cursor
+        window(6, SCREEN, layer=20, owner="Dock"),  # full-screen overlay
+        window(7, (0, 50, 300, 300), alpha=0.0),
+        window(1, (0, 50, 400, 400)),
+    ]
+    assert owner_at(windows) == "com.apple.TextEdit"
+
+
+def test_desktop_belongs_to_its_owner() -> None:
+    desktop = window(8, SCREEN, layer=-2147483603, owner="Finder")
+    assert owner_at([window(1, (500, 500, 10, 10)), desktop]) == "Finder"
+
+
+@pytest.mark.parametrize(("x", "y"), [(100, 0), (100, 24), (100, 886), (100, 955)])
+def test_menu_bar_and_dock_areas(x: int, y: int) -> None:
+    assert owner_at([window(1, SCREEN)], x, y) == "Dock/menu bar"
+
+
+def test_unknown_owner() -> None:
+    assert owner_at([]) is None
+
+
+@pytest.mark.parametrize(
+    ("key", "modifiers"),
+    [
+        ("space", ["cmd"]),
+        ("space", ["cmd", "alt"]),
+        ("tab", ["cmd"]),
+        ("tab", ["cmd", "shift"]),
+        ("3", ["cmd", "shift"]),
+        ("4", ["shift", "cmd", "ctrl"]),
+        ("5", ["cmd", "shift"]),
+        ("q", ["ctrl", "cmd"]),
+        ("Q", ["cmd", "shift"]),
+        ("escape", ["cmd", "alt"]),
+        ("up", ["ctrl"]),
+        ("left", ["ctrl"]),
+    ],
+)
+def test_system_shortcuts(key: str, modifiers: list[str]) -> None:
+    assert make()[0].is_system_shortcut(key, modifiers)
+
+
+@pytest.mark.parametrize(
+    ("key", "modifiers"),
+    [
+        ("space", []),
+        ("tab", []),
+        ("tab", ["ctrl"]),
+        ("c", ["cmd"]),
+        ("q", ["cmd"]),
+        ("3", ["cmd"]),
+        ("up", []),
+        ("left", ["cmd"]),
+    ],
+)
+def test_app_shortcuts(key: str, modifiers: list[str]) -> None:
+    assert not make()[0].is_system_shortcut(key, modifiers)
+
+
+def test_native_reads_the_window_list_and_screen() -> None:
+    """The real adapter over fake system modules: nothing of this Mac is read."""
+    quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        kCGWindowBounds="bounds",
+        kCGWindowOwnerPID="pid",
+        kCGWindowOwnerName="name",
+        kCGWindowLayer="layer",
+        kCGWindowAlpha="alpha",
+        CGWindowListCopyWindowInfo=lambda option, relative: [
+            {"pid": 7, "layer": 0, "bounds": {"X": 1.0, "Y": 2.0, "Width": 3.0, "Height": 4.0}}
+        ],
+    )
+
+    def rect(x: float, y: float, width: float, height: float) -> SimpleNamespace:
+        return SimpleNamespace(
+            origin=SimpleNamespace(x=x, y=y), size=SimpleNamespace(width=width, height=height)
+        )
+
+    screen = SimpleNamespace(
+        frame=lambda: rect(0, 0, 1470, 956), visibleFrame=lambda: rect(0, 70, 1470, 861)
+    )
+    running = SimpleNamespace(
+        runningApplicationWithProcessIdentifier_=lambda pid: (
+            SimpleNamespace(bundleIdentifier=lambda: "com.example") if pid == 7 else None
+        )
+    )
+    native = object.__new__(macos.PyObjCNative)
+    native._quartz = quartz
+    native._appkit = SimpleNamespace(
+        NSScreen=SimpleNamespace(screens=lambda: [screen]), NSRunningApplication=running
+    )
+    assert native.windows() == [
+        {"pid": 7, "owner": "", "layer": 0, "alpha": 1.0, "bounds": (1, 2, 3, 4)}
+    ]
+    assert native.visible_frame() == (0, 25, 1470, 861)
+    assert native.bundle_id_of(7) == "com.example"
+    assert native.bundle_id_of(8) is None

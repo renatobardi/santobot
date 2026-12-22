@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,11 @@ class FakeGate:
     def __init__(self, log: list[str]) -> None:
         self.calls: list[tuple[str, Action, str, Mapping[str, Any] | None]] = []
         self.reject: set[str] = set()
+        self.denied: set[str] = set()
         self.log = log
+
+    def denies(self, agent_id: str, action: Action) -> bool:
+        return action.target in self.denied
 
     async def require(
         self,
@@ -53,12 +58,14 @@ class FakeSession:
         channel: str,
         headless: bool,
         is_allowed: Callable[[str], bool],
+        is_forbidden: Callable[[str], bool],
         world: World,
     ) -> None:
         self.profile_dir = profile_dir
         self.channel = channel
         self.headless = headless
         self.is_allowed = is_allowed
+        self.is_forbidden = is_forbidden
         self.world = world
         self.url = "about:blank"
         self.closed = False
@@ -320,3 +327,175 @@ async def test_close_forgets_session_and_approvals(
     assert all(s.closed for s in world.sessions)
     await _open(registry, A)
     assert len(world.sessions) == 3
+
+
+async def test_forget_agent_drops_approved_hosts(
+    registry: ToolRegistry, manager: BrowserManager, world: World
+) -> None:
+    await _open(registry, A)
+    await _open(registry, A, "beta")
+    manager.forget_agent("alpha")
+    manager.forget_agent("never-seen")
+    assert not world.sessions[0].is_allowed(A)
+    assert world.sessions[1].is_allowed(A)
+    assert not world.sessions[0].closed
+    world.links["a"] = A
+    world.gate.reject.add(A)  # e.g. a deny rule added meanwhile
+    with pytest.raises(ToolError, match="rejected"):
+        await registry.call("alpha", "santo_browser_click", {"selector": "a"})
+
+
+async def test_a_new_deny_applies_to_an_already_approved_host(
+    registry: ToolRegistry, world: World
+) -> None:
+    await _open(registry, A)
+    assert world.sessions[0].is_allowed(A)
+    world.gate.denied.add(A)  # e.g. the org policy file changed
+    assert not world.sessions[0].is_allowed(A)
+
+
+async def test_forget_agent_during_an_approval_is_not_undone(
+    registry: ToolRegistry, manager: BrowserManager, world: World
+) -> None:
+    async def require(agent_id: str, action: Action, **kwargs: Any) -> None:
+        manager.forget_agent(agent_id)
+
+    world.gate.require = require  # type: ignore[method-assign]
+    with pytest.raises(ToolError):
+        await _open(registry, A)
+    assert not world.sessions[0].is_allowed(A)
+
+
+@pytest.mark.parametrize(
+    ("approved", "other"),
+    [
+        ("http://localhost:3000/", "http://localhost:3001/"),
+        ("http://127.0.0.1:3000/", "http://127.0.0.1/"),
+        ("http://[::1]:3000/", "https://[::1]:3001/"),
+        ("http://app.localhost:3000/", "http://app.localhost:4000/"),
+    ],
+)
+async def test_loopback_approval_is_scoped_to_the_port(
+    registry: ToolRegistry, world: World, approved: str, other: str
+) -> None:
+    await _open(registry, approved)
+    session = world.sessions[0]
+    assert session.is_allowed(approved + "x")
+    assert not session.is_allowed(other)
+
+
+async def test_loopback_approval_names_the_port(registry: ToolRegistry, world: World) -> None:
+    await _open(registry, "http://localhost:3000/")
+    assert world.gate.calls[0][2] == "Navegar para localhost:3000"
+
+
+async def test_default_port_is_the_same_loopback_scope(
+    registry: ToolRegistry, world: World
+) -> None:
+    await _open(registry, "http://localhost/")
+    assert world.sessions[0].is_allowed("http://localhost:80/x")
+    assert not world.sessions[0].is_allowed("https://localhost/")
+
+
+async def test_other_hosts_keep_host_only_scope(registry: ToolRegistry, world: World) -> None:
+    await _open(registry, A)
+    assert world.sessions[0].is_allowed("http://a.example:8443/")
+
+
+PANEL_URLS = [
+    "http://localhost:8765/",
+    "http://LOCALHOST.:8765/approvals",
+    "http://panel.localhost:8765/",
+    "http://127.0.0.1:8765/",
+    "http://127.9.8.7:8765/",
+    "http://127.1:8765/",
+    "http://2130706433:8765/",
+    "http://0x7f.0.0.1:8765/",
+    "http://0.0.0.0:8765/",
+    "http://0:8765/",
+    "http://[::1]:8765/",
+    "http://[::]:8765/",
+    "http://[0:0:0:0:0:0:0:1]:8765/",
+    "http://[::ffff:127.0.0.1]:8765/",
+]
+
+
+def _guarded(world: World, agents: AgentStore, *ports: int) -> tuple[BrowserManager, ToolRegistry]:
+    manager = BrowserManager(
+        agents=agents,
+        gate=world.gate,
+        channel="chrome",
+        session_factory=world.factory,
+        forbidden_ports=ports or (8765,),
+    )
+    registry = ToolRegistry()
+    register_browser_tools(registry, manager)
+    return manager, registry
+
+
+@pytest.mark.parametrize("url", PANEL_URLS)
+async def test_forbidden_loopback_port_is_refused_without_asking(
+    world: World, agents: AgentStore, url: str
+) -> None:
+    _, registry = _guarded(world, agents)
+    with pytest.raises(ToolError, match="painel"):
+        await _open(registry, url)
+    assert world.gate.calls == []
+    assert world.sessions == []
+
+
+async def test_forbidden_default_port(world: World, agents: AgentStore) -> None:
+    _, registry = _guarded(world, agents, 80)
+    with pytest.raises(ToolError, match="painel"):
+        await _open(registry, "http://localhost/")
+
+
+@pytest.mark.parametrize(
+    "url", ["http://localhost:3000/", "http://a.example:8765/", "http://10.0.0.1:8765/"]
+)
+async def test_only_loopback_on_that_port_is_forbidden(
+    world: World, agents: AgentStore, url: str
+) -> None:
+    _, registry = _guarded(world, agents)
+    await _open(registry, url)
+    assert len(world.gate.calls) == 1
+    assert not world.sessions[0].is_forbidden(url)
+
+
+async def test_redirect_and_click_to_the_panel_are_refused(
+    world: World, agents: AgentStore
+) -> None:
+    _, registry = _guarded(world, agents)
+    panel = "http://127.0.0.1:8765/approvals"
+    world.redirects[B] = panel
+    with pytest.raises(ToolError, match="painel"):
+        await _open(registry, B)
+    await _open(registry, A)
+    world.links["a"] = panel
+    with pytest.raises(ToolError, match="painel"):
+        await registry.call("alpha", "santo_browser_click", {"selector": "a"})
+    assert [c[1].target for c in world.gate.calls] == [B, A]
+    assert world.sessions[0].is_forbidden(panel)
+    assert not world.sessions[0].is_allowed(panel)
+
+
+async def test_close_all_survives_a_failing_close(
+    registry: ToolRegistry, manager: BrowserManager, world: World
+) -> None:
+    await _open(registry, A)
+    await _open(registry, A, "beta")
+    failing, slow = world.sessions
+
+    async def fail() -> None:
+        raise RuntimeError("boom")
+
+    async def close_slowly() -> None:
+        for _ in range(5):
+            await asyncio.sleep(0)
+        slow.closed = True
+
+    failing.close = fail  # type: ignore[method-assign]
+    slow.close = close_slowly  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="boom"):
+        await manager.close_all()
+    assert slow.closed

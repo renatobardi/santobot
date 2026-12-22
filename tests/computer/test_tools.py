@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import stat
 import struct
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -31,6 +33,16 @@ class FakeBackend:
         self.app = EDITOR
         self.trusted = True
         self.events: list[tuple[Any, ...]] = []
+        self.owner: str | None = None  # of the window under the pointer; None = unknown
+        self.hit_tests: list[tuple[int, int]] = []
+        self.system: set[tuple[str, tuple[str, ...]]] = set()
+
+    def window_owner_at(self, x: int, y: int) -> str | None:
+        self.hit_tests.append((x, y))
+        return self.owner
+
+    def is_system_shortcut(self, key: str, modifiers: Sequence[str] = ()) -> bool:
+        return (key, tuple(modifiers)) in self.system
 
     def frontmost_app(self) -> AppInfo:
         return self.app
@@ -375,3 +387,96 @@ async def test_forget_agent_during_an_approval_is_not_undone(rig: Rig) -> None:
     for _ in range(2):
         await registry.call("bot", "santo_screen_type", {"text": "oi"})
     assert len(gate.calls) == 2
+
+
+async def test_system_shortcut_is_refused_without_asking(rig: Rig) -> None:
+    rig.backend.system.add(("space", ("cmd",)))
+    with pytest.raises(ToolError, match="atalho de sistema não permitido"):
+        await rig.call("santo_screen_key", {"key": "space", "modifiers": ["cmd", "cmd"]})
+    assert rig.gate.calls == []
+    assert rig.backend.events == []
+
+
+@pytest.mark.parametrize("owner", ["com.apple.dock", "explorer.exe", "Dock/menu bar"])
+async def test_click_on_another_apps_window_is_refused(rig: Rig, owner: str) -> None:
+    rig.backend.owner = owner
+    with pytest.raises(ToolError, match=f"pertence a {owner}"):
+        await rig.call("santo_screen_click", {"x": 10, "y": 20})
+    assert rig.backend.events == []
+    assert rig.backend.hit_tests == [(10, 20)]
+
+
+@pytest.mark.parametrize(
+    ("app", "owner"),
+    [
+        (EDITOR, "com.apple.TextEdit"),
+        (AppInfo("notepad.exe", None), "Notepad.EXE"),
+        (EDITOR, None),  # unknown owner: the frontmost check is what there is
+    ],
+)
+async def test_click_on_the_approved_apps_window(rig: Rig, app: AppInfo, owner: str | None) -> None:
+    rig.backend.app = app
+    rig.backend.owner = owner
+    await rig.call("santo_screen_click", {"x": 10, "y": 20})
+    assert rig.backend.events == [("click", 10, 20, "left", False)]
+
+
+async def test_only_clicks_are_hit_tested(rig: Rig) -> None:
+    rig.backend.owner = "com.apple.dock"
+    await rig.call("santo_screen_type", {"text": "oi"})
+    await rig.call("santo_screen_key", {"key": "enter"})
+    assert rig.backend.hit_tests == []
+    assert len(rig.backend.events) == 2
+
+
+@pytest.mark.parametrize(("name", "arguments"), INPUTS)
+async def test_input_does_not_block_the_event_loop(
+    rig: Rig, name: str, arguments: dict[str, Any]
+) -> None:
+    loop_ran = threading.Event()
+    seen: list[bool] = []
+
+    def slow(*args: Any, **kwargs: Any) -> None:
+        seen.append(loop_ran.wait(0.2))
+
+    rig.backend._post = slow  # type: ignore[method-assign]
+    task = asyncio.create_task(rig.call(name, arguments))
+    asyncio.get_running_loop().call_soon(loop_ran.set)
+    await task
+    assert seen == [True]
+
+
+async def test_capture_does_not_block_the_event_loop(rig: Rig) -> None:
+    loop_ran = threading.Event()
+    seen: list[bool] = []
+
+    def slow() -> bytes:
+        seen.append(loop_ran.wait(0.2))
+        return fake_png(10, 10)
+
+    rig.controller._capture = slow
+    task = asyncio.create_task(rig.call("santo_screen_capture", {}))
+    asyncio.get_running_loop().call_soon(loop_ran.set)
+    await task
+    assert seen == [True]
+
+
+async def test_inputs_are_serialized_and_rechecked(rig: Rig) -> None:
+    started, release = threading.Event(), threading.Event()
+    post = rig.backend._post
+
+    def slow(*event: Any) -> None:
+        started.set()
+        release.wait(0.2)
+        post(*event)
+        rig.backend.app = TERMINAL  # the first input switched apps
+
+    rig.backend._post = slow  # type: ignore[method-assign]
+    first = asyncio.create_task(rig.call("santo_screen_type", {"text": "a"}))
+    second = asyncio.create_task(rig.call("santo_screen_type", {"text": "b"}))
+    await asyncio.to_thread(started.wait, 0.2)
+    release.set()
+    await first
+    with pytest.raises(ToolError, match=MOVED):
+        await second
+    assert rig.backend.events == [("type", "a")]

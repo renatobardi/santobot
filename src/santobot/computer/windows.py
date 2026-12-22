@@ -13,11 +13,21 @@ from santobot.computer.backend import (
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    matches_shortcut,
     validate_button,
     validate_key,
 )
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_GA_ROOT = 2
+
+# Task switching, Start menu, task manager and the security screen; "cmd" (Win) is always one.
+_SYSTEM_SHORTCUTS = (
+    (frozenset({"alt"}), "tab"),
+    (frozenset({"alt"}), "escape"),
+    (frozenset({"ctrl"}), "escape"),
+    (frozenset({"ctrl", "alt"}), "delete"),
+)
 
 # pywinauto ``send_keys`` syntax.
 _LITERALS = {char: "{" + char + "}" for char in "{}+^%~()"}
@@ -42,6 +52,40 @@ def send_keys_sequence(key: str, modifiers: Sequence[str] = ()) -> str:
     if "cmd" in names:
         return "{VK_LWIN down}" + body + "{VK_LWIN up}"
     return body
+
+
+def _process_name(window: int | None) -> str | None:
+    """Exe name of the process that owns ``window``."""
+    if sys.platform != "win32" or not window:
+        return None
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")
+    kernel32 = ctypes.WinDLL("kernel32")
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+    process = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not process:
+        return None
+    try:
+        path = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(path))
+        if not kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(size)):
+            return None
+        return ntpath.basename(path.value)
+    finally:
+        kernel32.CloseHandle(process)
 
 
 class WindowsNative:
@@ -70,37 +114,23 @@ class WindowsNative:
             return None
         from ctypes import wintypes
 
-        # Private instances, so the signatures set here do not affect other users of the DLLs.
+        # Private instance, so the signatures set here do not affect other users of the DLL.
         user32 = ctypes.WinDLL("user32")
-        kernel32 = ctypes.WinDLL("kernel32")
         user32.GetForegroundWindow.restype = wintypes.HWND
-        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel32.QueryFullProcessImageNameW.argtypes = [
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.LPWSTR,
-            ctypes.POINTER(wintypes.DWORD),
-        ]
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        return _process_name(user32.GetForegroundWindow())
 
-        window = user32.GetForegroundWindow()
-        if not window:
+    def window_process_name_at(self, x: int, y: int) -> str | None:
+        if sys.platform != "win32":
             return None
-        pid = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
-        process = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
-        if not process:
-            return None
-        try:
-            path = ctypes.create_unicode_buffer(32768)
-            size = wintypes.DWORD(len(path))
-            if not kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(size)):
-                return None
-            return ntpath.basename(path.value)
-        finally:
-            kernel32.CloseHandle(process)
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32")
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        window = user32.WindowFromPoint(wintypes.POINT(x, y))
+        return _process_name(user32.GetAncestor(window, _GA_ROOT) if window else None)
 
     def screen_size(self) -> tuple[int, int]:
         if sys.platform != "win32":
@@ -125,6 +155,13 @@ class WindowsBackend:
     def screen_size(self) -> tuple[int, int]:
         width, height = self._native.screen_size()
         return width, height
+
+    def window_owner_at(self, x: int, y: int) -> str | None:
+        name = self._native.window_process_name_at(x, y)
+        return None if name is None else str(name)
+
+    def is_system_shortcut(self, key: str, modifiers: Sequence[str] = ()) -> bool:
+        return "cmd" in modifiers or matches_shortcut(_SYSTEM_SHORTCUTS, key, modifiers)
 
     def click(self, x: int, y: int, *, button: str = "left", double: bool = False) -> None:
         validate_button(button)

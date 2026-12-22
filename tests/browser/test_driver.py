@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from collections.abc import Callable
 from pathlib import Path
@@ -447,3 +448,88 @@ async def test_launch_failure_is_explained(tmp_path: Path, monkeypatch: pytest.M
         "service_workers": "block",
         "chromium_sandbox": True,
     }
+
+
+# --- forbidden URLs and cancellation ----------------------------------------------------
+
+PANEL = "http://127.0.0.1:8765/approvals"
+
+
+async def test_forbidden_url_is_blocked_outside_the_main_frame(session: FakeSession) -> None:
+    session.is_forbidden = lambda url: url == PANEL
+    await session.goto(OK)
+    assert await session.context.cdp.pause(PANEL, frame="child") == "Fetch.failRequest"
+    handler = session.context.route_handler
+    assert handler is not None
+    for route in (
+        FakeRoute(PANEL, Frame(session.page)),  # iframe
+        FakeRoute(PANEL, session.page.main_frame, navigation=False),  # fetch / image
+    ):
+        await handler(route)
+        assert route.result == "abort"
+    assert (await session.snapshot()).url == OK  # not reported as a navigation of the page
+
+
+class HangingSession(FakeSession):
+    """The first launch never finishes installing the guard."""
+
+    def __init__(self, profile_dir: Path) -> None:
+        super().__init__(profile_dir)
+        self.hung = asyncio.Event()
+
+    async def _launch(self) -> Launched:
+        launched = await super()._launch()
+        if len(self.contexts) == 1:
+
+            async def route(pattern: str, handler: Callable[..., Any]) -> None:
+                self.hung.set()
+                await asyncio.Event().wait()
+
+            launched.context.route = route
+        return launched
+
+
+async def test_cancelled_start_leaves_nothing_behind(tmp_path: Path) -> None:
+    session = HangingSession(tmp_path / "p")
+    task = asyncio.create_task(session.goto(OK))
+    await session.hung.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert session.context.closed
+    assert session.stopped == 1
+    await session.goto(OK)  # a fresh, fully guarded browser
+    assert len(session.contexts) == 2
+    assert session.context.route_handler is not None
+
+
+async def test_cancelled_launch_stops_playwright(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = pytest.importorskip("playwright.async_api")
+    launching = asyncio.Event()
+
+    class Chromium:
+        async def launch_persistent_context(self, **kwargs: Any) -> None:
+            launching.set()
+            await asyncio.Event().wait()
+
+    class Driver:
+        chromium = Chromium()
+        stopped = False
+
+        async def stop(self) -> None:
+            Driver.stopped = True
+
+    class Starter:
+        async def start(self) -> Driver:
+            return Driver()
+
+    monkeypatch.setattr(api, "async_playwright", Starter)
+    real = BrowserSession(tmp_path / "p", channel="chrome", headless=True, is_allowed=_allowed)
+    task = asyncio.create_task(real.goto(OK))
+    await launching.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert Driver.stopped

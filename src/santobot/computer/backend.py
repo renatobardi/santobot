@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -34,6 +34,22 @@ class InputBackend(Protocol):
     def click(self, x: int, y: int, *, button: str = "left", double: bool = False) -> None: ...
     def type_text(self, text: str) -> None: ...
     def press_key(self, key: str, modifiers: Sequence[str] = ()) -> None: ...
+    def window_owner_at(self, x: int, y: int) -> str | None:
+        """Who would get a click there, named like ``AppInfo`` targets; ``None`` if unknown."""
+        ...
+
+    def is_system_shortcut(self, key: str, modifiers: Sequence[str] = ()) -> bool:
+        """Whether the press acts on the system, not on the application in front."""
+        ...
+
+
+Shortcuts = Collection[tuple[frozenset[str], str]]  # (required modifiers, key)
+
+
+def matches_shortcut(shortcuts: Shortcuts, key: str, modifiers: Sequence[str]) -> bool:
+    """Extra modifiers do not make a shortcut harmless."""
+    held = set(modifiers)
+    return any(key.lower() == name and required <= held for required, name in shortcuts)
 
 
 def validate_key(key: str, modifiers: Sequence[str] = ()) -> tuple[str, tuple[str, ...]]:

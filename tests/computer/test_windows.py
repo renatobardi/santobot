@@ -14,6 +14,10 @@ class FakeNative:
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []
         self.process: str | None = "notepad.exe"
+        self.under_pointer: str | None = "explorer.exe"
+
+    def window_process_name_at(self, x: int, y: int) -> str | None:
+        return self.under_pointer
 
     def click(self, button: str, coords: tuple[int, int]) -> None:
         self.calls.append(("click", button, coords))
@@ -109,3 +113,35 @@ def test_invalid_input_sends_nothing() -> None:
     with pytest.raises(ValueError):
         backend.click(1, 1, button="middle")
     assert native.calls == []
+
+
+def test_window_owner_at() -> None:
+    native = FakeNative()
+    assert windows.WindowsBackend(native).window_owner_at(1, 2) == "explorer.exe"
+    native.under_pointer = None
+    assert windows.WindowsBackend(native).window_owner_at(1, 2) is None
+
+
+@pytest.mark.parametrize(
+    ("key", "modifiers"),
+    [
+        ("r", ["cmd"]),
+        ("d", ["cmd", "shift"]),
+        ("tab", ["alt"]),
+        ("tab", ["ctrl", "alt"]),
+        ("escape", ["alt"]),
+        ("escape", ["ctrl"]),
+        ("escape", ["ctrl", "shift"]),
+        ("delete", ["ctrl", "alt"]),
+    ],
+)
+def test_system_shortcuts(key: str, modifiers: list[str]) -> None:
+    assert windows.WindowsBackend(FakeNative()).is_system_shortcut(key, modifiers)
+
+
+@pytest.mark.parametrize(
+    ("key", "modifiers"),
+    [("tab", []), ("escape", []), ("c", ["ctrl"]), ("f4", ["alt"]), ("delete", ["ctrl"])],
+)
+def test_app_shortcuts(key: str, modifiers: list[str]) -> None:
+    assert not windows.WindowsBackend(FakeNative()).is_system_shortcut(key, modifiers)

@@ -6,6 +6,8 @@ scoped; sub-resources and iframes are let through.
 Playwright's ``route`` does not see server redirects, so every document request of the page is
 also paused through CDP ``Fetch``, which does see each hop before it is sent. ``route`` stays
 to stop popups from loading anything.
+
+``is_forbidden`` URLs (the SantoBot panel itself) are refused for any request, iframes included.
 """
 
 from __future__ import annotations
@@ -105,11 +107,13 @@ class BrowserSession:
         channel: str,
         headless: bool = False,
         is_allowed: Callable[[str], bool],
+        is_forbidden: Callable[[str], bool] = lambda url: False,
     ) -> None:
         self.profile_dir = profile_dir
         self.channel = channel
         self.headless = headless
         self.is_allowed = is_allowed
+        self.is_forbidden = is_forbidden
         self._lock = asyncio.Lock()
         self._browser: Launched | None = None
         self._page: Any = None
@@ -196,13 +200,16 @@ class BrowserSession:
         try:
             context = browser.context
             page = context.pages[0] if context.pages else await context.new_page()
-            self._page = page
             page.set_default_timeout(_ACTION_TIMEOUT_MS)
             page.set_default_navigation_timeout(_NAVIGATION_TIMEOUT_MS)
             await self._guard(context, page)
+            self._page = page  # only a fully guarded page is ever reused
         except browser.error as error:
             await self._shutdown()
             raise BrowserError(str(error).partition("\n")[0]) from error
+        except BaseException:  # cancelled half-way: an unguarded browser must not survive
+            await self._shutdown()
+            raise
 
     async def _launch(self) -> Launched:
         try:
@@ -229,6 +236,9 @@ class BrowserSession:
                 f"Edge ou o Google Chrome está instalado e sem outra instância usando o perfil "
                 f"do agente. Detalhe: {reason}"
             ) from error
+        except BaseException:  # e.g. cancelled while the browser was starting
+            await playwright.stop()
+            raise
         return Launched(context, playwright.stop, Error)
 
     async def _guard(self, context: Any, page: Any) -> None:
@@ -238,7 +248,7 @@ class BrowserSession:
 
         async def on_route(route: Any) -> None:
             request = route.request
-            decision = "continue"
+            decision = "abort" if self.is_forbidden(request.url) else "continue"
             if request.is_navigation_request():
                 try:
                     frame = request.frame
@@ -249,8 +259,9 @@ class BrowserSession:
                         decision = "abort"
                     else:
                         main = frame is page.main_frame
-                        decision = route_decision(request.url, True, main, self.is_allowed)
-                        if decision == "abort":
+                        if route_decision(request.url, True, main, self.is_allowed) == "abort":
+                            decision = "abort"
+                        if main and decision == "abort":
                             self._blocked = request.url
             with contextlib.suppress(errors):  # the page may be gone already
                 if decision == "abort":
@@ -272,8 +283,10 @@ class BrowserSession:
             main = event.get("frameId") == main_frame_id
             answer: dict[str, str] = {"requestId": event["requestId"]}
             method = "Fetch.continueRequest"
-            if route_decision(url, True, main, self.is_allowed) == "abort":
-                self._blocked = url
+            out_of_scope = route_decision(url, True, main, self.is_allowed) == "abort"
+            if out_of_scope or self.is_forbidden(url):
+                if main:
+                    self._blocked = url
                 method, answer["errorReason"] = "Fetch.failRequest", "BlockedByClient"
             with contextlib.suppress(errors):
                 await cdp.send(method, answer)

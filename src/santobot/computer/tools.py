@@ -5,11 +5,18 @@ Every call is scoped to the application in front: the gate is asked for ``App(<b
 rules should use the bundle id on macOS and the exe name on Windows. Apps outside the agent's
 rules wait for a human. An app that passes the gate stays approved for that agent until the
 process ends or ``forget_agent`` is called, and nothing happens if another app is in front by the
-time the action would run.
+time the action would run. System-wide shortcuts are refused outright, and so is a click on a
+window that is not the approved app's (Dock, menu bar, another app), whenever the backend can
+tell.
+
+Approval of an app is not approval of what is on its screen: the SantoBot approvals panel must
+never be approvable by a click alone (the web layer has to require a per-request secret), since
+an agent allowed to use a browser app could otherwise click its own requests through.
 """
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import os
 import time
@@ -57,6 +64,7 @@ class ComputerController:
         self._scales: dict[str, float] = {}  # agent_id -> screen points per screenshot pixel
         self._approved: dict[str, set[str]] = {}  # agent_id -> app targets, never persisted
         self._sequence = itertools.count()
+        self._input_lock = asyncio.Lock()  # input runs in threads: never interleave two
 
     def forget_agent(self, agent_id: str) -> None:
         """Ask again from now on; call when an agent is removed or its permissions change."""
@@ -67,7 +75,7 @@ class ComputerController:
         backend = self._load()
         app = await self._authorize(agent_id, backend, "santo_screen_capture", {})
         try:
-            png = self._capture()
+            png = await asyncio.to_thread(self._capture)
             width, height = png_size(png)
             self._scales[agent_id] = screen_scale(backend.screen_size()[0], width)
         except ComputerUnavailable as error:
@@ -84,16 +92,18 @@ class ComputerController:
         if not (0 <= x < width and 0 <= y < height):
             raise ToolError(f"coordenadas fora da tela: ({x}, {y}) em {width}x{height}")
         detail = {"x": x, "y": y, "button": button, "double": double}
-        await self._authorize(agent_id, backend, "santo_screen_click", detail)
-        self._send(lambda: backend.click(x, y, button=button, double=double))
+        app = await self._authorize(agent_id, backend, "santo_screen_click", detail)
+        await self._send(
+            backend, app, lambda: backend.click(x, y, button=button, double=double), at=(x, y)
+        )
         return f"Clicked at screen position ({x}, {y})."
 
     async def type_text(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
         text = arguments["text"]
         detail = {"text": text[:_PREVIEW], "text_length": len(text)}
-        await self._authorize(agent_id, backend, "santo_screen_type", detail)
-        self._send(lambda: backend.type_text(text))
+        app = await self._authorize(agent_id, backend, "santo_screen_type", detail)
+        await self._send(backend, app, lambda: backend.type_text(text))
         return f"Typed {len(text)} characters."
 
     async def press_key(self, agent_id: str, arguments: JsonDict) -> str:
@@ -102,9 +112,11 @@ class ComputerController:
             key, modifiers = validate_key(arguments["key"], arguments.get("modifiers", []))
         except ValueError as error:
             raise ToolError(str(error)) from error
+        if backend.is_system_shortcut(key, modifiers):
+            raise ToolError("atalho de sistema não permitido")
         detail = {"key": key, "modifiers": list(modifiers)}
-        await self._authorize(agent_id, backend, "santo_screen_key", detail)
-        self._send(lambda: backend.press_key(key, modifiers))
+        app = await self._authorize(agent_id, backend, "santo_screen_key", detail)
+        await self._send(backend, app, lambda: backend.press_key(key, modifiers))
         return f"Pressed {'+'.join([*modifiers, key])}."
 
     def _load(self) -> InputBackend:
@@ -131,13 +143,16 @@ class ComputerController:
             )
             approved.add(target)
         # An approval can take minutes: never act on an app other than the one approved.
+        self._require_front(backend, app)
+        return app
+
+    def _require_front(self, backend: InputBackend, app: AppInfo) -> None:
         now = self._frontmost(backend)
         if now != app:
             raise ToolError(
                 f"o app em primeiro plano mudou para {now.name}; "
                 f"traga {app.name} para frente e tente de novo"
             )
-        return app
 
     def _frontmost(self, backend: InputBackend) -> AppInfo:
         try:
@@ -145,11 +160,25 @@ class ComputerController:
         except ComputerUnavailable as error:
             raise ToolError(str(error)) from error
 
-    def _send(self, post: Callable[[], None]) -> None:
-        try:
-            post()
-        except (ComputerUnavailable, ValueError) as error:
-            raise ToolError(str(error)) from error
+    async def _send(
+        self,
+        backend: InputBackend,
+        app: AppInfo,
+        post: Callable[[], None],
+        *,
+        at: tuple[int, int] | None = None,
+    ) -> None:
+        async with self._input_lock:
+            self._require_front(backend, app)  # again: waiting for the lock takes time
+            try:
+                if at is not None:
+                    owner = backend.window_owner_at(*at)
+                    target = app.bundle_id or app.name
+                    if owner is not None and owner.casefold() != target.casefold():
+                        raise ToolError(f"o ponto {at} pertence a {owner}, não a {app.name}")
+                await asyncio.to_thread(post)
+            except (ComputerUnavailable, ValueError) as error:
+                raise ToolError(str(error)) from error
 
     def _save(self, png: bytes) -> Path:
         self._shots_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

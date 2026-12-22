@@ -13,6 +13,7 @@ from santobot.computer.backend import (
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    matches_shortcut,
     validate_button,
     validate_key,
 )
@@ -28,6 +29,20 @@ ACCESSIBILITY_HELP = (
 _MOUSE = {"left": (1, 2, 0), "right": (3, 4, 1)}  # down event, up event, button number
 _FLAGS = {"shift": 0x20000, "ctrl": 0x40000, "alt": 0x80000, "cmd": 0x100000}
 _UNICODE_CHUNK = 20  # UTF-16 units a single keyboard event reliably carries
+_CURSOR_LAYER = 2_147_483_000  # the pointer and above: never what receives a click
+
+# Spotlight, app switcher, screenshots, lock, log out, force quit and Mission Control.
+_SYSTEM_SHORTCUTS = tuple(
+    (frozenset(modifiers.split()), key)
+    for modifiers, keys in (
+        ("cmd", ("space", "tab")),
+        ("cmd shift", ("3", "4", "5", "6", "q")),
+        ("cmd ctrl", ("q",)),
+        ("cmd alt", ("escape",)),
+        ("ctrl", ("up", "down", "left", "right")),
+    )
+    for key in keys
+)
 
 # Virtual key codes (ANSI layout).
 _KEYCODES = {
@@ -79,6 +94,44 @@ class PyObjCNative:
             int(self._quartz.CGDisplayPixelsHigh(display)),
         )
 
+    def windows(self) -> list[dict[str, Any]]:
+        """On-screen windows, front to back, in the coordinates that clicks use."""
+        quartz = self._quartz
+        listed = quartz.CGWindowListCopyWindowInfo(
+            quartz.kCGWindowListOptionOnScreenOnly, quartz.kCGNullWindowID
+        )
+        result = []
+        for info in listed or []:
+            bounds = info.get(quartz.kCGWindowBounds) or {}
+            result.append(
+                {
+                    "pid": int(info[quartz.kCGWindowOwnerPID]),
+                    "owner": str(info.get(quartz.kCGWindowOwnerName) or ""),
+                    "layer": int(info[quartz.kCGWindowLayer]),
+                    "alpha": float(info.get(quartz.kCGWindowAlpha, 1.0)),
+                    "bounds": tuple(int(bounds.get(k, 0)) for k in ("X", "Y", "Width", "Height")),
+                }
+            )
+        return result
+
+    def bundle_id_of(self, pid: int) -> str | None:
+        app = self._appkit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        bundle_id = None if app is None else app.bundleIdentifier()
+        return None if bundle_id is None else str(bundle_id)
+
+    def visible_frame(self) -> tuple[int, int, int, int]:
+        """The primary screen without menu bar and Dock: (x, y from the top, width, height)."""
+        screen = self._appkit.NSScreen.screens()[0]
+        full, visible = screen.frame(), screen.visibleFrame()
+        # AppKit counts y from the bottom.
+        top = full.size.height - (visible.origin.y + visible.size.height)
+        return (
+            int(visible.origin.x),
+            int(top),
+            int(visible.size.width),
+            int(visible.size.height),
+        )
+
     def mouse_event(self, kind: int, x: int, y: int, button: int) -> Any:
         return self._quartz.CGEventCreateMouseEvent(None, kind, (x, y), button)
 
@@ -97,6 +150,11 @@ class PyObjCNative:
 
     def post(self, event: Any) -> None:
         self._quartz.CGEventPost(self._quartz.kCGHIDEventTap, event)
+
+
+def _contains(bounds: tuple[int, int, int, int], x: int, y: int) -> bool:
+    left, top, width, height = bounds
+    return left <= x < left + width and top <= y < top + height
 
 
 def _chunks(text: str) -> Iterator[str]:
@@ -128,6 +186,24 @@ class MacBackend:
     def screen_size(self) -> tuple[int, int]:
         width, height = self._native.display_size()
         return width, height
+
+    def window_owner_at(self, x: int, y: int) -> str | None:
+        if not _contains(self._native.visible_frame(), x, y):
+            return "Dock/menu bar"
+        width, height = self._native.display_size()
+        for window in self._native.windows():
+            bounds, layer = window["bounds"], window["layer"]
+            if window["alpha"] <= 0 or layer >= _CURSOR_LAYER or not _contains(bounds, x, y):
+                continue
+            # The system keeps invisible full-screen layers above the apps (the Dock's is one).
+            full_screen = _contains(bounds, 0, 0) and _contains(bounds, width - 1, height - 1)
+            if layer > 0 and full_screen:
+                continue
+            return self._native.bundle_id_of(window["pid"]) or str(window["owner"])
+        return None
+
+    def is_system_shortcut(self, key: str, modifiers: Sequence[str] = ()) -> bool:
+        return matches_shortcut(_SYSTEM_SHORTCUTS, key, modifiers)
 
     def click(self, x: int, y: int, *, button: str = "left", double: bool = False) -> None:
         validate_button(button)
