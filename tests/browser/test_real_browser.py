@@ -101,6 +101,13 @@ def site() -> Iterator[Site]:
                 "<title>Leaves</title><script>setTimeout(()=>"
                 f"location.href='{state.other('/landing')}',1000)</script>"
             )
+            pages["/keys"] = (
+                "<title>Keys</title><form onsubmit='out.textContent=\"sent\";return false'>"
+                "<input id=a aria-label=A><input id=b aria-label=B>"
+                "<button hidden>go</button></form><p id=out></p>"
+                "<p id=log></p><script>onkeydown=e=>log.textContent+="
+                "(e.ctrlKey?'Control+':'')+(e.shiftKey?'Shift+':'')+e.key+' '</script>"
+            )
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
                 f"<iframe src='{state.other('/inner?away')}'></iframe>"
@@ -539,3 +546,38 @@ async def test_scroll_stays_out_of_frames_outside_the_scope(
     await session.goto(site.ok("/frames"))
     with pytest.raises(BrowserError, match="frame outside the approved sites"):
         await session.scroll("down", 10, selector=_in_frame(1, "button"))
+
+
+# --- keys -------------------------------------------------------------------------------
+
+
+async def test_keys_reach_the_focused_element(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/keys"))
+    await session.type("#a", "x")
+    assert "sent" in (await session.press_key("Enter")).text
+    await session.press_key("Tab")
+    assert session._page is not None
+    assert await session._page.evaluate("document.activeElement.id") == "b"
+    await session.press_key("Shift+Tab")
+    assert await session._page.evaluate("document.activeElement.id") == "a"
+    text = (await session.press_key("Control+a")).text
+    for pressed in ("Enter", "Tab", "Shift+Tab", "Control+a"):
+        assert pressed in text.split()
+
+
+async def test_keys_do_not_reach_a_frame_outside_the_scope(
+    site: Site, session: BrowserSession
+) -> None:
+    session.is_allowed = lambda url: url_host(url) == "127.0.0.1" and "/private" not in url
+    await session.goto(site.ok("/frames"))
+    assert session._page is not None
+    away = session._page.frames[2]  # the localhost one
+    await away.locator("button").focus()
+    with pytest.raises(BrowserError, match="frame outside the approved sites"):
+        await session.press_key("Enter")
+    assert await away.locator("button").inner_text() == "Press"
+
+    inside = session._page.frames[1]
+    await inside.locator("button").focus()
+    await session.press_key("Enter")
+    assert await inside.locator("button").inner_text() == "pressed"

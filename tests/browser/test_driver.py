@@ -413,6 +413,37 @@ async def test_password_field_is_not_filled(session: FakeSession) -> None:
     assert session.page.filled == []
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "a",
+        "A",
+        "1",
+        " ",
+        "Space",
+        "F5",
+        "Insert",
+        "Shift+a",
+        "Alt+a",
+        "Control+v",
+        "Meta+c",
+        "Control+x",
+        "Control+w",
+        "Shift+Delete",
+        "Shift+Insert",
+        "Hyper+Enter",
+        "Control+Control+a",
+        "Control+",
+        "+",
+        "Enter ",
+    ],
+)
+async def test_a_key_outside_the_list_is_refused(session: FakeSession, key: str) -> None:
+    with pytest.raises(BrowserError, match="key not allowed"):
+        await session.press_key(key)
+    assert session.contexts == []
+
+
 async def test_unknown_reference_asks_for_a_new_snapshot(session: FakeSession) -> None:
     await session.goto(OK)
     for act in (session.click_ref("e1"), session.type_ref("e1", "x")):

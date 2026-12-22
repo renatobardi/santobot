@@ -133,6 +133,10 @@ class FakeSession:
         self.world.log.append(f"scroll {direction} {amount} {ref}|{selector}")
         return PageSnapshot(self.url, "Title", "scrolled")
 
+    async def press_key(self, key: str) -> PageSnapshot:
+        self.world.log.append(f"key {key}")
+        return PageSnapshot(self.url, "Title", "pressed")
+
     async def close(self) -> None:
         self.closed = True
 
@@ -199,6 +203,7 @@ def test_tool_definitions(registry: ToolRegistry) -> None:
         "santo_browser_reload",
         "santo_browser_wait",
         "santo_browser_scroll",
+        "santo_browser_key",
     }
     assert all(t.input_schema["additionalProperties"] is False for t in tools.values())
     assert [name for name, t in tools.items() if t.read_only] == [
@@ -387,6 +392,13 @@ async def test_wait_limits(
     await _open(registry, A)
     with pytest.raises(ToolError, match=message):
         await registry.call("alpha", "santo_browser_wait", arguments)
+
+
+async def test_key(registry: ToolRegistry, world: World) -> None:
+    await _open(registry, A)
+    result = await registry.call("alpha", "santo_browser_key", {"key": "Shift+Tab"})
+    assert result.endswith("pressed")
+    assert world.log[-1] == "key Shift+Tab"
 
 
 async def test_scroll(registry: ToolRegistry, world: World) -> None:

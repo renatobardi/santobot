@@ -32,6 +32,16 @@ _HOST = re.compile(r"[a-z0-9._-]+|[0-9a-f]*:[0-9a-f:.]+")
 _T = TypeVar("_T")
 _POLL_MS = 100
 _DIRECTIONS = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
+# No key here inserts text, so typing only happens where the field has been checked.
+_KEYS = frozenset(
+    (
+        *("Enter", "Tab", "Escape", "Backspace", "Delete"),
+        *("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"),
+    )
+)
+_MODIFIERS = frozenset(("Alt", "Control", "Meta", "Shift"))
+_SHORTCUTS = frozenset("abiksyz")  # with Control or Meta; nothing that reaches the clipboard
+_OUTSIDE = "a frame outside the approved sites"
 # Whether filling ``element`` would type a password. Playwright's fill follows a label to its
 # field, so the same is done here; some pages also turn a field into a password one on focus.
 _REFUSES_TYPING = """element => {
@@ -243,6 +253,22 @@ class BrowserSession:
 
         return await self._act(act)
 
+    async def press_key(self, key: str) -> PageSnapshot:
+        """Press one key of the allowed list, on whatever has the focus."""
+        *modifiers, name = key.split("+")
+        held = set(modifiers)
+        known = len(held) == len(modifiers) and held <= _MODIFIERS
+        shortcut = name in _SHORTCUTS and bool(held & {"Control", "Meta"})
+        cuts = name == "Delete" and "Shift" in held
+        if not known or not (name in _KEYS or shortcut) or cuts:
+            raise BrowserError(f"key not allowed: {key!r}")
+
+        async def act(page: Any) -> None:
+            await self._check_focus(page)
+            await _bounded(page.keyboard.press(key))
+
+        return await self._act(act)
+
     async def close(self) -> None:
         async with self._lock:
             await self._shutdown()
@@ -349,6 +375,27 @@ class BrowserSession:
         await element.fill(text)
         return element
 
+    async def _check_focus(self, page: Any) -> None:
+        """Keys go to whatever has the focus, which may be inside a frame."""
+        for frame in page.frames:
+            parent = frame.parent_frame
+            # Only asked of documents inside the scope: nothing is read from the others.
+            if parent is None or self._outside(page, parent) or not self._outside(page, frame):
+                continue
+            element = await frame.frame_element()
+            script = "element => element.getRootNode().activeElement === element"
+            if await _bounded(element.evaluate(script)):
+                raise BrowserError(f"the focus is in {_OUTSIDE}")
+
+    def _outside(self, page: Any, frame: Any) -> bool:
+        """Whether ``frame``, or one it sits in, is outside the approved sites."""
+        while frame is not None and frame is not page.main_frame:
+            # about:blank and srcdoc have no address of their own: the parent's counts.
+            if not frame.url.startswith("about:") and not self._frame_allowed(frame.url):
+                return True
+            frame = frame.parent_frame
+        return False
+
     async def _on_element(self, page: Any, selector: str, method: str, *arguments: str) -> Any:
         """Call ``method`` on the first match of ``selector``."""
         return await getattr(await self._element(page, selector), method)(*arguments)
@@ -360,12 +407,8 @@ class BrowserSession:
         and then that same element is used: the selector is not resolved a second time.
         """
         element = await page.locator(selector).first.element_handle()
-        frame = await element.owner_frame()
-        while frame is not None and frame is not page.main_frame:
-            # about:blank and srcdoc have no address of their own: the parent's counts.
-            if not frame.url.startswith("about:") and not self._frame_allowed(frame.url):
-                raise BrowserError("the selector reaches a frame outside the approved sites")
-            frame = frame.parent_frame
+        if self._outside(page, await element.owner_frame()):
+            raise BrowserError(f"the selector reaches {_OUTSIDE}")
         return element
 
     def _browser_context(self) -> Any:
