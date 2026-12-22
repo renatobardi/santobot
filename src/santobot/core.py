@@ -21,15 +21,20 @@ from santobot.browser.tools import BrowserManager, register_browser_tools
 from santobot.bus import EventBus
 from santobot.computer.tools import ComputerController, register_computer_tools
 from santobot.db import Database
-from santobot.gate import PolicyGate
+from santobot.gate import PolicyGate, ToolGrants
 from santobot.memory import MemoryStore
 from santobot.memory_tools import register_memory_tools
 from santobot.messaging import Messaging, register_messaging_tools
 from santobot.paths import ensure_private_dir
 from santobot.permissions.categories import CATEGORIES
-from santobot.permissions.modes import PermissionMode
-from santobot.permissions.policy import OrgPolicy, load_org_policy, policy_paths
-from santobot.permissions.rules import Action, RuleKind, parse_rule
+from santobot.permissions.modes import (
+    PermissionMode,
+    acp_mode_id,
+    resolve_mode,
+    sandbox_available,
+)
+from santobot.permissions.policy import OrgPolicy, PolicyError, load_org_policy, policy_paths
+from santobot.permissions.rules import parse_rule
 from santobot.providers.acp import AcpProvider
 from santobot.providers.base import McpServerSpec
 from santobot.routines import RoutineStore, Scheduler, make_print_runner
@@ -37,7 +42,7 @@ from santobot.runtime import AgentRuntime, ProviderFactory, RuntimeDeps
 from santobot.supervisor import Supervisor
 from santobot.taskqueue import Task, TaskQueue
 from santobot.timeutil import local_tz
-from santobot.tools import BridgeTokens, ToolError, ToolRegistry
+from santobot.tools import BridgeTokens, JsonDict, ToolError, ToolRegistry
 
 BRIDGE_SERVER_NAME = "santobot"
 
@@ -63,6 +68,8 @@ class Core:
     # Read on every call, so an admin's change applies without a restart. Raises
     # ``PolicyError`` for a broken file: callers must fail closed.
     org_policy: Callable[[], OrgPolicy]
+    # The chosen mode as far as the org allows it, whether or not the agent is running.
+    effective_mode_of: Callable[[str], PermissionMode]
     _scheduler_task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
@@ -152,18 +159,27 @@ class Core:
         unknown = [key for key in chosen if key not in CATEGORIES]
         if unknown:
             raise ValueError(f"categoria desconhecida: {', '.join(unknown)}")
+        lost = self.agents.categories(agent_id) - set(chosen)
         self.agents.set_categories(agent_id, chosen)
+        if lost:
+            self.supervisor.permissions_tightened(agent_id)
         self._permissions_changed(agent_id, {"categories": chosen})
 
     def add_rule(self, agent_id: str, effect: str, rule: str) -> AgentRule:
         # Stored canonical: a rule the engine cannot parse would be skipped, i.e. silently lost.
         canonical = parse_rule(rule).text
+        before = self.agents.rules(agent_id)
         added = self.agents.add_rule(agent_id, effect, canonical)
+        if effect != "allow" and added not in before:
+            self.supervisor.permissions_tightened(agent_id)
         self._permissions_changed(agent_id, {"rule_added": canonical, "effect": effect})
         return added
 
     def remove_rule(self, agent_id: str, rule_id: int) -> bool:
+        allowing = [r.id for r in self.agents.rules(agent_id) if r.effect == "allow"]
         removed = self.agents.remove_rule(agent_id, rule_id)
+        if removed and rule_id in allowing:
+            self.supervisor.permissions_tightened(agent_id)
         if removed:
             self._permissions_changed(agent_id, {"rule_removed": rule_id})
         return removed
@@ -193,9 +209,23 @@ def build_core(
     queue = TaskQueue(db)
     approvals = ApprovalBroker(db, audit)
     bridge_tokens = BridgeTokens()
+    grants = ToolGrants()
 
     def org_policy() -> OrgPolicy:
         return load_org_policy(policy_paths(platform=platform, env=env))
+
+    def effective_mode_of(agent_id: str) -> PermissionMode:
+        requested = PermissionMode(agents.get(agent_id).permission_mode)
+        try:
+            org = org_policy()
+        except PolicyError:
+            return PermissionMode.ASK
+        return resolve_mode(
+            requested,
+            available_acp_modes=[acp_mode_id(requested)],  # only known once Devin runs
+            org_allows_full=org.allows_full,
+            sandbox_available=sandbox_available(platform),
+        ).effective
 
     def bridge_for(agent_id: str) -> Sequence[McpServerSpec]:
         # A fresh token per provider start; the previous one stops working.
@@ -223,6 +253,7 @@ def build_core(
         mcp_servers=bridge_for,
         revoke_bridge=bridge_tokens.revoke,
         platform=platform,
+        grants=grants,
     )
     supervisor = Supervisor(
         agents=agents,
@@ -237,15 +268,20 @@ def build_core(
         audit=audit,
         org_policy=org_policy,
         mode_of=supervisor.effective_mode,
+        grants=grants,
     )
 
-    def guard_tool(agent_id: str, name: str) -> None:
+    async def guard_tool(agent_id: str, name: str, arguments: JsonDict) -> None:
         # A process the agent left behind still holds its token between turns.
         if not queue.list(agent_id, statuses=("running",), limit=1):
             raise ToolError("Nenhuma tarefa em execução para este agente.")
-        # Devin may not have asked us: in full mode it runs tools by itself.
-        action = Action(RuleKind.MCP, f"mcp__{BRIDGE_SERVER_NAME}__{name}")
-        gate.refuse_denied(agent_id, action, title=name)
+        # Whatever the agent runs can use the token too, so Devin may not have asked us.
+        await gate.require_tool(
+            agent_id,
+            f"mcp__{BRIDGE_SERVER_NAME}__{name}",
+            title=name,
+            detail={"arguments": arguments},
+        )
 
     tools = ToolRegistry(guard=guard_tool)
 
@@ -258,6 +294,7 @@ def build_core(
         audit=audit,
         enqueue=supervisor.enqueue,
         cancel_work_item=supervisor.cancel_work_item,
+        effective_mode=effective_mode_of,
     )
     supervisor.on_task_claimed(messaging.may_run)
     supervisor.on_task_finished(messaging.handle_task_finished)
@@ -299,4 +336,5 @@ def build_core(
         browser=browser,
         computer=computer,
         org_policy=org_policy,
+        effective_mode_of=effective_mode_of,
     )

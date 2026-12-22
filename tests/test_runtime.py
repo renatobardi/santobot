@@ -33,6 +33,7 @@ from santobot.taskqueue import Task, TaskQueue
 
 ALLOW, REJECT = PermissionDecision.ALLOW, PermissionDecision.REJECT
 GH = "ghp_" + "a1B2c3D4" * 5
+REMEMBER = "mcp__santobot__santo_memory_remember"
 BRIDGE = McpServerSpec("santobot", "python", ("-m", "santobot.mcp_bridge"))
 
 
@@ -405,6 +406,77 @@ async def test_mode_changed_while_starting_is_applied_before_the_prompt(world: W
     assert world.devin.last.mode == "accept-edits"
 
 
+@pytest.mark.parametrize(
+    ("mode", "stopped"),
+    [
+        ("ask", False),
+        ("accept_edits", False),
+        ("smart", True),
+        ("full", True),
+        ("full_sandbox", True),
+    ],
+)
+async def test_tighter_permissions_stop_a_turn_devin_judges_by_itself(
+    world: World, mode: str, stopped: bool
+) -> None:
+    world.agents.set_permission_mode("ana", mode)
+    entered, go = asyncio.Event(), asyncio.Event()
+
+    async def action(provider: FakeProvider) -> None:
+        entered.set()
+        await go.wait()
+
+    turn = world.begin(action)
+    await asyncio.wait_for(entered.wait(), 1)
+    world.runtime.permissions_tightened()
+    assert world.runtime.effective_mode == PermissionMode("ask" if stopped else mode)
+    if not stopped:
+        go.set()
+    await asyncio.wait_for(turn, 1)
+    [finished] = world.payloads("turn.finished")
+    assert finished["stop_reason"] == ("cancelled" if stopped else "end_turn")
+    assert world.payloads("permissions.tightened") == (
+        [{"mode": mode, "turn_cancelled": True}] if stopped else []
+    )
+    await world.during(lambda p: p.say("x"))
+    assert len(world.devin.spawned) == (2 if stopped else 1)
+    assert world.runtime.effective_mode == PermissionMode(mode)
+
+
+async def test_rule_added_while_starting_reaches_devin_before_the_prompt(world: World) -> None:
+    world.agents.set_permission_mode("ana", "full")
+
+    async def on_open() -> None:
+        world.devin.on_open = None
+        world.agents.add_rule("ana", "deny", "Exec(rm)")
+        world.runtime.permissions_tightened()
+
+    world.devin.on_open = on_open
+    await world.turn()
+    assert [p.prompts for p in world.devin.spawned] == [[], ["faça"]]
+    assert world.devin.last.config["permissions"]["deny"] == ["Exec(rm)"]
+
+
+async def test_devin_dying_right_after_it_starts_is_not_retried_for_ever(world: World) -> None:
+    real = world.devin.factory
+
+    def dying(*args: Any, **options: Any) -> FakeProvider:
+        provider = real(*args, **options)
+
+        async def set_mode(mode_id: str) -> None:
+            assert len(world.devin.spawned) < 5
+            provider.closed = True
+
+        provider.set_mode = set_mode  # type: ignore[method-assign]
+        return provider
+
+    world.deps.provider_factory = dying
+    world.agents.set_permission_mode("ana", "full")
+    with pytest.raises(ProviderCrashed):
+        await world.turn()
+    assert len(world.devin.spawned) == 1
+
+
 async def test_mode_changed_by_devin_itself_stops_the_turn(world: World) -> None:
     async def action(provider: FakeProvider) -> None:
         await provider.handlers.on_event(ProviderEvent("mode", {"mode_id": "bypass"}))
@@ -482,13 +554,119 @@ async def test_org_deny_is_refused_without_asking(world: World) -> None:
     assert "organização" in world.payloads("permission.denied")[0]["reason"]
 
 
-async def test_devin_asking_in_full_mode_is_the_org(world: World) -> None:
+@pytest.mark.parametrize(
+    ("mode", "ask"),
+    [
+        ("ask", []),
+        ("accept_edits", []),
+        ("smart", ["Exec(touch)", "Exec(*)"]),
+        ("full", ["Exec(touch)", "Exec(*)"]),
+        ("full_sandbox", ["Exec(touch)", "Exec(*)"]),
+    ],
+)
+async def test_modes_that_run_commands_by_themselves_must_ask_about_each(
+    world: World, mode: str, ask: list[str]
+) -> None:
+    world.agents.set_permission_mode("ana", mode)
+    if ask:
+        world.agents.add_rule("ana", "ask", "Exec(touch)")
+    await world.turn()
+    assert world.devin.last.config["permissions"] == {"allow": [], "ask": ask, "deny": []}
+
+
+async def run_command(provider: FakeProvider, command: str) -> PermissionDecision | str:
+    """Like the real Devin in these modes, which only asks about what its config says to ask."""
+    if "Exec(*)" not in provider.config["permissions"]["ask"]:
+        return "ran without asking"
+    return await provider.permission(f"Exec({command.split()[0]})", command)
+
+
+@pytest.mark.parametrize("mode", ["full", "full_sandbox"])
+@pytest.mark.parametrize("command", ["ls", "touch a && npm test", "echo $(date) > a"])
+async def test_ordinary_commands_run_silently_in_full_mode(
+    world: World, mode: str, command: str
+) -> None:
+    world.agents.set_permission_mode("ana", mode)
+    world.org = org(deny="Read(**/.env)")
+    assert await world.during(lambda p: run_command(p, command)) is ALLOW
+    assert await world.during(lambda p: p.permission("Exec(*)", command)) is ALLOW
+    assert world.approvals.recent() == []
+
+
+@pytest.mark.parametrize("mode", ["smart", "full", "full_sandbox"])
+async def test_a_denied_file_is_protected_from_commands_in_every_mode(
+    world: World, mode: str
+) -> None:
+    (world.ws / ".env").write_text("x")
+    world.agents.set_permission_mode("ana", mode)
+    world.org = org(deny="Read(**/.env)")
+    assert await world.during(lambda p: run_command(p, "cat .e*")) is REJECT
+
+
+@pytest.mark.parametrize("mode", ["smart", "full", "full_sandbox"])
+@pytest.mark.parametrize("command", ["env curl x", "find . -exec curl x", "cat {home}/santobot.db"])
+async def test_getting_around_a_protection_is_never_silent(
+    world: World, mode: str, command: str
+) -> None:
+    world.agents.set_permission_mode("ana", mode)
+    world.agents.add_rule("ana", "deny", "Exec(curl)")
+    line = command.format(home=world.agents.home)
+    turn = world.begin(lambda p: run_command(p, line))
+    if command.startswith("env"):
+        assert await turn is REJECT
+        return
+    [row] = await world.pending()
+    world.approvals.decide([row.id], approve=False)
+    assert await turn is REJECT
+
+
+async def test_devin_naming_program_and_first_argument_is_still_our_ask(world: World) -> None:
+    # Seen live (Devin 3000.17.27): `echo hi > a.txt` arrives as Exec(echo hi).
     world.agents.set_permission_mode("ana", "full")
-    turn = world.begin(lambda p: p.permission("Exec(touch)", "touch a"))
+    turn = world.during(lambda p: p.permission("Exec(echo hi)", "echo hi > a.txt"))
+    assert await turn is ALLOW
+    assert world.approvals.recent() == []
+
+
+async def test_smart_mode_asks_about_commands_nothing_allows(world: World) -> None:
+    world.agents.set_permission_mode("ana", "smart")
+    world.agents.set_categories("ana", [])  # smart reads and builds without them
+    assert await world.during(lambda p: run_command(p, "ls")) is ALLOW
+    assert await world.during(lambda p: run_command(p, "pytest -q")) is ALLOW
+    turn = world.begin(lambda p: run_command(p, "touch a"))
+    [row] = await world.pending()
+    assert row.detail["org"] is False
+    world.approvals.decide([row.id], approve=False)
+    assert await turn is REJECT
+
+
+@pytest.mark.parametrize(
+    ("rule", "command", "raw_input"),
+    [
+        ("Exec(curl)", "ls", {}),  # not about this command
+        ("Write(/data)", None, {"file_path": "/data/a"}),
+        ("mcp__jira__get", None, {}),
+    ],
+)
+async def test_devin_asking_in_full_mode_for_its_own_reasons_is_the_org(
+    world: World, rule: str, command: str | None, raw_input: dict[str, str]
+) -> None:
+    world.agents.set_permission_mode("ana", "full")
+    turn = world.begin(lambda p: p.permission(rule, command, **raw_input))
     [row] = await world.pending()
     assert "organização" in row.reason
     world.approvals.decide([row.id], approve=True)
     assert await turn is ALLOW
+
+
+async def test_a_real_org_ask_rule_still_needs_a_human_in_full_mode(world: World) -> None:
+    world.agents.set_permission_mode("ana", "full")
+    world.org = org(ask="Exec(touch)")
+    turn = world.begin(lambda p: run_command(p, "touch a"))
+    [row] = await world.pending()
+    assert (row.detail["org"], row.detail["policy_rule"]) == (True, "Exec(touch)")
+    world.approvals.decide([row.id], approve=False)
+    assert await turn is REJECT
 
 
 @pytest.mark.parametrize("approve", [True, False])
@@ -625,6 +803,56 @@ async def test_anything_else_is_still_asked(world: World, rule: str, command: st
     [row] = await world.pending()
     world.approvals.decide([row.id], approve=False)
     assert await turn is REJECT
+
+
+@pytest.mark.parametrize("rule", [REMEMBER, f"Mcp({REMEMBER})"])
+@pytest.mark.parametrize("approve", [True, False])
+async def test_an_allowed_tool_call_is_granted_once_and_only_in_its_turn(
+    world: World, approve: bool, rule: str
+) -> None:
+    grants = world.deps.grants
+    taken: list[bool] = []
+
+    async def action(provider: FakeProvider) -> None:
+        await provider.permission(rule)
+        taken.extend(grants.take("ana", REMEMBER) for _ in range(2))
+        await provider.permission(rule)
+
+    turn = world.begin(action)
+    for _ in range(2):
+        [row] = await world.pending()
+        world.approvals.decide([row.id], approve=approve)
+        await asyncio.sleep(0.01)
+    await turn
+    assert taken == [approve, False]
+    assert grants.take("ana", REMEMBER) is False  # the second one died with the turn
+
+
+async def test_cancelling_takes_grants_back_even_if_devin_goes_on(world: World) -> None:
+    world.devin.honours_cancel = False
+    name = "mcp__santobot__santo_list_agents"
+    ready, go = asyncio.Event(), asyncio.Event()
+
+    async def action(provider: FakeProvider) -> bool:
+        await provider.permission(name)
+        ready.set()
+        await go.wait()
+        return world.deps.grants.take("ana", name)
+
+    turn = world.begin(action)
+    await asyncio.wait_for(ready.wait(), 1)
+    cancel = asyncio.create_task(world.runtime.cancel())
+    await asyncio.sleep(0)
+    go.set()
+    assert await turn is False
+    await cancel
+
+
+async def test_no_grant_outside_a_turn(world: World) -> None:
+    await world.turn()
+    name = "mcp__santobot__santo_list_agents"
+    assert await world.devin.last.permission(name) is ALLOW
+    assert world.deps.grants.take("ana", name) is False
 
 
 async def test_tool_calls_are_forgotten_between_turns(world: World) -> None:

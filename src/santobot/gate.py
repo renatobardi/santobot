@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -15,6 +16,35 @@ from santobot.permissions.modes import PermissionMode
 from santobot.permissions.policy import OrgPolicy
 from santobot.permissions.rules import Action, Rule, RuleKind, RuleSyntaxError, parse_rule
 from santobot.tools import ToolError
+
+# These tools ask through the gate, about the very site or app, before doing anything.
+_SELF_GATED = ("mcp__santobot__santo_browser_", "mcp__santobot__santo_screen_")
+
+
+def asks_by_itself(tool: str, decision: Decision) -> bool:
+    """Whether to skip an ASK that no rule demands, as ``tool`` is about to ask something better."""
+    by_rule = decision.rule is not None or decision.org
+    return decision.effect is Effect.ASK and not by_rule and tool.startswith(_SELF_GATED)
+
+
+class ToolGrants:
+    """Tool calls already allowed when Devin asked, each good for one call in the same turn."""
+
+    def __init__(self) -> None:
+        self._grants: dict[str, Counter[str]] = {}
+
+    def add(self, agent_id: str, tool: str) -> None:
+        self._grants.setdefault(agent_id, Counter())[tool] += 1
+
+    def take(self, agent_id: str, tool: str) -> bool:
+        grants = self._grants.get(agent_id, Counter())
+        if not grants[tool]:
+            return False
+        grants[tool] -= 1
+        return True
+
+    def forget(self, agent_id: str) -> None:
+        self._grants.pop(agent_id, None)
 
 
 class Gate(Protocol):
@@ -56,12 +86,19 @@ def build_agent_policy(
     return AgentPolicy(
         mode=mode,
         workspace=agents.get(agent_id).workspace,
-        categories=agents.categories(agent_id),
+        categories=_categories(agents.categories(agent_id), mode),
         allow=tuple(rules["allow"]),
         ask=tuple(rules["ask"]),
         deny=tuple(rules["deny"]),
         santobot_home=agents.home,
     )
+
+
+def _categories(chosen: Iterable[str], mode: PermissionMode) -> frozenset[str]:
+    # Smart: Devin has to ask us about every command (the engine guards the deny rules), so
+    # what makes the mode smart is decided here: reading and building never need a human.
+    smart = {"shell_read", "build_test"} if mode is PermissionMode.SMART else set()
+    return frozenset(chosen) | smart
 
 
 def _rule_text(action: Action) -> str:
@@ -85,12 +122,14 @@ class PolicyGate:
         audit: Audit,
         org_policy: Callable[[], OrgPolicy],
         mode_of: Callable[[str], PermissionMode],
+        grants: ToolGrants | None = None,
     ) -> None:
         self._agents = agents
         self._approvals = approvals
         self._audit = audit
         self._org_policy = org_policy
         self._mode_of = mode_of
+        self._grants = grants or ToolGrants()
 
     async def require(
         self,
@@ -123,11 +162,17 @@ class PolicyGate:
         except ToolError:  # unreadable policy
             return True
 
-    def refuse_denied(self, agent_id: str, action: Action, *, title: str) -> None:
-        """Raise ``ToolError`` when policy denies the action. Never asks anybody."""
+    async def require_tool(
+        self, agent_id: str, tool: str, *, title: str, detail: Mapping[str, Any]
+    ) -> None:
+        """``require`` for a call to an MCP ``tool``, unless Devin has already asked about it."""
+        action = Action(RuleKind.MCP, tool)
+        granted = self._grants.take(agent_id, tool)
         decision = self._decide(agent_id, action)
         if decision.effect is Effect.DENY:
             self._settle(agent_id, action, title, decision)
+        elif decision.effect is Effect.ASK and not (granted or asks_by_itself(tool, decision)):
+            await self.require(agent_id, action, title=title, detail=detail)
 
     def _settle(self, agent_id: str, action: Action, title: str, decision: Decision) -> None:
         effect = "denied" if decision.effect is Effect.DENY else "allowed"

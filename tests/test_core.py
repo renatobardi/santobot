@@ -409,3 +409,115 @@ async def test_delegating_cancels_what_the_old_owner_had_queued(core: Core) -> N
     async with asyncio.timeout(1):
         while core.queue.list(ana.id)[0].status != "cancelled":  # noqa: ASYNC110
             await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize("asked_first", [True, False])
+async def test_a_direct_tool_call_does_not_skip_the_human(
+    core: Core, devin: FakeDevin, asked_first: bool
+) -> None:
+    agent = core.create_agent("Ana")
+    name = "santo_memory_remember"
+    saved: list[str] = []
+
+    async def script(provider: FakeProvider, prompt: str) -> None:
+        if asked_first:
+            await provider.permission(f"mcp__santobot__{name}")
+        saved.append(await core.tools.call(agent.id, name, {"content": "x"}))
+
+    devin.script = script
+    core.send(agent.id, "oi")
+    async with asyncio.timeout(1):
+        while not core.approvals.pending():  # noqa: ASYNC110
+            await asyncio.sleep(0)
+    assert saved == []
+    [row] = core.approvals.pending()
+    assert row.origin == ("acp" if asked_first else "tool")
+    core.approvals.decide([row.id], approve=True)
+    await core.supervisor.wait_idle(agent.id)
+    assert len(saved) == 1
+    assert len(core.approvals.recent()) == 1  # asked once either way
+
+
+@pytest.mark.parametrize(
+    ("change", "stopped"),
+    [
+        (lambda core: core.add_rule("ana", "deny", "Read(**/x)"), True),
+        (lambda core: core.add_rule("ana", "ask", "Exec(rm)"), True),
+        (lambda core: core.add_rule("ana", "ask", "Exec(old)"), False),  # already there
+        (lambda core: core.add_rule("ana", "allow", "Exec(rm)"), False),
+        (lambda core: core.remove_rule("ana", core.agents.rules("ana")[0].id), True),
+        (lambda core: core.remove_rule("ana", core.agents.rules("ana")[1].id), False),
+        (lambda core: core.set_categories("ana", ["workspace_read"]), True),
+        (
+            lambda core: core.set_categories("ana", ["workspace_read", "santo_read", "shell_read"]),
+            False,
+        ),
+    ],
+)
+async def test_taking_permissions_away_stops_a_running_full_turn(
+    core: Core, devin: FakeDevin, change: Callable[[Core], object], stopped: bool
+) -> None:
+    core.create_agent("Ana", permission_mode="full")
+    core.add_rule("ana", "allow", "Exec(ls)")
+    core.add_rule("ana", "ask", "Exec(old)")
+    prompted, go = asyncio.Event(), asyncio.Event()
+
+    async def script(provider: FakeProvider, prompt: str) -> None:
+        prompted.set()
+        await go.wait()
+
+    devin.script = script
+    task = core.send("ana", "oi")
+    await asyncio.wait_for(prompted.wait(), 1)
+    change(core)
+    if not stopped:
+        go.set()
+    await core.supervisor.wait_idle("ana")
+    assert core.queue.get(task.id).status == ("cancelled" if stopped else "done")
+    assert len(core.audit.list(kind="permissions.tightened")) == int(stopped)
+
+
+@pytest.mark.parametrize(
+    ("mode", "policy", "platform", "effective"),
+    [
+        ("smart", "{}", "darwin", "smart"),
+        ("full", "{}", "darwin", "full"),
+        ("full", '{"modes": {"full": false}}', "darwin", "ask"),
+        ("full_sandbox", "{}", "darwin", "full_sandbox"),
+        ("full_sandbox", "{}", "win32", "ask"),
+        ("accept_edits", "{not json", "darwin", "ask"),
+    ],
+)
+async def test_messaging_judges_by_the_mode_policy_leaves(
+    tmp_path: Path,
+    devin: FakeDevin,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    policy: str,
+    platform: str,
+    effective: str,
+) -> None:
+    file = tmp_path / "policy.json"
+    file.write_text(policy)
+    given: dict[str, object] = {}
+    real = Messaging.__init__
+
+    def init(self: Messaging, **options: object) -> None:
+        given.update(options)
+        real(self, **options)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Messaging, "__init__", init)
+    core = build_core(
+        tmp_path / "home",
+        bridge_url=BRIDGE_URL,
+        provider_factory=devin.factory,
+        platform=platform,
+        env={"SANTOBOT_ORG_POLICY": str(file)},
+    )
+    await core.start()
+    try:
+        core.create_agent("Ana", permission_mode=mode)  # it has never run
+        assert core.effective_mode_of("ana") is PermissionMode(effective)
+        assert given["effective_mode"] == core.effective_mode_of
+    finally:
+        await core.stop()

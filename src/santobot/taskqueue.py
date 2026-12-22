@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from santobot.db import Database
+from santobot.redact import redact
 from santobot.timeutil import to_iso, utcnow
 
 MAX_ATTEMPTS = 3
@@ -114,11 +115,12 @@ class TaskQueue:
         if status not in _FINAL:
             raise ValueError(f"not a final status: {status!r}")
         with self._db.transaction():
-            self._running(task_id)
+            # Only a turn needs the secrets a prompt may hold, and no other will run it.
+            prompt = redact(self._running(task_id).prompt)
             self._db.execute(
                 "UPDATE tasks SET status = ?, stop_reason = ?, result = ?, error = ?, "
-                "finished_at = ? WHERE id = ?",
-                (status, stop_reason, result, error, self._timestamp(), task_id),
+                "prompt = ?, finished_at = ? WHERE id = ?",
+                (status, stop_reason, result, error, prompt, self._timestamp(), task_id),
             )
             return self.get(task_id)
 
@@ -134,12 +136,17 @@ class TaskQueue:
             return self.get(task_id)
 
     def cancel_queued(self, task_id: int) -> bool:
-        cursor = self._db.execute(
-            "UPDATE tasks SET status = 'cancelled', finished_at = ? "
-            "WHERE id = ? AND status = 'queued'",
-            (self._timestamp(), task_id),
-        )
-        return cursor.rowcount == 1
+        with self._db.transaction():
+            row = self._db.query_opt(
+                "SELECT prompt FROM tasks WHERE id = ? AND status = 'queued'", (task_id,)
+            )
+            if row is None:
+                return False
+            self._db.execute(
+                "UPDATE tasks SET status = 'cancelled', prompt = ?, finished_at = ? WHERE id = ?",
+                (redact(row["prompt"]), self._timestamp(), task_id),
+            )
+            return True
 
     def cancel_queued_for_work_item(self, work_item_id: int, agent_id: str) -> builtins.list[Task]:
         """Cancel what the agent has not started yet for that work item, oldest first."""

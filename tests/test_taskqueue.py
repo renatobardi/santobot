@@ -194,3 +194,23 @@ def test_cancel_queued_for_work_item(queue: TaskQueue) -> None:
     assert queue.get(running.id).status == "running"
     assert len(queue.list(statuses=("queued",))) == 3
     assert queue.cancel_queued_for_work_item(7, "ana") == []
+
+
+SECRET = "ghp_" + "a1B2c3D4" * 5
+
+
+@pytest.mark.parametrize("end", ["done", "failed", "cancelled", "crashes", "never ran"])
+def test_secrets_leave_the_prompt_once_it_is_no_longer_needed(queue: TaskQueue, end: str) -> None:
+    task = queue.enqueue("ana", f"use {SECRET} aqui")
+    if end == "never ran":
+        queue.cancel_queued(task.id)
+    elif end == "crashes":
+        for _ in range(MAX_ATTEMPTS):
+            running = queue.claim_next("ana")
+            assert running is not None and SECRET in running.prompt  # the turn needs it
+            queue.release(task.id, error="crash")
+    else:
+        queue.claim_next("ana")
+        assert SECRET in queue.get(task.id).prompt
+        queue.finish(task.id, status=end)
+    assert queue.get(task.id).prompt == "use [REDACTED] aqui"

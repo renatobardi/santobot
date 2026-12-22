@@ -82,8 +82,19 @@ def test_workspace_may_not_contain_the_home(store: AgentStore, home: Path) -> No
     assert store.list() == []
     (home.parent / "home-2").mkdir()
     store.create("p", workspace=home.parent / "home-2")
-    (home / "agents" / "q").mkdir()
-    store.create("q", workspace=home / "agents" / "q")
+
+
+def test_workspace_may_not_be_inside_the_home(store: AgentStore, home: Path) -> None:
+    for name in ("audit", "agents/q", "agents/other/workspace", "agents/q/workspace/sub"):
+        (home / name).mkdir(parents=True, exist_ok=True)
+        link = home.parent / f"link-{name.replace('/', '-')}"
+        link.symlink_to(home / name)
+        for workspace in (home / name, link):
+            with pytest.raises(ValueError, match="dados do SantoBot"):
+                store.create("q", workspace=workspace)
+    assert store.list() == []
+    own = home / "agents" / "q" / "workspace"  # what it would get by default
+    assert store.create("q", workspace=own).workspace == own
 
 
 @pytest.mark.skipif(not Path("/System/Volumes/Data").exists(), reason="macOS firmlinks")

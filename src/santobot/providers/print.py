@@ -43,6 +43,8 @@ class PrintProvider:
         self._handlers = handlers
         self._command = tuple(command)
         self._flags: list[str] = []
+        # Not the system's temporary directory, where a sandboxed agent may write.
+        self._prompt_dir = config_path.resolve().parent if config_path else None
         if config_path:
             self._flags += ["--config", str(config_path.resolve())]  # we run in another cwd
         if model:
@@ -86,7 +88,9 @@ class PrintProvider:
         self._busy, self._cancelled = True, False
         try:
             # The prompt goes through a 0600 file: argv is visible to every local user.
-            fd, prompt_file = tempfile.mkstemp(prefix="santobot-prompt-", suffix=".md")
+            fd, prompt_file = tempfile.mkstemp(
+                prefix="santobot-prompt-", suffix=".md", dir=self._prompt_dir
+            )
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as out:
                     out.write(text)

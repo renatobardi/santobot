@@ -9,7 +9,7 @@ from santobot.agents import AgentStore
 from santobot.approvals import ApprovalBroker
 from santobot.audit import Audit
 from santobot.db import Database
-from santobot.gate import Gate, PolicyGate, build_agent_policy
+from santobot.gate import PolicyGate, ToolGrants, build_agent_policy
 from santobot.permissions.modes import PermissionMode
 from santobot.permissions.policy import OrgPolicy, PolicyError
 from santobot.permissions.rules import Action, RuleKind, parse_rule
@@ -26,12 +26,14 @@ class World:
         self.approvals = ApprovalBroker(db, self.audit)
         self.org = OrgPolicy()
         self.mode = PermissionMode.ASK
-        self.gate: Gate = PolicyGate(
+        self.grants = ToolGrants()
+        self.gate = PolicyGate(
             agents=self.agents,
             approvals=self.approvals,
             audit=self.audit,
             org_policy=lambda: self.org,
             mode_of=lambda agent_id: self.mode,
+            grants=self.grants,
         )
 
     def kinds(self) -> list[str]:
@@ -63,7 +65,10 @@ def test_policy_comes_from_the_store(world: World) -> None:
     assert policy.mode is PermissionMode.SMART
     assert policy.workspace == world.agents.get("ana").workspace
     assert policy.santobot_home == world.agents.home
-    assert policy.categories == {"workspace_read", "santo_read"}
+    # Smart reads and builds on its own; the other modes keep exactly what is stored.
+    assert policy.categories == {"workspace_read", "santo_read", "shell_read", "build_test"}
+    stored = build_agent_policy(world.agents, "ana", PermissionMode.ASK)
+    assert stored.categories == {"workspace_read", "santo_read"}
     assert policy.allow == (parse_rule("Browser(domain:example.com)"),)
     assert policy.ask == (parse_rule("Exec(npm publish)"),)
     assert policy.deny == (parse_rule("Read(**/.env)"),)
@@ -184,3 +189,73 @@ async def test_broken_org_policy_fails_closed(world: World) -> None:
     with pytest.raises(ToolError, match="Política"):
         await gate.require("ana", EXAMPLE, title="Abrir")
     assert world.kinds() == ["policy.error"]
+
+
+# --- calls to our own tools --------------------------------------------------------------
+
+REMEMBER = "mcp__santobot__santo_memory_remember"
+
+
+async def call(world: World, tool: str = REMEMBER) -> asyncio.Task[None]:
+    task = asyncio.create_task(
+        world.gate.require_tool("ana", tool, title="t", detail={"arguments": {"content": "x"}})
+    )
+    await asyncio.sleep(0)
+    return task
+
+
+@pytest.mark.parametrize("approve", [True, False])
+async def test_a_tool_nobody_asked_about_waits_for_the_human(world: World, approve: bool) -> None:
+    task = await call(world)
+    [row] = world.approvals.pending()
+    assert (row.rule, row.detail["arguments"]) == (REMEMBER, {"content": "x"})
+    world.approvals.decide([row.id], approve=approve)
+    if approve:
+        await task
+    else:
+        with pytest.raises(ToolError):
+            await task
+
+
+async def test_a_grant_is_good_for_one_call_of_that_tool_and_agent(world: World) -> None:
+    world.grants.add("bob", REMEMBER)
+    world.grants.add("ana", "mcp__santobot__santo_send_message")
+    world.grants.add("ana", REMEMBER)
+    await (await call(world))
+    assert world.approvals.recent() == []
+    task = await call(world)
+    assert len(world.approvals.pending()) == 1
+    task.cancel()
+
+
+async def test_a_grant_is_used_up_even_if_it_was_not_needed(world: World) -> None:
+    world.grants.add("ana", REMEMBER)
+    world.mode = PermissionMode.FULL
+    await (await call(world))
+    assert world.grants.take("ana", REMEMBER) is False
+
+
+async def test_a_denial_beats_a_grant(world: World) -> None:
+    world.grants.add("ana", REMEMBER)
+    world.agents.add_rule("ana", "deny", REMEMBER)
+    with pytest.raises(ToolError, match="regra do agente"):
+        await (await call(world))
+
+
+@pytest.mark.parametrize("by_org", [True, False])
+async def test_an_ask_rule_for_a_tool_holds_in_full_mode(world: World, by_org: bool) -> None:
+    world.mode = PermissionMode.FULL
+    tool = "mcp__santobot__santo_browser_open"  # even one that asks by itself
+    if by_org:
+        world.org = OrgPolicy(ask=(parse_rule(tool),))
+    else:
+        world.agents.add_rule("ana", "ask", tool)
+    task = await call(world, tool)
+    assert len(world.approvals.pending()) == 1
+    task.cancel()
+
+
+async def test_tools_that_ask_by_themselves_are_not_asked_twice(world: World) -> None:
+    for tool in ("santo_browser_open", "santo_screen_click"):
+        await (await call(world, f"mcp__santobot__{tool}"))
+    assert world.approvals.recent() == []

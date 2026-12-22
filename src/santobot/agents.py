@@ -98,6 +98,14 @@ class AgentStore:
                 raise ValueError(
                     f"o workspace não pode ser nem conter a pasta de dados do SantoBot: {workspace}"
                 )
+            own = self.home / "agents" / agent_id / "workspace"  # the one it gets by default
+            inside = self.home.exists() and any(
+                parent.samefile(self.home) for parent in workspace.parents
+            )
+            if inside and not (own.exists() and workspace.samefile(own)):
+                raise ValueError(
+                    f"o workspace não pode ficar dentro da pasta de dados do SantoBot: {workspace}"
+                )
         with self._db.transaction():
             if self._db.query_opt(
                 "SELECT 1 FROM agents WHERE id = ? OR name = ?", (agent_id, name)

@@ -116,13 +116,26 @@ async def test_prompt_success(rig: Rig) -> None:
 
 
 async def test_config_model_and_mode_flags(rig: Rig) -> None:
-    provider = await rig.ready(config_path=Path("/cfg/devin.json"), model="opus")
+    config = rig.workspace.parent / "devin.json"
+    provider = await rig.ready(config_path=config, model="opus")
     await provider.set_mode("ask")
     await provider.prompt("x")
     argv = rig.seen()["argv"]
     assert argv[argv.index("--permission-mode") + 1] == "ask"
-    assert argv[argv.index("--config") + 1] == "/cfg/devin.json"
+    assert argv[argv.index("--config") + 1] == str(config.resolve())
     assert argv[argv.index("--model") + 1] == "opus"
+
+
+async def test_the_prompt_is_kept_beside_the_config(rig: Rig, tmp_path: Path) -> None:
+    # A sandboxed agent may write to the system's temporary directory.
+    private = tmp_path / "agent"
+    private.mkdir()
+    provider = await rig.ready(config_path=private / "devin.json")
+    await provider.prompt(PROMPT)
+    seen = rig.seen()
+    assert Path(seen["prompt_file"]).parent.samefile(private)
+    assert seen["file_mode"] == 0o600
+    assert list(private.iterdir()) == []
 
 
 async def test_lingering_grandchild_does_not_block_success(rig: Rig) -> None:

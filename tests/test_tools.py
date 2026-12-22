@@ -164,7 +164,10 @@ async def test_guard_refuses_before_the_handler_runs() -> None:
         ran.append(agent_id)
         return "ok"
 
-    def guard(agent_id: str, name: str) -> None:
+    seen: list[dict[str, Any]] = []
+
+    async def guard(agent_id: str, name: str, arguments: dict[str, Any]) -> None:
+        seen.append(arguments)
         if agent_id == "eve":
             raise ToolError(f"{name} bloqueada")
 
@@ -174,6 +177,7 @@ async def test_guard_refuses_before_the_handler_runs() -> None:
         await registry.call("eve", "santo_echo", {"s": "ab"})
     assert await registry.call("bob", "santo_echo", {"s": "ab"}) == "ok"
     assert ran == ["bob"]
+    assert seen == [{"s": "ab"}, {"s": "ab"}]
 
 
 def test_tokens_issue_and_lookup() -> None:

@@ -14,7 +14,7 @@ import logging
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import takewhile
 from pathlib import Path
 from typing import Any
@@ -23,7 +23,7 @@ from santobot.agents import Agent, AgentStore
 from santobot.approvals import ApprovalBroker
 from santobot.audit import Audit
 from santobot.db import Database
-from santobot.gate import build_agent_policy
+from santobot.gate import ToolGrants, asks_by_itself, build_agent_policy
 from santobot.permissions.engine import AgentPolicy, Decision, Effect, decide
 from santobot.permissions.modes import (
     PermissionMode,
@@ -33,7 +33,14 @@ from santobot.permissions.modes import (
     sandbox_available,
 )
 from santobot.permissions.policy import OrgPolicy
-from santobot.permissions.rules import Action, Rule, RuleKind, RuleSyntaxError, parse_rule
+from santobot.permissions.rules import (
+    Action,
+    Rule,
+    RuleKind,
+    RuleSyntaxError,
+    parse_rule,
+    rule_blocks,
+)
 from santobot.providers.base import (
     AgentProvider,
     FsDenied,
@@ -62,8 +69,9 @@ _POWER = (
     PermissionMode.FULL_SANDBOX,
     PermissionMode.FULL,
 )
-# These tools ask through the gate, about the very site or app, before doing anything.
-_SELF_GATED = ("mcp__santobot__santo_browser_", "mcp__santobot__santo_screen_")
+# In these modes Devin runs things by itself: it only brings us what its config says to ask.
+_UNATTENDED = (PermissionMode.SMART, PermissionMode.FULL_SANDBOX, PermissionMode.FULL)
+_EVERY_COMMAND = Rule(RuleKind.EXEC, "*")
 _LIVE_WINDOW = 4000  # characters of a streamed text that are looked at again for secrets
 _FS_TITLES = {RuleKind.READ: "Ler arquivo", RuleKind.WRITE: "Gravar arquivo"}
 
@@ -84,6 +92,7 @@ class RuntimeDeps:
     mcp_servers: Callable[[str], Sequence[McpServerSpec]]
     revoke_bridge: Callable[[str], None] = lambda agent_id: None  # undoes ``mcp_servers``
     platform: str = sys.platform
+    grants: ToolGrants = field(default_factory=ToolGrants)  # shared with the gate
 
 
 def _strings(*values: object) -> list[str]:
@@ -91,19 +100,35 @@ def _strings(*values: object) -> list[str]:
     return list(dict.fromkeys(v for v in values if isinstance(v, str) and v))
 
 
-def _devin_config(agent: AgentPolicy, org: OrgPolicy) -> str:
+def _devin_config(agent: AgentPolicy, org: OrgPolicy, requested: PermissionMode) -> str:
     def texts(*rules: Rule) -> list[str]:
         return _strings(*(rule.text for rule in rules if rule.kind in _DEVIN_KINDS))
 
     # Nothing is allowed here, so that Devin brings every action that is not read-only to us.
     # In the full and smart modes it only does so for its own "ask" rules: without them ours
-    # would never be consulted. The denials are defence in depth.
+    # would never be consulted. The denials are defence in depth. Devin does not see through
+    # wrappers, globs and the like as our engine does, so there it must bring us every command.
+    every_command = [_EVERY_COMMAND] if requested in _UNATTENDED else []
     permissions = {
         "allow": [],
-        "ask": texts(*org.ask, *agent.ask),
+        "ask": texts(*org.ask, *agent.ask, *every_command),
         "deny": texts(*org.deny, *agent.deny),
     }
     return json.dumps({"version": 1, "permissions": permissions}, indent=2)
+
+
+def _asked_because_of_us(reported: Rule, commands: Sequence[str]) -> bool:
+    """Whether ``_EVERY_COMMAND`` explains why Devin asks, in a mode where it need not.
+
+    Devin reports the program, sometimes with its first argument (``Exec(touch)``,
+    ``Exec(echo hi)``), not the rule of the config that made it ask. A rule about something
+    else has another origin, such as the organisation.
+    """
+    return (
+        reported.kind is RuleKind.EXEC
+        and bool(commands)
+        and all(rule_blocks(reported, Action(RuleKind.EXEC, command)) for command in commands)
+    )
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -214,6 +239,7 @@ class AgentRuntime:
             self._turn_over.set()
             # Whatever still waits belongs to this turn: approving it later must do nothing.
             self._deps.approvals.expire_for_agent(self._id)
+            self._deps.grants.forget(self._id)
 
     async def _attempt(self, task: Task) -> TurnResult:
         cancelled = TurnResult("cancelled", "", {})
@@ -259,8 +285,17 @@ class AgentRuntime:
         self._record("mode.lowered", {"from": before, "to": mode, "turn_cancelled": turn_cancelled})
         self._distrust_session()
 
+    def permissions_tightened(self) -> None:
+        """A rule or category changed for less: Devin may not ask about what it affects."""
+        mode = self._effective
+        if mode not in _UNATTENDED:
+            return
+        turn_cancelled = self._task is not None
+        self._record("permissions.tightened", {"mode": mode, "turn_cancelled": turn_cancelled})
+        self._distrust_session()
+
     def _distrust_session(self) -> None:
-        """Devin is in a mode it should not be in: stop the turn and use a new process next."""
+        """Devin may do more than it should: stop the turn and use a new process next."""
         self._effective = PermissionMode.ASK
         self._setup = self._acp_mode = None
         if self._task is not None:
@@ -276,6 +311,7 @@ class AgentRuntime:
         if turn_over.is_set():  # by now another turn may be running
             return
         self._deps.approvals.expire_for_agent(self._id)
+        self._deps.grants.forget(self._id)
         try:
             async with asyncio.timeout(CANCEL_GRACE_S):
                 if self._provider is not None:
@@ -295,12 +331,15 @@ class AgentRuntime:
 
     # --- start-up ------------------------------------------------------------------------
 
-    async def _ensure_started(self) -> AgentProvider:
+    def _wanted(self) -> tuple[Agent, OrgPolicy, str, tuple[object, ...]]:
         agent = self._deps.agents.get(self._id)
         org = self._org_policy()
-        config = _devin_config(self._agent_policy(), org)
+        config = _devin_config(self._agent_policy(), org, PermissionMode(agent.permission_mode))
         # All of it only applies at spawn or when the mode is resolved.
-        setup = (agent.permission_mode, agent.model, org.allows_full, config)
+        return agent, org, config, (agent.permission_mode, agent.model, org.allows_full, config)
+
+    async def _ensure_started(self) -> AgentProvider:
+        agent, org, config, setup = self._wanted()
         if self._provider is not None and self._provider.alive and setup == self._setup:
             return self._provider
         await self.stop()
@@ -315,8 +354,8 @@ class AgentRuntime:
             await self.stop()
             raise
         self._setup = setup
-        if self._deps.agents.get(self._id).permission_mode != agent.permission_mode:
-            return await self._ensure_started()  # it was changed while Devin started
+        if self._wanted()[-1] != setup:  # changed while Devin started
+            return await self._ensure_started()
         return provider
 
     async def _start(
@@ -440,7 +479,7 @@ class AgentRuntime:
         detail: Mapping[str, Any],
         recognised: bool = True,
         asked_by_provider: bool = False,
-        self_gated: bool = False,
+        tool: str = "",
     ) -> Decision:
         """ALLOW or DENY, asking the human when needed."""
 
@@ -448,8 +487,7 @@ class AgentRuntime:
             decision = self._judge(
                 actions, recognised=recognised, asked_by_provider=asked_by_provider
             )
-            by_rule = decision.rule is not None or decision.org
-            if self_gated and decision.effect is Effect.ASK and not by_rule:
+            if asks_by_itself(tool, decision):
                 return Decision(Effect.ALLOW, "A própria ferramenta pede aprovação.")
             return decision
 
@@ -533,9 +571,11 @@ class AgentRuntime:
         }
         kind: RuleKind | None = None
         tool = ""
+        ours = False
         with contextlib.suppress(RuleSyntaxError):
             rule = parse_rule(request.rule)
             kind = rule.kind
+            ours = _asked_because_of_us(rule, commands)
             # A wildcard is not the name of a tool: it would slip past a denial of one of them.
             if kind is RuleKind.MCP and rule.pattern.startswith("mcp__"):
                 tool = "" if set(rule.pattern) & set("*?[") else rule.pattern
@@ -561,10 +601,12 @@ class AgentRuntime:
             title=title or "Pedido do Devin",
             detail=detail,
             recognised=recognised,
-            asked_by_provider=True,
-            self_gated=tool.startswith(_SELF_GATED) and len(actions) == 1,
+            asked_by_provider=not ours,
+            tool=tool if len(actions) == 1 else "",
         )
         allowed = decision.effect is Effect.ALLOW
+        if allowed and tool and self._task is not None:
+            self._deps.grants.add(self._id, tool)
         self._record(
             "permission.allowed" if allowed else "permission.denied",
             {

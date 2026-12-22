@@ -151,6 +151,11 @@ class Supervisor:
         if worker := self._workers.get(agent_id):
             worker.runtime.mode_requested(mode)
 
+    def permissions_tightened(self, agent_id: str) -> None:
+        """Call it after adding a deny/ask rule or taking a permission away from the agent."""
+        if worker := self._workers.get(agent_id):
+            worker.runtime.permissions_tightened()
+
     def _nudge(self, agent_id: str) -> None:
         if worker := self._workers.get(agent_id):
             worker.nudge()

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 JsonDict = dict[str, Any]
+Guard = Callable[[str, str, JsonDict], Awaitable[None]]
 
 _NAME = re.compile(r"santo_[a-z0-9_]+")
 _TYPES: dict[str, type | tuple[type, ...]] = {
@@ -37,8 +38,8 @@ class Tool:
 
 
 class ToolRegistry:
-    def __init__(self, *, guard: Callable[[str, str], None] | None = None) -> None:
-        """``guard(agent_id, tool_name)`` raises ``ToolError`` to refuse a call."""
+    def __init__(self, *, guard: Guard | None = None) -> None:
+        """``guard(agent_id, tool_name, arguments)`` raises ``ToolError`` to refuse a call."""
         self._tools: dict[str, Tool] = {}
         self._guard = guard
 
@@ -69,7 +70,7 @@ class ToolRegistry:
         if tool is None:
             raise ToolError(f"unknown tool: {name}")
         if self._guard is not None:
-            self._guard(agent_id, name)
+            await self._guard(agent_id, name, arguments)
         _validate(tool.input_schema, arguments)
         try:
             return await tool.handler(agent_id, arguments)
