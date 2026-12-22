@@ -27,11 +27,17 @@ _SENSITIVE_NAMES = (
     "access_key",
 )
 
+_HARMLESS_KEYS = tuple(
+    f"{word}_key" for word in ("public", "primary", "foreign", "sort", "partition", "cache")
+)
+
 
 def _is_sensitive(name: str) -> bool:
     # "tokenizer"/"tokenize" are search-engine vocabulary, not credentials.
     lowered = name.lower().replace("-", "_").replace("tokeniz", "")
-    return any(word in lowered for word in _SENSITIVE_NAMES)
+    return any(word in lowered for word in _SENSITIVE_NAMES) or (
+        lowered.endswith(("_pass", "_pwd", "_key")) and not lowered.endswith(_HARMLESS_KEYS)
+    )
 
 
 # --- PEM private keys -------------------------------------------------------
@@ -88,10 +94,40 @@ _TOKEN_SHAPES = re.compile(
     r"|github_pat_[A-Za-z0-9_]{22,}"
     r"|xox[abprs]-[A-Za-z0-9-]{10,}"
     r"|AIza[0-9A-Za-z_-]{30,}"
+    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{10,}"
+    r"|glpat-[A-Za-z0-9_-]{16,}"
+    r"|npm_[A-Za-z0-9]{30,}"
+    r"|hf_[A-Za-z0-9]{30,}"
     r")"
 )
 _JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]*\.eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*")
 _SK_KEY = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}")
+
+
+# --- command options and small credential files ------------------------------
+
+# A value that is only a shell variable is not a secret; one already hidden stays as it is.
+_VISIBLE = r"(?!\$\{?\w{1,80}\}?(?![^\s\"'])|\[REDACTED\])"
+_NETRC = re.compile(
+    r"(?<![A-Za-z0-9_])(login\s{1,20}[^\s\"']{1,256}\s{1,20}password\s{1,20})[^\s\"']+"
+)
+_DOCKER_AUTH = re.compile(r"(\\?\"auth\\?\"[ \t]{0,20}:[ \t]{0,20}\\?\")[^\"\\\r\n]+")
+_PASSWORD_OPTION = re.compile(
+    r"(?<![\w-])(--(?:[A-Za-z]{1,30}-){0,3}passw(?:or)?d[ \t]{1,20})"
+    rf"(?:(\"){_VISIBLE}[^\"\r\n]+|('){_VISIBLE}[^'\r\n]+|(?!-){_VISIBLE}[^\s\"']+)"
+)
+# The command up to the end of its line, continuation lines included.
+_CURL = re.compile(r"\bcurl\b[^\r\n]*(?:(?<=\\)\r?\n[^\r\n]*)*")
+_USER_OPTION = r"(?<!\S)(?:-[A-Za-z]{0,10}[uU][ \t]{0,20}|--(?:proxy-)?user(?:[ \t]{1,20}|=))"
+_CURL_USER = re.compile(
+    rf"({_USER_OPTION}\"[^\":\r\n]{{0,256}}:){_VISIBLE}[^\"\r\n]+"
+    rf"|({_USER_OPTION}'[^':\r\n]{{0,256}}:){_VISIBLE}[^'\r\n]+"
+    rf"|({_USER_OPTION}[^\s\"':]{{0,256}}:){_VISIBLE}[^\s\"']+"
+)
+
+
+def _curl(match: re.Match[str]) -> str:
+    return _CURL_USER.sub(lambda m: (m[1] or m[2] or m[3]) + REDACTED, match[0])
 
 
 def _bearer(match: re.Match[str]) -> str:
@@ -135,8 +171,29 @@ _HARMLESS = re.compile(
     rf"|[A-Za-z_][A-Za-z_.]{{0,80}}(?:\(\)|[(\[]{_END})"
     r"|[A-Za-z]{0,40}[_.][A-Za-z_.]{0,80}[(\[]"
 )
+# YAML "key: |" (or ">"): the value is on the following, deeper lines.
+_BLOCK = re.compile(r"[|>][+\-0-9]{0,2}[ \t]*(?:#[^\r\n]*)?(?=\r?\n)")
+_BLOCK_LINE = re.compile(r"\r?\n([ \t]*)([^\r\n]*)")
 _HEADER_DONE = re.compile(r"(?i)(?:bearer|basic|token|apikey) \[REDACTED\]")
 _COUNTER = re.compile(r"(?i)tokens|token_(?:count|limit|budget)|(?:max|num)_?token")
+
+
+def _block_span(text: str, key_start: int, pos: int) -> tuple[int, int] | None:
+    floor = max(0, key_start - 200)  # bounded, as below
+    newline = text.rfind("\n", floor, key_start)
+    before = text[newline + 1 : key_start] if newline >= 0 or floor == 0 else ""
+    key_indent = len(before) - len(before.lstrip(" \t"))
+    start = stop = indent = 0
+    while line := _BLOCK_LINE.match(text, pos):
+        pos = line.end()
+        if not line[2]:
+            continue
+        if len(line[1]) < (indent or key_indent + 1):
+            break
+        if not indent:
+            start, indent = line.start(2), len(line[1])
+        stop = line.end(2)
+    return (start, stop) if indent else None
 
 
 def _value_span(text: str, match: re.Match[str]) -> tuple[int, int] | None:
@@ -148,6 +205,11 @@ def _value_span(text: str, match: re.Match[str]) -> tuple[int, int] | None:
         found = _QUOTED[text[pos]].match(text, pos)
         assert found is not None  # it starts with that quote
         start, end = found.span(1)
+    elif ":" in separator and (header := _BLOCK.match(text, pos)):
+        block = _block_span(text, match.start(), header.end())
+        if block is None:
+            return None
+        start, end = block
     else:
         if _HARMLESS.match(text, pos):
             return None
@@ -206,6 +268,10 @@ def redact(text: str, secrets: Iterable[str] = ()) -> str:
     text = _AUTH_HEADER.sub(rf"\1{REDACTED}", text)
     text = _BEARER.sub(_bearer, text)
     text = _TOKEN_SHAPES.sub(REDACTED, text)
+    text = _NETRC.sub(rf"\1{REDACTED}", text)
+    text = _DOCKER_AUTH.sub(rf"\1{REDACTED}", text)
+    text = _PASSWORD_OPTION.sub(lambda m: m[1] + (m[2] or m[3] or "") + REDACTED, text)
+    text = _CURL.sub(_curl, text)
     text = _JWT.sub(REDACTED, text)
     text = _SK_KEY.sub(_sk_key, text)
     return _redact_assignments(text)
@@ -227,7 +293,8 @@ def redact_obj(obj: Any, secrets: Iterable[str] = ()) -> Any:
                     v,
                     sensitive
                     or (named and k == "value")
-                    or (isinstance(k, str) and _is_sensitive(k)),
+                    or (isinstance(k, str) and _is_sensitive(k))
+                    or (k == "auth" and isinstance(v, str)),
                 )
                 for k, v in value.items()
             }

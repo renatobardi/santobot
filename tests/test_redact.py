@@ -159,6 +159,8 @@ FRAGMENTS = [
     " ", '"', "'", "\\", "\n", "://", "@", "[", "]", "{", "}", ",", ";", "&", "abc123",
     "REDACTED", R, "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", GH, "eyJ", ".",
     "sk-", "AKIA", "export ", "(", ")", "$", "\x00", "\ud800",
+    "|", ">-", "\n  ", "- ", "curl ", "-u ", "u:pw", "login u password ", "--password ", "_KEY",
+    '"auth"', "$X",
 ]  # fmt: skip
 
 
@@ -176,6 +178,9 @@ def test_idempotent_and_never_raises_on_random_input() -> None:
         "a", " ", "password", "password=", "password='", 'token: "\\', "a://a:", "a://", "x://@",
         "eyJ", "eyJ-", "eyJa.", "sk-", "Bearer ", "Authorization:", "-----BEGIN PRIVATE KEY-----\n",
         "-----BEGIN PRIVATE KEY-----\nabc\n", "a=", "a:", "secret" + " " * 100, "\\\"", "Cookie: ",
+        "password: |\n", "password: |\n  a\n", "password: |\n\n", "curl ", "curl -u ", "curl -u a:",
+        "curl -u 'a", "login ", "login a password ", "--password ", "--a-", '"auth":', "_KEY=",
+        "npm_",
     ],
 )  # fmt: skip
 def test_large_input_is_fast(unit: str) -> None:
@@ -256,3 +261,76 @@ def test_redact_obj_name_value_pairs() -> None:
         {"name": "API_TOKEN", "value": R},
         {"name": "HOME", "value": "/h"},
     ]
+
+
+A = "abcdEFGH0123" * 4
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["sk_live_" + A, "sk_test_" + A, "rk_live_" + A, "rk_test_" + A, "glpat-" + A[:20]]
+    + ["npm_" + A[:36], "hf_" + A[:34]]
+    + [f"xox{c}-" + A for c in "abprs"]
+    + [f"gh{c}_" + A for c in "pousr"],
+)
+def test_more_token_shapes(token: str) -> None:
+    assert redact(f"before {token} after") == f"before {R} after"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("DB_PASS=hunter2", f"DB_PASS={R}"),
+        ("export MYSQL_PWD=hunter2", f"export MYSQL_PWD={R}"),
+        ("ROOTPASSWD=hunter2", f"ROOTPASSWD={R}"),
+        ("ENCRYPTION_KEY=abc123", f"ENCRYPTION_KEY={R}"),
+        ('"signing_key": "abc123"', f'"signing_key": "{R}"'),
+        ("machine h login u password x1", f"machine h login u password {R}"),
+        ("machine h\n  login u\n  password x1\n", f"machine h\n  login u\n  password {R}\n"),
+        ('{"auths": {"r.io": {"auth": "dTpw"}}}', f'{{"auths": {{"r.io": {{"auth": "{R}"}}}}}}'),
+        ("curl -u bob:pw1 https://h", f"curl -u bob:{R} https://h"),
+        ("curl -sSu bob:pw1 https://h", f"curl -sSu bob:{R} https://h"),
+        ("curl -ubob:pw1 https://h", f"curl -ubob:{R} https://h"),
+        ("curl -u 'bob:p w' https://h", f"curl -u 'bob:{R}' https://h"),
+        ('curl x --user "bob:p w"', f'curl x --user "bob:{R}"'),
+        ("curl --user=bob:pw1 x", f"curl --user=bob:{R} x"),
+        ("curl --proxy-user bob:pw1 x", f"curl --proxy-user bob:{R} x"),
+        ("curl x \\\n  -u bob:pw1", f"curl x \\\n  -u bob:{R}"),
+        ("tool --password hunter2 run", f"tool --password {R} run"),
+        ("tool --password=hunter2 run", f"tool --password={R} run"),
+        ("tool --db-password 'a b' run", f"tool --db-password '{R}' run"),
+        ("password: |\n  one\n  two\nuser: bob", f"password: |\n  {R}\nuser: bob"),
+        ("- token: >-\n    one\n\n    two\n  b: c", f"- token: >-\n    {R}\n  b: c"),
+        ("secret: |2-  # note\r\n  one\r\nb: c", f"secret: |2-  # note\r\n  {R}\r\nb: c"),
+    ],
+)
+def test_review_gaps(raw: str, expected: str) -> None:
+    assert redact(raw) == expected
+    assert redact(expected) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "PUBLIC_KEY=abc",
+        "primary_key: id",
+        "sort_key = name",
+        "docker run -u 1000:1000 img",
+        "curl -u bob https://h",
+        'curl -u "$U:$P" https://h',
+        "curl -o out.txt https://h:80/x",
+        "docker login --password-stdin",
+        "tool --password $PW",
+        "auth: oauth2",
+        "npm_config_registry hf_transfer",
+        "password: |\nuser: bob",
+        "PWD=/home/bob",
+    ],
+)
+def test_review_gaps_leave_ordinary_text(text: str) -> None:
+    assert redact(text) == text
+
+
+def test_redact_obj_docker_auth() -> None:
+    obj = {"auths": {"r.io": {"auth": "dTpw"}}, "auth": {"type": "basic"}}
+    assert redact_obj(obj) == {"auths": {"r.io": {"auth": R}}, "auth": {"type": "basic"}}
