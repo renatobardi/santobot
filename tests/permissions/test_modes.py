@@ -11,7 +11,7 @@ from santobot.permissions.modes import (
     sandbox_available,
 )
 
-ALL = ("accept-edits", "smart", "ask", "plan", "bypass")
+ALL = ("accept-edits", "smart", "ask", "plan", "bypass", "autonomous")
 M = PermissionMode
 
 
@@ -32,7 +32,7 @@ def test_labels() -> None:
         (M.ACCEPT_EDITS, "accept-edits"),
         (M.SMART, "smart"),
         (M.FULL, "bypass"),
-        (M.FULL_SANDBOX, "bypass"),
+        (M.FULL_SANDBOX, "autonomous"),
     ],
 )
 def test_acp_mode(mode: PermissionMode, acp: str) -> None:
@@ -57,6 +57,8 @@ def test_resolve_satisfiable(mode: PermissionMode) -> None:
         (M.FULL_SANDBOX, ALL, False, True),
         (M.FULL_SANDBOX, ALL, True, False),
         (M.FULL_SANDBOX, ("smart",), True, True),
+        # Sandboxed sessions offer "autonomous", not "bypass": bypass alone is not enough.
+        (M.FULL_SANDBOX, ("accept-edits", "smart", "bypass"), True, True),
         (M.SMART, ("accept-edits", "bypass"), True, True),
     ],
 )

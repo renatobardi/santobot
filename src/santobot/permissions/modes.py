@@ -31,7 +31,8 @@ _ACP_MODE_IDS = {
     PermissionMode.ACCEPT_EDITS: "accept-edits",
     PermissionMode.SMART: "smart",
     PermissionMode.FULL: "bypass",
-    PermissionMode.FULL_SANDBOX: "bypass",
+    # With DEVIN_SANDBOX=true the session offers "autonomous" instead of "bypass" (verified).
+    PermissionMode.FULL_SANDBOX: "autonomous",
 }
 
 

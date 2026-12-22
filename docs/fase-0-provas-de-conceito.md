@@ -10,7 +10,8 @@ santobot doctor --live     # inclui as provas que fazem um prompt curto ao Devin
 santobot doctor --probe-policy   # tabela de categorias efetivas nesta máquina
 ```
 
-Ambiente da sondagem: macOS (arm64), Devin CLI `3000.10.31`, 2026-12-21.
+Ambiente da sondagem: macOS (arm64), Devin CLI `3000.10.31` e `3000.17.27` (o CLI se
+atualizou sozinho durante a sondagem; os resultados valem para as duas), 2026-12-21.
 
 ## Resumo
 
@@ -75,7 +76,10 @@ O que o SantoBot faz:
   `devin --sandbox acp` (flag ignorada) e foi **bloqueado** com
   `DEVIN_SANDBOX=true devin acp`.
 - `/private/tmp` é gravável mesmo no sandbox — não serve como alvo de teste.
-- Windows: a ajuda do CLI lista apenas macOS (Seatbelt) e Linux (bwrap+seccomp).
+- Com sandbox a sessão oferece só os modos `autonomous` e `plan` (sem `bypass`). "Full em
+  sandbox" no SantoBot é `DEVIN_SANDBOX=true` + modo `autonomous`.
+- Windows: a ajuda do CLI lista apenas macOS (Seatbelt) e Linux (bwrap+seccomp); no
+  Windows o `devin sandbox setup` só fala de WSL 2, que o SantoBot não usa.
   O `doctor` reporta indisponível e o SantoBot rebaixa "full em sandbox" para
   "perguntar" — nunca para "full" sem sandbox.
 
