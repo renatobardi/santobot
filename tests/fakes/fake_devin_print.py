@@ -38,7 +38,7 @@ def main() -> None:
         sys.exit(3)
     if mode == "hang":
         time.sleep(30)
-    sys.stdout.write("  the answer: é\n\n")
+    sys.stdout.buffer.write("  the answer: é\n\n".encode())  # bytes: no "\r\n" on Windows
 
 
 if __name__ == "__main__":

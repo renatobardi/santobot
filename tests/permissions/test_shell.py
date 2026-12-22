@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -130,3 +131,33 @@ def test_never_globs_outside_or_recursively(
 
     monkeypatch.setattr("santobot.permissions.shell.glob.glob", forbidden)
     assert not is_workspace_confined(command, tmp_path)
+
+
+# --- Windows: which shell Devin uses there is not known, so its syntaxes all count ------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        r"cat ..\..\secret",  # cmd and PowerShell: up two folders; a POSIX shell reads "....secret"
+        "cat %USERPROFILE%/.ssh/id_rsa",  # cmd expands it
+    ],
+)
+def test_windows_spellings_are_not_confined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    from santobot.permissions import shell
+
+    monkeypatch.setattr(shell, "_WINDOWS", False)
+    assert shell.is_workspace_confined(command, tmp_path)  # on POSIX these are odd file names
+    monkeypatch.setattr(shell, "_WINDOWS", True)
+    assert not shell.is_workspace_confined(command, tmp_path)
+    for harmless in ("cat notes.md", "git log -5 --format=%h", r"cat sub\notes.md"):
+        assert shell.is_workspace_confined(harmless, tmp_path), harmless
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs Windows paths")
+def test_windows_paths_are_read_as_paths(tmp_path: Path) -> None:
+    assert is_workspace_confined(f"cat {tmp_path}\\sub\\a.txt", tmp_path)
+    assert not is_workspace_confined(r"cat C:\Windows\win.ini", tmp_path)
+    assert not is_workspace_confined(f"cat {tmp_path.parent}\\other.txt", tmp_path)

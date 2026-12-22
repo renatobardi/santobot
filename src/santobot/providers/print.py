@@ -19,7 +19,7 @@ from santobot.providers.base import (
     SessionInfo,
     TurnResult,
 )
-from santobot.providers.proctree import kill_tree, spawn_kwargs, wait_exit
+from santobot.providers.proctree import adopt, kill_tree, spawn_kwargs, wait_exit
 
 _DRAIN_GRACE_S = 0.2
 _REAP_TIMEOUT_S = 5.0
@@ -135,6 +135,7 @@ class PrintProvider:
             )
         except OSError as exc:
             raise ProviderError(f"could not start the agent: {exc}") from exc
+        adopt(proc.pid)
         self._proc = proc
         output = asyncio.create_task(proc.communicate())
         try:

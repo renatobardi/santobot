@@ -436,8 +436,12 @@ async def test_argv_and_env_with_all_options(rig: Rig) -> None:
     )
     await provider.start()
     entry = rig.entries("argv")[0]
-    assert entry["argv"] == ["--config", "/cfg/devin.json", "acp", "--model", "opus"]
-    assert entry["env"] == {"DEVIN_SANDBOX": "true", "FAKE_EXTRA": "1", "HOME": os.environ["HOME"]}
+    assert entry["argv"] == ["--config", str(Path("/cfg/devin.json")), "acp", "--model", "opus"]
+    assert entry["env"] == {
+        "DEVIN_SANDBOX": "true",
+        "FAKE_EXTRA": "1",
+        "HOME": os.environ.get("HOME"),
+    }
 
 
 async def test_argv_and_env_defaults(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:

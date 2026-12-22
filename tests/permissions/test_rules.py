@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -102,8 +103,9 @@ def test_symlink_cannot_escape(ws: Path, tmp_path: Path) -> None:
     (tmp_path / "out").mkdir()
     (ws / "link").symlink_to(tmp_path / "out")
     assert not matches(f"Write({ws})", RuleKind.WRITE, "link/x", ws)
-    # `..` after a symlink is physical, not lexical
-    assert not matches(f"Write({ws})", RuleKind.WRITE, "link/../x", ws)
+    # `..` after a symlink is physical, not lexical; except on Windows, which removes the
+    # `..` before it ever looks at the link, so there the name really is ws/x.
+    assert matches(f"Write({ws})", RuleKind.WRITE, "link/../x", ws) is (sys.platform == "win32")
 
 
 def test_symlinked_pattern_is_resolved(ws: Path, tmp_path: Path) -> None:
@@ -120,7 +122,8 @@ def test_deny_matches_lexical_or_resolved(ws: Path, tmp_path: Path) -> None:
 
 
 def test_tilde(ws: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for variable in ("HOME", "USERPROFILE"):  # the second is where Windows looks
+        monkeypatch.setenv(variable, str(tmp_path / "home"))
     assert matches("Write(~/notes)", RuleKind.WRITE, f"{tmp_path}/home/notes/a", ws)
     assert matches(f"Read({tmp_path}/home)", RuleKind.READ, "~/a", ws)
 
@@ -145,6 +148,7 @@ def test_globs(ws: Path, pattern: str, target: str, expected: bool) -> None:
     assert matches(f"Read({pattern})", RuleKind.READ, target, ws) is expected
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows allows no * in a name")
 def test_workspace_glob_characters_are_literal(tmp_path: Path) -> None:
     root = tmp_path / "w*"
     root.mkdir()

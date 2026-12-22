@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -127,6 +128,7 @@ def test_git_arguments_that_escape(ws: Path, command: str) -> None:
 # D3: other spellings of the same file
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="spellings of a POSIX path")
 @pytest.mark.parametrize("prefix", [DATA, DATA.upper(), DATA + DATA])
 def test_firmlink_spelling_is_the_same_file(ws: Path, prefix: str) -> None:
     assert rule_blocks(r("Read(/Users/x/.ssh)")[0], Action(K.READ, f"{prefix}/Users/x/.ssh/id"))
@@ -221,7 +223,8 @@ def test_tilde_glob_reaches_a_denied_file(
     home = tmp_path / "home"
     (home / ".ssh").mkdir(parents=True)
     (home / ".ssh" / "id_rsa").write_text("x")
-    monkeypatch.setenv("HOME", str(home))
+    for variable in ("HOME", "USERPROFILE"):  # the second is where Windows looks
+        monkeypatch.setenv(variable, str(home))
     agent = AgentPolicy(M.FULL, ws, deny=r("Read(~/.ssh/id_rsa)"))
     for command in ("cat ~/.s*/id_rsa", "cat ~/.ssh/id_*", f"grep -f{home}/.ssh/id_rsa x"):
         assert run(command, agent).effect is Effect.DENY, command
@@ -236,7 +239,8 @@ def test_parent_of_a_denied_path_asks(
     ws: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, rule: str
 ) -> None:
     (tmp_path / "home" / ".ssh").mkdir(parents=True)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for variable in ("HOME", "USERPROFILE"):  # the second is where Windows looks
+        monkeypatch.setenv(variable, str(tmp_path / "home"))
     for mode, allow in ((M.FULL, ()), (M.ASK, r("Exec(*)"))):
         d = run(command, AgentPolicy(mode, ws, allow=allow, deny=r(rule)))
         assert (d.effect, d.rule, d.org) == (Effect.ASK, rule, False)

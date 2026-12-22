@@ -190,7 +190,8 @@ def _pattern_split(
     if expanded is None:
         return None
     parts = expanded.parts
-    relative = not Path(os.path.expanduser(pattern)).is_absolute()
+    # Not `is_absolute`: on Windows "/x" has a root and no drive, and is still not relative.
+    relative = not Path(os.path.expanduser(pattern)).anchor
     start = len(workspace.parts) if relative and workspace is not None else 0
     wildcards = (i for i in range(start, len(parts)) if "*" in parts[i] or "?" in parts[i])
     split = next(wildcards, len(parts))

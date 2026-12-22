@@ -71,7 +71,7 @@ async def test_create_agent(site: Site, tmp_path: Path) -> None:
         ({"name": "  "}, "Nome inválido"),
         ({"name": "user"}, "Nome inválido"),
         ({"name": "Bia", "workspace": "relativo"}, "caminho absoluto"),
-        ({"name": "Bia", "workspace": "/nao/existe"}, "pasta que já exista"),
+        ({"name": "Bia", "workspace": str(Path("/nao/existe").absolute())}, "pasta que já exista"),
         ({"name": "Bia", "mode": "yolo"}, "Modo inválido"),
     ],
 )

@@ -60,7 +60,7 @@ def serve_acp(scenario: dict[str, Any], args: list[str]) -> None:
             elif "touch_prompt" in step:
                 targets = re.findall(r"touch ([^\s;`]+)", state["prompt"])
                 for target in targets[: step["touch_prompt"]]:
-                    (Path(state["cwd"]) / target).touch()
+                    (Path(state["cwd"]) / target.strip("'")).touch()  # shlex.quote on Windows
                 command = state["prompt"].partition(": ")[2]
                 call = {"sessionUpdate": "tool_call", "toolCallId": "c1", "kind": "execute"}
                 fake.update({**call, "rawInput": {"command": command}})

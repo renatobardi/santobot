@@ -7,10 +7,14 @@ reported as opaque (``None``) or unconfined (``False``).
 from __future__ import annotations
 
 import glob
+import os
 import re
 import shlex
 from pathlib import Path
 
+# There the shell may be cmd or PowerShell, where "\\" is part of a path and %NAME% a variable.
+_WINDOWS = os.name == "nt"
+_CMD_VARIABLE = re.compile(r"%[^%\s]+%")
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*\+?=")
 _SEPARATORS = ";&|\n"
 _UNREADABLE = "`<>(){}"
@@ -124,7 +128,8 @@ def _path_candidates(token: str) -> list[str]:
 def _stays_inside(candidate: str, root: Path) -> bool:
     if "$" in candidate or candidate.startswith(("~", "=")):  # zsh expands =cmd
         return False
-    if any(s == ".." or (s.startswith(".") and glob.has_magic(s)) for s in candidate.split("/")):
+    segments = re.split(r"[\\/]", candidate)  # either separator: Windows takes both
+    if any(s == ".." or (s.startswith(".") and glob.has_magic(s)) for s in segments):
         return False
     paths = [candidate]
     if glob.has_magic(candidate):
@@ -139,7 +144,18 @@ def is_workspace_confined(simple_command: str, workspace: Path) -> bool:
     """True only if no argument token can refer outside the workspace."""
     try:
         root = workspace.resolve()
-        tokens = shlex.split(simple_command)
-        return all(_stays_inside(c, root) for token in tokens for c in _path_candidates(token))
+        readings = [shlex.split(simple_command)]
+        if _WINDOWS:
+            if _CMD_VARIABLE.search(simple_command):
+                return False  # cmd puts anything there
+            # As cmd and PowerShell split it: backslashes stay. Both readings must hold.
+            literal = shlex.split(simple_command, posix=False)
+            readings.append([token.strip("'\"") for token in literal])
+        return all(
+            _stays_inside(candidate, root)
+            for tokens in readings
+            for token in tokens
+            for candidate in _path_candidates(token)
+        )
     except (OSError, RuntimeError, ValueError):
         return False

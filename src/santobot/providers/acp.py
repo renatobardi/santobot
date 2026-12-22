@@ -24,7 +24,7 @@ from santobot.providers.base import (
     TurnResult,
 )
 from santobot.providers.jsonrpc import JsonRpcPeer
-from santobot.providers.proctree import kill_tree, spawn_kwargs, wait_exit
+from santobot.providers.proctree import adopt, kill_tree, spawn_kwargs, wait_exit
 
 _LINE_LIMIT = 32 * 1024 * 1024  # file contents travel inside a single line
 _REQUEST_TIMEOUT_S = 120.0  # every request but session/prompt
@@ -88,6 +88,7 @@ class AcpProvider:
             )
         except OSError as exc:
             raise ProviderError(f"could not start the agent: {exc}") from exc
+        adopt(proc.pid)
         assert proc.stdin is not None and proc.stdout is not None
         peer = JsonRpcPeer(proc.stdout, proc.stdin)
         peer.on_notification("session/update", self._on_update)

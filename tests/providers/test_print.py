@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from fakes import Handlers, wait_gone
+from fakes import PRIVATE, Handlers, wait_gone
 from santobot.providers.base import (
     ProviderError,
     ProviderEvent,
@@ -109,7 +109,7 @@ async def test_prompt_success(rig: Rig) -> None:
     ]
     assert seen["prompt"] == PROMPT
     assert PROMPT not in " ".join(seen["argv"])
-    assert seen["file_mode"] == 0o600
+    assert seen["file_mode"] == PRIVATE
     assert removed(seen["prompt_file"])
     assert Path(seen["cwd"]) == rig.workspace.resolve()
     assert seen["extra"] == "yes"
@@ -134,7 +134,7 @@ async def test_the_prompt_is_kept_beside_the_config(rig: Rig, tmp_path: Path) ->
     await provider.prompt(PROMPT)
     seen = rig.seen()
     assert Path(seen["prompt_file"]).parent.samefile(private)
-    assert seen["file_mode"] == 0o600
+    assert seen["file_mode"] == PRIVATE
     assert list(private.iterdir()) == []
 
 
