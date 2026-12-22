@@ -36,6 +36,13 @@ _MAX_BODY = 8000
 _MAX_TITLE = 200
 _CHANNEL_NAME = re.compile(r"[a-z0-9-]{1,40}")
 _HUMAN = "user"
+
+
+def _by(actor: str) -> str:
+    """Who did it, in a prompt the human also reads: never the identifier of the human."""
+    return "pelo usuário" if actor == _HUMAN else f"por {actor}"
+
+
 # Categories that release something of the agent's own workspace.
 _WORKSPACE_CATEGORIES = frozenset({"workspace_read", "shell_read", "build_test"})
 # How much each permission mode releases without asking; higher releases more.
@@ -344,7 +351,7 @@ class Messaging:
                 (channel_id, title, body, owner, created_by, self._timestamp()),
             )
             item = self._item(item_id)
-            task = self._wake_owner(item, channel, f"Criada por {created_by}.")
+            task = self._wake_owner(item, channel, f"Criada {_by(created_by)}.")
             self._record_item("work_item.created", item, created_by, task, wake)
         return item
 
@@ -367,7 +374,7 @@ class Messaging:
                 "UPDATE work_items SET owner_agent_id = ? WHERE id = ?", (to_agent, item.id)
             )
             old_owner, item = item.owner_agent_id, self._item(item.id)
-            how = f"Delegada a você por {by}."
+            how = f"Delegada a você {_by(by)}."
             task = self._wake_owner(
                 item, self._channel(item.channel_id), f"{how} Nota: {note}" if note else how
             )
