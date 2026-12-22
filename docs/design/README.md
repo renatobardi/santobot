@@ -106,7 +106,7 @@ PT-BR é só apresentação; identificadores, rotas e tipos de evento ficam em i
 | Total em sandbox | Modo: como o total, dentro do sandbox do Devin. |
 | Execução avulsa | Rotina rodada fora da fila, com `devin -p`. |
 
-Os nomes dos modos são proposta da issue #42, pendente de confirmação do dono.
+Os nomes dos modos (proposta da issue #42) foram confirmados pelo dono em 2026-12-22.
 
 ## Capturas
 
