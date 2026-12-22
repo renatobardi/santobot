@@ -90,10 +90,13 @@ async def test_bearer_token_works_for_scripts(site: Site) -> None:
     assert reply.status == 200 and "Nenhum agente ainda" in reply.text
 
 
+ICON = "/favicon.ico"  # a file like those of /static: the same for everybody, no state in it
+
+
 async def test_every_route_but_static_needs_the_session(site: Site) -> None:
     checked = 0
     for route in routes(site.app):
-        if route.path.startswith("/static"):
+        if route.path.startswith("/static") or route.path == ICON:
             continue
         for method in route.methods:
             reply = await site.raw(method, example(route.path), {"Origin": site.origin})
@@ -126,6 +129,7 @@ async def test_the_cookie_alone_reads_nothing(site: Site) -> None:
         example(route.path).replace("/ana", "/ana-secreta")
         for route in routes(site.app)
         if "GET" in (getattr(route, "methods", None) or ()) and not route.path.startswith("/bridge")
+        if route.path != ICON
     ]
     assert len(paths) > 8
     forged = {"Origin": site.origin, "Referer": f"{site.origin}/", "HX-Request": "true"}

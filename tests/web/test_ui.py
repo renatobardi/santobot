@@ -744,3 +744,31 @@ async def test_the_font_and_the_icons_are_served_from_here(site: Site) -> None:
         # No session: the shell needs them. HEAD, since the font is not text.
         reply = await site.raw("HEAD", f"/static/vendor/{path}", {})
         assert (reply.status, reply.headers["Content-Type"]) == (200, kind), path
+
+
+async def test_the_icon_needs_no_session(site: Site) -> None:
+    for path in ("/static/favicon.svg", "/favicon.ico"):
+        reply = await site.raw("GET", path, {})
+        assert (reply.status, reply.headers["Content-Type"]) == (200, "image/svg+xml"), path
+        # The sakura of the DS on its near-black tile, and nothing of the old mark.
+        assert 'fill="#1c1917"' in reply.text and "#f4c9d4" in reply.text, path
+        assert "#0f6b5c" not in reply.text, path
+
+
+async def test_every_kind_of_page_points_to_the_icon_and_names_its_theme(site: Site) -> None:
+    link = '<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">'
+    full = await site.get("/")
+    loading = await site.raw("GET", "/", site.session)  # the shell, before app.js asks
+    restricted = await site.raw("GET", "/", {})
+    assert (full.status, loading.status, restricted.status) == (200, 200, 401)
+    for page in (full, loading, restricted):
+        assert link in page.text
+        assert (
+            '<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">'
+            in page.text
+        )
+        assert (
+            '<meta name="theme-color" content="#0c0a09" media="(prefers-color-scheme: dark)">'
+            in page.text
+        )
+        assert 'class="sakura"' in page.text  # the mark, next to the name

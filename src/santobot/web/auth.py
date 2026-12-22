@@ -39,6 +39,11 @@ _HEADERS = {
 _log = logging.getLogger(__name__)
 
 
+def _is_public_file(path: str) -> bool:
+    """Assets, and the icon browsers ask for by themselves on pages that name none."""
+    return path.startswith("/static/") or path == "/favicon.ico"
+
+
 def _secret() -> str:
     return secrets.token_urlsafe(32)
 
@@ -82,7 +87,7 @@ class Guard:
         if scope["type"] != "http":  # the server is started without lifespan and websockets
             return
         started = False
-        static = scope["path"].startswith("/static/")
+        static = _is_public_file(scope["path"])
 
         async def send_secured(message: Message) -> None:
             nonlocal started
@@ -117,7 +122,7 @@ class Guard:
         # A foreign name that resolves to 127.0.0.1 makes our pages same-origin with its own.
         if len(hosts) != 1 or hosts[0].lower() not in self._hosts:
             return _plain("Host inválido.", 400)
-        if path.startswith("/static/"):
+        if _is_public_file(path):
             return None
         if path.startswith("/bridge/"):
             agent_id = self._agent_for(_bearer(headers))

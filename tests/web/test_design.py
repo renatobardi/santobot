@@ -155,3 +155,21 @@ def test_text_meets_aa(theme: str, surface: str) -> None:
     text = srgb(t["--destructive-foreground"])
     assert contrast(text, over(srgb(t["--destructive"]), tint, under)) >= 4.5
     assert contrast(srgb(t["--primary-foreground"]), srgb(t["--primary"])) >= 4.5
+
+
+def test_theme_colour_of_the_pages_is_the_background_token() -> None:
+    """The <meta name="theme-color"> values in base.html, which cannot read CSS variables."""
+    for theme, written in (("light", "#ffffff"), ("dark", "#0c0a09")):
+        red, green, blue, _ = srgb(tokens(theme)["--background"])
+        assert (
+            "#{:02x}{:02x}{:02x}".format(*(round(c * 255) for c in (red, green, blue))) == written
+        )
+        assert f'content="{written}"' in TEMPLATES
+
+
+def test_the_sakura_colours_stay_in_the_logo() -> None:
+    uses = [
+        name for name, value in DECLARATIONS if "--sakura" in value and not name.startswith("--")
+    ]
+    rules = re.findall(r"([^{}]+){[^{}]*var\(--sakura[^{}]*}", _BARE)
+    assert uses and all(rule.strip().startswith(".sakura") for rule in rules)
