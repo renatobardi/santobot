@@ -263,3 +263,21 @@ def test_category_void_when_the_line_redirects_paths(ws: Path, command: str) -> 
 def test_protected_dir_spellings(ws: Path, target: str) -> None:
     a = agent(ws, M.ACCEPT_EDITS)
     check(decide(Action(K.WRITE, target), a, OrgPolicy()), Effect.ASK)
+
+
+def test_shell_arguments_keep_windows_paths_whole(tmp_path: Path) -> None:
+    """A backslash is an escape in POSIX and a separator on Windows: both readings count."""
+    from santobot.permissions.engine import _shell_arguments
+
+    words = _shell_arguments(r"type C:\Users\me\.santobot\santobot.db", tmp_path)
+    assert r"C:\Users\me\.santobot\santobot.db" in words  # as cmd and PowerShell read it
+    assert "C:Usersme.santobotsantobot.db" in words  # as a POSIX shell reads it
+
+
+def test_shell_arguments_expand_powershell_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from santobot.permissions.engine import _shell_arguments
+
+    monkeypatch.setenv("SANTO_TEST_DIR", "/somewhere")
+    assert "/somewhere/x" in _shell_arguments("cat $env:SANTO_TEST_DIR/x", tmp_path)

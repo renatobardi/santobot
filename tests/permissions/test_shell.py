@@ -130,3 +130,25 @@ def test_never_globs_outside_or_recursively(
 
     monkeypatch.setattr("santobot.permissions.shell.glob.glob", forbidden)
     assert not is_workspace_confined(command, tmp_path)
+
+
+# --- Windows: which shell Devin uses there is not known, so its syntaxes all count ------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        r"cat C:\Users\me\.ssh\id_rsa",  # a path there; a POSIX shell reads "C:Usersme..."
+        r"cat ..\..\secret",
+        "cat %USERPROFILE%/.ssh/id_rsa",  # cmd expands it
+    ],
+)
+def test_windows_spellings_are_not_confined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    from santobot.permissions import shell
+
+    assert shell.is_workspace_confined(command, tmp_path)  # on POSIX these are odd file names
+    monkeypatch.setattr(shell, "_WINDOWS", True)
+    assert not shell.is_workspace_confined(command, tmp_path)
+    assert shell.is_workspace_confined("cat notes.md", tmp_path)

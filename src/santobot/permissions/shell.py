@@ -7,10 +7,13 @@ reported as opaque (``None``) or unconfined (``False``).
 from __future__ import annotations
 
 import glob
+import os
 import re
 import shlex
 from pathlib import Path
 
+# There the shell may be cmd or PowerShell, where "\\" is part of a path and %NAME% a variable.
+_WINDOWS = os.name == "nt"
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*\+?=")
 _SEPARATORS = ";&|\n"
 _UNREADABLE = "`<>(){}"
@@ -137,6 +140,8 @@ def _stays_inside(candidate: str, root: Path) -> bool:
 
 def is_workspace_confined(simple_command: str, workspace: Path) -> bool:
     """True only if no argument token can refer outside the workspace."""
+    if _WINDOWS and ("\\" in simple_command or "%" in simple_command):
+        return False  # the tokens below would not be what the shell sees
     try:
         root = workspace.resolve()
         tokens = shlex.split(simple_command)

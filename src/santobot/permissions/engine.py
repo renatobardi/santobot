@@ -73,15 +73,31 @@ class TableRow:
     source: str
 
 
+_POWERSHELL_VARIABLE = re.compile(r"\$env:(\w+)", re.IGNORECASE)
+
+
+def _env(found: re.Match[str]) -> str:
+    return os.environ.get(found[1], found[0])
+
+
 def _shell_arguments(line: str, workspace: Path) -> set[str]:
     """Words of a command line that could name a file, readable or not."""
-    words = set(re.split(r"[\s;&|<>()`]+", re.sub(r"['\"\\]", "", line)))
+    unquoted = re.sub(r"['\"]", "", line)
+    # A backslash is an escape in a POSIX shell and part of a path in cmd and PowerShell.
+    words = {
+        word
+        for text in (unquoted.replace("\\", ""), unquoted)
+        for word in re.split(r"[\s;&|<>()`]+", text)
+    }
     for part in split_commands(line) or []:
         words.update(shlex.split(part))
     words |= {piece for word in words for piece in re.split(r"[=:]", word)}
     options = [w for w in words if re.match(r"-[^-]", w) and len(w) <= _MAX_PATH]
     words |= {word[i:] for word in options for i in range(2, len(word))}  # attached: -f/etc/x
-    words |= {os.path.expanduser(os.path.expandvars(word)) for word in words}
+    words |= {
+        os.path.expanduser(os.path.expandvars(_POWERSHELL_VARIABLE.sub(_env, word)))
+        for word in words
+    }
     for word in [w for w in words if glob.has_magic(w)]:
         words.update(glob.glob(word, root_dir=workspace, include_hidden=True))  # not recursive
     return {word for word in words if word}
