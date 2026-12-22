@@ -92,6 +92,14 @@ def test_isolation_between_agents(store: MemoryStore) -> None:
     assert store.search("alice", "secret") == [mine]
 
 
+def test_secrets_are_not_stored(store: MemoryStore) -> None:
+    secret = "ghp_" + "a1B2" * 9
+    memory = store.remember("alice", f"deploy token {secret}")
+    assert memory.content == "deploy token [REDACTED]"
+    assert store.list("alice") == [memory]
+    assert store.search("alice", "deploy") == [memory]
+
+
 def test_forget(store: MemoryStore) -> None:
     memory = store.remember("alice", "temporary fact")
     assert store.forget("alice", memory.id) is True

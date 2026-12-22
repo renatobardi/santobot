@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from santobot.db import Database
+from santobot.redact import redact
 from santobot.timeutil import to_iso, utcnow
 
 _MAX_CONTENT = 10_000
@@ -45,6 +46,7 @@ class MemoryStore:
             raise ValueError("memory content is empty")
         if len(content) > _MAX_CONTENT:
             raise ValueError(f"memory content exceeds {_MAX_CONTENT} characters")
+        content = redact(content)
         clean = dict.fromkeys(t for tag in tags if _TAG.fullmatch(t := tag.strip().lower()))
         created_at = to_iso(self._now())
         row_id = self._db.execute(

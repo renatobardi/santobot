@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from itertools import pairwise
@@ -16,6 +17,7 @@ from santobot.db import Database
 from santobot.messaging import (
     MAX_DEPTH,
     MAX_TRIGGERS_PER_TURN,
+    MAX_TURNS_PER_ROOT,
     Messaging,
     MessagingError,
     register_messaging_tools,
@@ -40,8 +42,13 @@ class Box:
         self.audit = Audit(db, tmp_path / "logs")
         self.queue = TaskQueue(db)
         self.sent: list[Task] = []
+        self.cancelled: list[tuple[int, str]] = []
         self.messaging = Messaging(
-            db=db, agents=self.agents, audit=self.audit, enqueue=self.enqueue
+            db=db,
+            agents=self.agents,
+            audit=self.audit,
+            enqueue=self.enqueue,
+            cancel_work_item=self.cancel_work_item,
         )
         self.tools = ToolRegistry()
         register_messaging_tools(self.tools, self.messaging, self.agents)
@@ -57,6 +64,9 @@ class Box:
             "UPDATE tasks SET status = 'done' WHERE agent_id = ? AND status = 'running'",
             (agent_id,),
         )
+
+    async def cancel_work_item(self, work_item_id: int, agent_id: str) -> None:
+        self.cancelled.append((work_item_id, agent_id))
 
     def enqueue(
         self, agent_id: str, prompt: str, *, source: str = "user", work_item_id: int | None = None
@@ -181,12 +191,17 @@ def test_unanswered_turn_is_reported(box: Box, status: str) -> None:
     assert len(box.sent) == 1
 
 
-def test_long_reply_is_truncated_and_empty_one_skipped(box: Box) -> None:
+def test_long_reply_is_truncated(box: Box) -> None:
     box.messaging.send("ana", "bob", "um")
-    box.messaging.handle_task_finished(_finished(box.sent[0], result=""))
-    assert box.messaging.inbox("ana") == []
     box.messaging.handle_task_finished(_finished(box.sent[0], result="a" * 9000))
     assert len(box.messaging.inbox("ana")[0].body) == 8000
+
+
+@pytest.mark.parametrize("result", [None, "", " \n "])
+def test_empty_reply_is_still_reported(box: Box, result: str | None) -> None:
+    box.messaging.send("ana", "bob", "um")
+    box.messaging.handle_task_finished(_finished(box.sent[0], result=result))
+    assert [m.body for m in box.messaging.inbox("ana")] == ["[tarefa concluída sem texto]"]
 
 
 def test_finished_handler_ignores_other_tasks_and_never_raises(box: Box) -> None:
@@ -457,8 +472,9 @@ def test_a_sandboxed_agent_cannot_escape_through_a_full_one(box: Box) -> None:
         ("full", "ask"),
         ("full", "full"),
         ("full", "full_sandbox"),
-        ("full_sandbox", "ask"),
         ("full_sandbox", "full_sandbox"),
+        ("smart", "accept_edits"),
+        ("accept_edits", "ask"),
     ],
 )
 def test_full_agents_and_the_human_may_wake_anyone(box: Box, sender: str, recipient: str) -> None:
@@ -471,6 +487,239 @@ def test_full_agents_and_the_human_may_wake_anyone(box: Box, sender: str, recipi
     box.messaging.create_work_item(channel, title="t", owner="bob", created_by="user")
     box.messaging.delegate(item.id, to_agent="caio", by="user")
     box.messaging.delegate(item.id, to_agent="bob", by="user")
+
+
+def _assert_cannot_wake(box: Box, match: str) -> None:
+    """ana, inside a turn, is refused by the three waking operations; nothing is stored."""
+    channel = box.channel()
+    item = box.messaging.create_work_item(channel, title="t", owner="ana", created_by="user")
+    for blocked in (
+        lambda: box.messaging.send("ana", "bob", "rode isto"),
+        lambda: box.messaging.create_work_item(channel, title="t", owner="bob", created_by="ana"),
+        lambda: box.messaging.delegate(item.id, to_agent="bob", by="ana"),
+    ):
+        with pytest.raises(MessagingError, match=match):
+            blocked()
+    assert len(box.sent) == 1
+    assert box.messaging.inbox("bob") == []
+    assert box.messaging.delegations(item.id) == []
+    assert box.kinds("message.") == ["message.blocked"]
+    assert box.kinds("work_item.")[-2:] == ["work_item.blocked", "work_item.blocked"]
+
+
+@pytest.mark.parametrize("target", ["ask", "accept_edits", "smart"])
+def test_a_sandboxed_agent_wakes_only_sandboxed_ones(box: Box, target: str) -> None:
+    box.agents.set_permission_mode("ana", "full_sandbox")
+    box.agents.set_permission_mode("bob", target)
+    _assert_cannot_wake(box, "sandbox")
+    box.messaging.post(box.messaging.channels()[0].id, "ana", "posso postar")
+
+
+@pytest.mark.parametrize(
+    ("sender", "target"),
+    [("ask", "accept_edits"), ("ask", "smart"), ("accept_edits", "smart")],
+)
+def test_an_agent_cannot_wake_a_more_permissive_one(box: Box, sender: str, target: str) -> None:
+    box.agents.set_permission_mode("ana", sender)
+    box.agents.set_permission_mode("bob", target)
+    _assert_cannot_wake(box, "modo de permissão mais amplo")
+
+
+@pytest.mark.parametrize("sender", ["ask", "full_sandbox"])
+@pytest.mark.parametrize("extra", ["category", "rule"])
+def test_an_agent_cannot_borrow_categories_or_allow_rules(
+    box: Box, sender: str, extra: str
+) -> None:
+    box.agents.set_permission_mode("ana", sender)
+    box.agents.set_permission_mode("bob", sender)
+    if extra == "category":
+        box.agents.set_categories("bob", ["workspace_read", "santo_read", "build_test"])
+    else:
+        box.agents.add_rule("bob", "allow", "Exec(deploy)")
+    _assert_cannot_wake(box, "permissões que ana não tem")
+
+
+def test_shared_rules_and_extra_restrictions_do_not_block(box: Box) -> None:
+    for name in ("ana", "bob"):
+        box.agents.add_rule(name, "allow", "Exec(pytest)")
+    box.agents.add_rule("bob", "deny", "Exec(rm)")
+    box.agents.set_categories("bob", ["santo_read"])
+    box.messaging.send("ana", "bob", "vai")
+
+
+def test_a_full_agent_needs_no_matching_rules(box: Box) -> None:
+    box.agents.set_permission_mode("ana", "full")
+    box.agents.add_rule("bob", "allow", "Exec(deploy)")
+    box.messaging.send("ana", "bob", "vai")
+
+
+# --- re-check at claim time ----------------------------------------------------------
+
+
+def test_may_run_ignores_turns_no_agent_asked_for(box: Box) -> None:
+    box.agents.set_permission_mode("bob", "full")
+    assert box.messaging.may_run(box.queue.enqueue("bob", "x")) is None
+    assert box.messaging.may_run(box.queue.enqueue("bob", "x", source="routine:1")) is None
+
+
+@pytest.mark.parametrize(("operation", "kind"), [("message", "message"), ("item", "work_item")])
+def test_may_run_uses_the_current_modes(box: Box, operation: str, kind: str) -> None:
+    channel = box.channel()
+    if operation == "message":
+        box.messaging.send("ana", "bob", "vai")
+    else:
+        box.messaging.create_work_item(channel, title="t", owner="bob", created_by="ana")
+    [task] = box.sent
+    assert box.messaging.may_run(task) is None
+    box.agents.set_permission_mode("bob", "full")
+    reason = box.messaging.may_run(task)
+    assert reason is not None and "modo full" in reason
+    assert box.kinds(f"{kind}.")[-1] == f"{kind}.blocked"
+    box.agents.set_permission_mode("ana", "full")
+    assert box.messaging.may_run(task) is None
+
+
+def test_may_run_refuses_when_the_sender_is_gone(box: Box) -> None:
+    box.messaging.send("ana", "bob", "vai")
+    box.agents.delete("ana")
+    reason = box.messaging.may_run(box.sent[0])
+    assert reason is not None and "não existe mais" in reason
+
+
+def test_may_run_does_not_limit_the_human(box: Box) -> None:
+    channel = box.channel()
+    box.agents.set_permission_mode("bob", "full")
+    item = box.messaging.create_work_item(channel, title="t", owner="ana", created_by="user")
+    box.messaging.delegate(item.id, to_agent="bob", by="user")
+    assert box.messaging.may_run(box.sent[-1]) is None
+
+
+def test_may_run_refuses_a_channel_turn_of_unknown_origin(box: Box) -> None:
+    channel = box.channel()
+    item = box.messaging.create_work_item(channel, title="t", owner="ana", created_by="user")
+    forged = box.queue.enqueue("ana", "x", source="channel:obra", work_item_id=item.id)
+    assert box.messaging.may_run(forged) is not None
+
+
+def test_may_run_refuses_leftover_turns_of_a_work_item(box: Box) -> None:
+    channel = box.channel()
+    item = box.messaging.create_work_item(channel, title="t", owner="ana", created_by="user")
+    box.messaging.delegate(item.id, to_agent="bob", by="user")
+    old, new = box.sent
+    reason = box.messaging.may_run(old)
+    assert reason is not None and "outro dono" in reason
+    assert box.messaging.may_run(new) is None
+    box.messaging.complete(item.id, by="user")
+    reason = box.messaging.may_run(new)
+    assert reason is not None and "concluída" in reason
+
+
+# --- old turns of a work item --------------------------------------------------------
+
+
+async def test_delegate_cancels_the_old_owners_turns(box: Box) -> None:
+    channel = box.channel()
+    item = box.messaging.create_work_item(channel, title="t", owner="ana", created_by="user")
+    box.messaging.delegate(item.id, to_agent="bob", by="user")
+    await asyncio.sleep(0)
+    assert box.cancelled == [(item.id, "ana")]
+
+
+async def test_complete_cancels_the_leftovers(box: Box) -> None:
+    channel = box.channel()
+    item = box.messaging.create_work_item(channel, title="t", owner="ana", created_by="user")
+    box.messaging.complete(item.id, by="user")
+    await asyncio.sleep(0)
+    assert box.cancelled == [(item.id, "ana")]
+
+
+@pytest.mark.parametrize("operation", ["delegate", "complete"])
+async def test_the_owners_own_turn_is_not_cancelled_under_its_feet(
+    box: Box, operation: str
+) -> None:
+    channel = box.channel()
+    item = box.messaging.create_work_item(channel, title="t", owner="ana", created_by="user")
+    box.start(box.sent[0])
+    if operation == "delegate":
+        box.messaging.delegate(item.id, to_agent="bob", by="ana")
+    else:
+        box.messaging.complete(item.id, by="ana")
+    await asyncio.sleep(0)
+    assert box.cancelled == []
+
+
+async def test_nothing_to_cancel_means_no_call(box: Box) -> None:
+    channel = box.channel()
+    item = box.messaging.create_work_item(channel, title="t", owner="ana", created_by="user")
+    box.db.execute("UPDATE tasks SET status = 'done' WHERE work_item_id = ?", (item.id,))
+    box.messaging.complete(item.id, by="user")
+    await asyncio.sleep(0)
+    assert box.cancelled == []
+
+
+# --- atomicity and redaction ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("operation", ["create", "delegate"])
+def test_a_failed_enqueue_leaves_no_trace(box: Box, operation: str) -> None:
+    channel = box.channel()
+    item = box.messaging.create_work_item(channel, title="t", owner="ana", created_by="user")
+    before = box.kinds("work_item.")
+
+    def broken(*args: Any, **kwargs: Any) -> Task:
+        raise RuntimeError("disco cheio")
+
+    failing = Messaging(db=box.db, agents=box.agents, audit=box.audit, enqueue=broken)
+    with pytest.raises(RuntimeError):
+        if operation == "create":
+            failing.create_work_item(channel, title="novo", owner="bob", created_by="user")
+        else:
+            failing.delegate(item.id, to_agent="bob", by="user")
+    assert box.messaging.work_items(channel) == [item]
+    assert box.messaging.delegations(item.id) == []
+    assert box.kinds("work_item.") == before
+
+
+SECRET = "ghp_" + "a1B2" * 9
+
+
+def test_secrets_are_not_stored(box: Box) -> None:
+    channel = box.channel()
+    text = f"use {SECRET} no deploy"
+    box.messaging.send("ana", "bob", text)
+    box.messaging.handle_task_finished(_finished(box.sent[0], result=text))
+    box.messaging.post(channel, "ana", text)
+    item = box.messaging.create_work_item(
+        channel, title=text, body=text, owner="ana", created_by="user"
+    )
+    box.messaging.delegate(item.id, to_agent="bob", by="user", note=text)
+    for table in ("messages", "channel_messages", "work_items", "delegations", "tasks"):
+        stored = str([tuple(row) for row in box.db.query(f"SELECT * FROM {table}")])  # noqa: S608
+        assert SECRET not in stored, table
+    assert box.messaging.inbox("bob")[0].body == "use [REDACTED] no deploy"
+
+
+# --- total budget per root -----------------------------------------------------------
+
+
+def test_fan_out_is_capped_per_root_across_depths(box: Box) -> None:
+    pending: list[Task] = []
+    accepted = 0
+    with pytest.raises(MessagingError, match="limite total"):
+        sender = "ana"
+        while True:
+            for to in [name for name in NAMES if name != sender][:MAX_TRIGGERS_PER_TURN]:
+                box.messaging.send(sender, to, "vai")
+                accepted += 1
+                pending.append(box.sent[-1])
+            task = pending.pop(0)
+            box.start(task)
+            sender = task.agent_id
+    assert accepted == MAX_TURNS_PER_ROOT == 20
+    assert box.kinds("message.")[-1] == "message.blocked"
+    # A new request from the human has its own budget.
+    box.new_turn("ana")
+    box.messaging.send("ana", "bob", "de novo")
 
 
 def test_open_work_items_owned_by(box: Box) -> None:

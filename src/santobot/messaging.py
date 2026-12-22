@@ -1,12 +1,14 @@
 """Agent-to-agent messages, shared channels and work items with exactly one owner.
 
-An agent waking another is limited in depth and in number per turn, so that agents cannot keep
-each other busy forever while the human is away, and never reaches an agent that runs without
-a human gate unless it runs without one itself.
+An agent waking another is limited in depth, in number per turn and in total per request, so
+that agents cannot keep each other busy forever while the human is away. It never wakes an agent
+allowed to do more than itself, and a sandboxed agent wakes only sandboxed ones.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable
@@ -17,21 +19,25 @@ from typing import Any
 from santobot.agents import AgentStore
 from santobot.audit import Audit
 from santobot.db import Database
+from santobot.redact import redact
 from santobot.taskqueue import Task
 from santobot.timeutil import to_iso, utcnow
 from santobot.tools import JsonDict, Tool, ToolError, ToolRegistry
 
 MAX_DEPTH = 3
 MAX_TRIGGERS_PER_TURN = 5
+MAX_TURNS_PER_ROOT = 20
 _MAX_BODY = 8000
 _MAX_TITLE = 200
 _CHANNEL_NAME = re.compile(r"[a-z0-9-]{1,40}")
 _HUMAN = "user"
-# Modes without a human gate, each with the sender modes allowed to wake an agent in it. A
-# sandboxed agent is not one of them for "full": that would be a way out of the sandbox.
-_WAKERS = {"full": ("full",), "full_sandbox": ("full", "full_sandbox")}
+# How much each permission mode releases without asking; higher releases more.
+_MODE_RANK = {"ask": 0, "accept_edits": 1, "smart": 2, "full_sandbox": 3, "full": 4}
 _TOO_DEEP = "limite de encadeamento entre agentes atingido"
 _TOO_MANY = "limite de mensagens/tarefas por turn atingido"
+_TOO_MANY_PER_ROOT = "limite total de turns entre agentes para este pedido atingido"
+# Audit events that record the turn an agent message or work item created.
+_WAKE_KINDS = "('message.sent', 'work_item.created', 'work_item.delegated')"
 
 _log = logging.getLogger(__name__)
 
@@ -108,12 +114,15 @@ class Messaging:
         agents: AgentStore,
         audit: Audit,
         enqueue: Callable[..., Task],
+        cancel_work_item: Callable[[int, str], Awaitable[None]] | None = None,
         now: Callable[[], datetime] = utcnow,
     ) -> None:
         self._db = db
         self._agents = agents
         self._audit = audit
         self._enqueue = enqueue
+        self._cancel_work_item = cancel_work_item
+        self._cancelling: set[asyncio.Future[None]] = set()
         self._now = now
 
     # --- direct messages -----------------------------------------------------------------
@@ -124,27 +133,24 @@ class Messaging:
                 raise MessagingError(f"agente não existe: {agent_id}")
         if from_agent == to_agent:
             raise MessagingError("um agente não pode mandar mensagem para si mesmo")
-        _text(body, "mensagem")
-        turn, depth = self._authorize_wake(from_agent, to_agent, "message.blocked")
+        body = redact(_text(body, "mensagem"))
+        wake = self._authorize_wake(from_agent, to_agent, "message.blocked")
         prompt = (
             f"[Mensagem do agente {from_agent}]\n{body}\n\n"
             f"(Sua resposta final desta turn será entregue a {from_agent}.)"
         )
         with self._db.transaction():
             task = self._enqueue(to_agent, prompt, source=f"agent:{from_agent}")
-            message = self._insert_message(from_agent, to_agent, body, depth, task_id=task.id)
-        self._audit.record(
-            "message.sent",
-            agent_id=from_agent,
-            task_id=task.id,
-            payload={
-                "message_id": message.id,
-                "to": to_agent,
-                "depth": depth,
-                "trigger_task": turn,
-                "body": body,
-            },
-        )
+            message = self._insert_message(
+                from_agent, to_agent, body, wake["depth"], task_id=task.id
+            )
+            # Inside the transaction: the limits and may_run() are computed from this event.
+            self._audit.record(
+                "message.sent",
+                agent_id=from_agent,
+                task_id=task.id,
+                payload={"message_id": message.id, "to": to_agent, "body": body, **wake},
+            )
         return message
 
     def inbox(self, agent_id: str, *, limit: int = 20) -> list[Message]:
@@ -172,10 +178,10 @@ class Messaging:
             return
         if task.status != "done":
             body = f"[sem resposta: tarefa {task.status}]"
-        elif task.result:
-            body = task.result[:_MAX_BODY]
+        elif task.result and task.result.strip():
+            body = redact(task.result)[:_MAX_BODY]
         else:
-            return
+            body = "[tarefa concluída sem texto]"
         message = self._insert_message(
             asked["to_agent"], asked["from_agent"], body, asked["depth"], reply_to=asked["id"]
         )
@@ -203,6 +209,34 @@ class Messaging:
             (from_agent, to_agent, body, depth, task_id, reply_to, created_at),
         )
         return Message(row_id, from_agent, to_agent, body, depth, task_id, reply_to, created_at)
+
+    def may_run(self, task: Task) -> str | None:
+        """Why a queued turn must not start any more, or None. Checked when it is claimed."""
+        blocked = "message.blocked"
+        sender: str | None = None
+        reason: str | None = None
+        if task.work_item_id is not None:
+            blocked = "work_item.blocked"
+            reason = self._stale_item_reason(task.work_item_id, task.agent_id)
+        if reason is None:
+            if task.source.startswith("agent:"):
+                sender = task.source.removeprefix("agent:")
+            elif task.source.startswith("channel:"):
+                wake = self._wake_event(task.id)
+                if wake is None:
+                    reason = "não foi possível confirmar quem pediu esta tarefa"
+                elif wake["by"] != _HUMAN:
+                    sender = wake["by"]
+        if sender is not None:
+            reason = self._escalation(sender, task.agent_id)
+        if reason is not None:
+            self._audit.record(
+                blocked,
+                agent_id=sender or task.agent_id,
+                task_id=task.id,
+                payload={"to": task.agent_id, "reason": reason},
+            )
+        return reason
 
     # --- channels ------------------------------------------------------------------------
 
@@ -250,7 +284,7 @@ class Messaging:
         """A shared board: posting wakes nobody."""
         self._channel(channel_id)
         self._check_member(channel_id, author)
-        _text(body, "mensagem")
+        body = redact(_text(body, "mensagem"))
         created_at = self._timestamp()
         row_id = self._insert(
             "INSERT INTO channel_messages(channel_id, author, body, created_at) "
@@ -276,9 +310,9 @@ class Messaging:
         channel = self._channel(channel_id)
         self._check_member(channel_id, created_by)
         self._check_member(channel_id, owner, human=False)
-        _text(title, "título", _MAX_TITLE)
+        title = redact(_text(title, "título", _MAX_TITLE))
         if body:
-            _text(body, "descrição")
+            body = redact(_text(body, "descrição"))
         wake = self._authorize_item_wake(created_by, owner)
         with self._db.transaction():
             item_id = self._insert(
@@ -288,7 +322,7 @@ class Messaging:
             )
             item = self._item(item_id)
             task = self._wake_owner(item, channel, f"Criada por {created_by}.")
-        self._record_item("work_item.created", item, created_by, task, wake)
+            self._record_item("work_item.created", item, created_by, task, wake)
         return item
 
     def delegate(self, work_item_id: int, *, to_agent: str, by: str, note: str = "") -> WorkItem:
@@ -298,7 +332,7 @@ class Messaging:
         if to_agent == item.owner_agent_id:
             raise MessagingError(f"{to_agent} já é o dono da tarefa")
         if note:
-            _text(note, "nota")
+            note = redact(_text(note, "nota"))
         wake = self._authorize_item_wake(by, to_agent)
         with self._db.transaction():
             self._db.execute(
@@ -309,12 +343,13 @@ class Messaging:
             self._db.execute(
                 "UPDATE work_items SET owner_agent_id = ? WHERE id = ?", (to_agent, item.id)
             )
-        item = self._item(item.id)
-        how = f"Delegada a você por {by}."
-        task = self._wake_owner(
-            item, self._channel(item.channel_id), f"{how} Nota: {note}" if note else how
-        )
-        self._record_item("work_item.delegated", item, by, task, wake)
+            old_owner, item = item.owner_agent_id, self._item(item.id)
+            how = f"Delegada a você por {by}."
+            task = self._wake_owner(
+                item, self._channel(item.channel_id), f"{how} Nota: {note}" if note else how
+            )
+            self._record_item("work_item.delegated", item, by, task, wake)
+        self._drop_turns(item.id, old_owner, by=by)
         return item
 
     def complete(self, work_item_id: int, *, by: str) -> WorkItem:
@@ -325,6 +360,7 @@ class Messaging:
         )
         item = self._item(work_item_id)
         self._record_item("work_item.completed", item, by)
+        self._drop_turns(item.id, item.owner_agent_id, by=by)
         return item
 
     def work_items(self, channel_id: int, *, status: str | None = None) -> list[WorkItem]:
@@ -349,8 +385,8 @@ class Messaging:
         )
         return [Delegation(**dict(row)) for row in rows]
 
-    def _authorize_wake(self, actor: str, target: str, blocked: str) -> tuple[int, int]:
-        """May the agent wake ``target`` now? Returns its running turn and the new depth."""
+    def _authorize_wake(self, actor: str, target: str, blocked: str) -> dict[str, int]:
+        """May the agent wake ``target`` now? Returns what its wake event must record."""
 
         def refuse(reason: str) -> MessagingError:
             self._audit.record(blocked, agent_id=actor, payload={"to": target, "reason": reason})
@@ -362,37 +398,108 @@ class Messaging:
         if running is None:  # e.g. a background process still holding the bridge token
             raise refuse("só é possível acionar outro agente de dentro de uma turn em execução")
         turn = int(running["id"])
-        allowed = _WAKERS.get(self._agents.get(target).permission_mode)
-        if allowed is not None and self._agents.get(actor).permission_mode not in allowed:
-            raise refuse(
-                f"{target} está em modo full e só aceita tarefas de agentes em modo full "
-                "ou do usuário"
-            )
+        if reason := self._escalation(actor, target):
+            raise refuse(reason)
         # Every accepted wake is tagged with the turn that made it, whichever the operation.
-        used = self._db.query_one(
-            "SELECT COUNT(*) AS n FROM events "
-            "WHERE kind IN ('message.sent', 'work_item.created', 'work_item.delegated') "
-            "AND json_extract(payload, '$.trigger_task') = ?",
-            (turn,),
-        )
-        if used["n"] >= MAX_TRIGGERS_PER_TURN:
+        if self._wakes("trigger_task", turn) >= MAX_TRIGGERS_PER_TURN:
             raise refuse(_TOO_MANY)
-        depth = self._depth_of(turn) + 1
+        # A turn no agent asked for is the root of its own chain.
+        origin = self._wake_event(turn) or {}
+        depth = origin.get("depth", -1) + 1
+        root = origin.get("root", turn)
         if depth > MAX_DEPTH:
             raise refuse(_TOO_DEEP)
-        return turn, depth
+        if self._wakes("root", root) >= MAX_TURNS_PER_ROOT:
+            raise refuse(_TOO_MANY_PER_ROOT)
+        return {"trigger_task": turn, "depth": depth, "root": root}
 
-    def _depth_of(self, task_id: int) -> int:
-        """Depth of the chain that led to this turn; -1 when no agent started it."""
-        message = self._db.query_opt("SELECT depth FROM messages WHERE task_id = ?", (task_id,))
-        if message is not None:
-            return int(message["depth"])
-        # Work item turns have no message row; their depth is in the audit trail. Without
-        # this, alternating messages and work items would reset the count.
-        for event in self._audit.list(task_id=task_id):
-            if event.kind.startswith("work_item.") and "depth" in event.payload:
-                return int(event.payload["depth"])
-        return -1
+    def _escalation(self, sender_id: str, target_id: str) -> str | None:
+        """Why waking ``target`` would give ``sender`` more power than it has, or None."""
+        sender, target = self._agents.find(sender_id), self._agents.find(target_id)
+        if sender is None or target is None:
+            return f"o agente {sender_id if sender is None else target_id} não existe mais"
+        if sender_id == target_id:
+            return None
+        mine, theirs = sender.permission_mode, target.permission_mode
+        if _MODE_RANK[theirs] > _MODE_RANK[mine]:
+            if theirs in ("full", "full_sandbox"):
+                return (
+                    f"{target_id} está em modo full e só aceita tarefas de agentes em modo full "
+                    "ou do usuário"
+                )
+            return f"{target_id} está em um modo de permissão mais amplo que o de {sender_id}"
+        if mine == "full":  # it already does anything without asking
+            return None
+        if mine == "full_sandbox" and theirs != "full_sandbox":
+            return f"{sender_id} está em sandbox e só pode acionar agentes também em sandbox"
+        if self._grants(target_id) - self._grants(sender_id):
+            return f"{target_id} tem permissões que {sender_id} não tem (categorias ou regras)"
+        return None
+
+    def _grants(self, agent_id: str) -> set[tuple[str, str]]:
+        """What the agent has pre-approved: its categories and allow rules."""
+        allowed = (r.rule for r in self._agents.rules(agent_id) if r.effect == "allow")
+        return {("category", c) for c in self._agents.categories(agent_id)} | {
+            ("rule", rule) for rule in allowed
+        }
+
+    def _wakes(self, field: str, task_id: int) -> int:
+        """How many accepted wakes carry this turn as their ``trigger_task`` or ``root``."""
+        row = self._db.query_one(
+            # Only the fixed list of kinds is interpolated; values are bound.
+            f"SELECT COUNT(*) AS n FROM events WHERE kind IN {_WAKE_KINDS} "  # noqa: S608
+            "AND json_extract(payload, ?) = ?",
+            (f"$.{field}", task_id),
+        )
+        return int(row["n"])
+
+    def _wake_event(self, task_id: int) -> JsonDict | None:
+        """Payload of the event recording the message or work item that created this turn."""
+        row = self._db.query_opt(
+            f"SELECT payload FROM events WHERE task_id = ? AND kind IN {_WAKE_KINDS}",  # noqa: S608
+            (task_id,),
+        )
+        if row is None:
+            return None
+        payload: JsonDict = json.loads(row["payload"])
+        return payload
+
+    def _stale_item_reason(self, work_item_id: int, agent_id: str) -> str | None:
+        try:
+            item = self._item(work_item_id)
+        except LookupError as exc:
+            return str(exc)
+        if item.status != "open":
+            return f"a tarefa #{item.id} já foi concluída"
+        if item.owner_agent_id != agent_id:
+            return f"a tarefa #{item.id} passou para outro dono"
+        return None
+
+    def _drop_turns(self, work_item_id: int, agent_id: str, *, by: str) -> None:
+        """Cancel the turns that ``agent_id`` still has for an item that is no longer its."""
+        if self._cancel_work_item is None:
+            return
+        rows = self._db.query(
+            "SELECT status FROM tasks WHERE work_item_id = ? AND agent_id = ? "
+            "AND status IN ('queued', 'running')",
+            (work_item_id, agent_id),
+        )
+        # The owner acting from its own turn must not have it killed under its feet; anything
+        # it left in the queue is refused by may_run() when claimed.
+        if not rows or (by == agent_id and any(row["status"] == "running" for row in rows)):
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:  # no loop, no running turn; may_run() covers the queue
+            return
+        pending = asyncio.ensure_future(self._cancel_work_item(work_item_id, agent_id))
+        self._cancelling.add(pending)
+        pending.add_done_callback(self._cancel_done)
+
+    def _cancel_done(self, pending: asyncio.Future[None]) -> None:
+        self._cancelling.discard(pending)
+        if not pending.cancelled() and (error := pending.exception()) is not None:
+            _log.error("could not cancel the turns of a work item", exc_info=error)
 
     def _channel(self, channel_id: int) -> Channel:
         row = self._db.query_opt("SELECT * FROM channels WHERE id = ?", (channel_id,))
@@ -423,7 +530,7 @@ class Messaging:
         if agent_id not in self.members(channel_id):
             raise MessagingError(f"{agent_id} não é membro do canal")
 
-    def _authorize_item_wake(self, actor: str, target: str) -> tuple[int, int] | None:
+    def _authorize_item_wake(self, actor: str, target: str) -> dict[str, int] | None:
         """None for the human, who is not limited."""
         if actor == _HUMAN:
             return None
@@ -446,7 +553,7 @@ class Messaging:
         item: WorkItem,
         by: str,
         task: Task | None = None,
-        wake: tuple[int, int] | None = None,
+        wake: dict[str, int] | None = None,
     ) -> None:
         payload: dict[str, Any] = {
             "work_item_id": item.id,
@@ -455,7 +562,7 @@ class Messaging:
             "by": by,
         }
         if wake is not None:
-            payload["trigger_task"], payload["depth"] = wake
+            payload.update(wake)
         self._audit.record(
             kind,
             agent_id=item.owner_agent_id,
