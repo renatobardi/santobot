@@ -423,35 +423,55 @@ def _in_frame(position: int, element: str) -> str:
     return f"iframe >> nth={position} >> internal:control=enter-frame >> {element}"
 
 
-@pytest.mark.parametrize("position", [1, 2, 3])  # other host, denied URL, sandboxed
-async def test_a_selector_cannot_enter_a_frame_outside_the_scope(
-    site: Site, session: BrowserSession, position: int
+_NO_FRAMES = "a selector does not reach into a frame"
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        "iframe >> nth=1 >> internal:control=enter-frame >> text=/TOPSECRET/",  # matches
+        "iframe >> nth=1 >> internal:control=enter-frame >> text=/no such text/",
+        "iframe>>internal:control=enter-frame>>button",
+        "iframe >> *internal:control=enter-frame >> button",
+        "internal:control=any-frame >> text=TOPSECRET",
+        "aria-ref=f1e2",
+        'body >> internal:has="internal:control=enter-frame >> button"',
+    ],
+)
+async def test_a_selector_that_enters_a_frame_is_refused_before_it_is_resolved(
+    site: Site, session: BrowserSession, selector: str
 ) -> None:
     session.is_allowed = lambda url: url_host(url) == "127.0.0.1" and "/private" not in url
     await session.goto(site.ok("/frames"))
     attempts = (
-        lambda: session.snapshot(_in_frame(position, "body")),
-        lambda: session.click(_in_frame(position, "button")),
-        lambda: session.type(_in_frame(position, "body"), "x"),
+        lambda: session.snapshot(selector),
+        lambda: session.click(selector),
+        lambda: session.type(selector, "x"),
+        lambda: session.wait(selector=selector),
+        lambda: session.scroll("down", 1, selector=selector),
+        lambda: session.select(selector=selector, checked=True),
+        lambda: session.fill([{"selector": selector, "text": "x"}]),
+        lambda: session.screenshot(selector=selector),
     )
+    started = time.monotonic()
     for attempt in attempts:
-        with pytest.raises(BrowserError, match="frame outside the approved sites") as refused:
+        with pytest.raises(BrowserError, match=_NO_FRAMES):
             await attempt()
-        assert "TOPSECRET" not in str(refused.value)
-    assert "TOPSECRET" not in (await session.snapshot()).text
+    assert time.monotonic() - started < 9  # nothing was waited for
 
 
-async def test_a_selector_still_reaches_frames_inside_the_scope(
+async def test_elements_in_frames_inside_the_scope_are_reached_by_reference_only(
     site: Site, session: BrowserSession
 ) -> None:
     session.is_allowed = lambda url: url_host(url) == "127.0.0.1" and "/private" not in url
     await session.goto(site.ok("/frames"))
-    assert "Press" in (await session.snapshot(_in_frame(0, "body"))).text
-    await session.type(_in_frame(0, "input"), "typed")
-    await session.click(_in_frame(0, "button"))
-    assert (await session.snapshot(_in_frame(0, "body"))).text.split() == ["typed", "pressed"]
-    # A srcdoc frame has no address of its own: it is part of the page that wrote it.
-    assert (await session.snapshot(_in_frame(4, "body"))).text == "Inline"
+    with pytest.raises(BrowserError, match=f"{_NO_FRAMES}.*santo_browser_snapshot"):
+        await session.type(_in_frame(0, "input"), "typed")
+    tree = (await session.accessibility_tree()).text
+    await session.type_ref(_ref(tree, "textbox", "Inner"), "typed")
+    await session.click_ref(_ref(tree, "button", "Press"))
+    after = (await session.accessibility_tree()).text
+    assert "typed" in after and '"pressed"' in after
 
 
 # --- password fields are the person's ----------------------------------------------------
@@ -558,7 +578,7 @@ async def test_wait_times_out_with_a_clear_error(
 async def test_wait_reads_nothing_outside_the_scope(site: Site, session: BrowserSession) -> None:
     session.is_allowed = lambda url: url_host(url) == "127.0.0.1" and "/private" not in url
     await session.goto(site.ok("/frames"))
-    with pytest.raises(BrowserError, match="frame outside the approved sites"):
+    with pytest.raises(BrowserError, match=_NO_FRAMES):
         await session.wait(selector=_in_frame(1, "button"), timeout_s=2)
     with pytest.raises(BrowserError, match="timed out"):
         await session.wait(text="TOPSECRET", timeout_s=1)
@@ -599,7 +619,7 @@ async def test_scroll_stays_out_of_frames_outside_the_scope(
     site: Site, session: BrowserSession
 ) -> None:
     await session.goto(site.ok("/frames"))
-    with pytest.raises(BrowserError, match="frame outside the approved sites"):
+    with pytest.raises(BrowserError, match=_NO_FRAMES):
         await session.scroll("down", 10, selector=_in_frame(1, "button"))
 
 
@@ -750,7 +770,7 @@ async def test_fill_stays_out_of_frames_outside_the_scope(
 ) -> None:
     session.is_allowed = lambda url: url_host(url) == "127.0.0.1" and "/private" not in url
     await session.goto(site.ok("/frames"))
-    with pytest.raises(BrowserError, match="frame outside the approved sites"):
+    with pytest.raises(BrowserError, match=_NO_FRAMES):
         await session.fill([{"selector": _in_frame(1, "input"), "text": "x"}])
 
 
@@ -770,16 +790,18 @@ async def test_screenshot_of_the_visible_area_and_of_an_element(
         await session.screenshot(selector="title")  # nothing to see
 
 
-async def test_screenshot_by_reference_matches_the_one_by_selector_across_processes(
+async def test_screenshot_by_reference_is_placed_right_across_processes(
     site: Site, session: BrowserSession
 ) -> None:
     session.is_allowed = lambda url: True
     await session.goto(site.ok("/embed"))
     tree = (await session.accessibility_tree()).text
     by_ref = (await session.screenshot(ref=_ref(tree, "button", "Pink"))).png
-    by_selector = (await session.screenshot(selector=_in_frame(0, "button"))).png
     assert png_size(by_ref) == (120, 60)
-    assert by_ref == by_selector
+    assert session._page is not None
+    # The same pixels, cut out where the button is: 30 + 7 + 11 + 15, 40 + 7 + 11 + 25.
+    area = {"x": 63, "y": 83, "width": 120, "height": 60}
+    assert by_ref == await session._page.screenshot(clip=area, scale="css")
 
 
 async def test_screenshot_never_holds_a_frame_outside_the_scope(
@@ -792,7 +814,7 @@ async def test_screenshot_never_holds_a_frame_outside_the_scope(
         await session.screenshot()
     with pytest.raises(BrowserError, match=outside):
         await session.screenshot(selector="body")
-    with pytest.raises(BrowserError, match=outside):
+    with pytest.raises(BrowserError, match=_NO_FRAMES):
         await session.screenshot(selector=_in_frame(1, "button"))
     assert (await session.screenshot(selector="iframe >> nth=0")).png
 

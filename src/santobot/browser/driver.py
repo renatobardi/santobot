@@ -48,6 +48,14 @@ _KEYS = frozenset(
 _MODIFIERS = frozenset(("Alt", "Control", "Meta", "Shift"))
 _SHORTCUTS = frozenset("abiksyz")  # with Control or Meta; nothing that reaches the clipboard
 _OUTSIDE = "a frame outside the approved sites"
+# What makes a Playwright selector step into a frame: the engine behind ``frame_locator`` (and
+# ``any-frame``), and the references of an aria snapshot. Refusing by the answer, once resolved,
+# would still tell whether something matched in there.
+_ENTERS_FRAMES = ("internal:control", "aria-ref")
+_NO_FRAMES = (
+    "a selector does not reach into a frame: take a santo_browser_snapshot and use the "
+    "element's reference"
+)
 # The field Playwright's fill acts on when given ``element``: it follows a label to its field.
 _FIELD_OF = """const fieldOf = element => {
   let field = element;
@@ -169,6 +177,13 @@ def _overlap(box: Mapping[str, float] | None, area: Mapping[str, float]) -> dict
     if width <= 0 or height <= 0:
         return None
     return {"x": x, "y": y, "width": width, "height": height}
+
+
+def _locate(page: Any, selector: str) -> Any:
+    """A locator for ``selector``, refused unresolved if it could leave the top document."""
+    if any(step in selector for step in _ENTERS_FRAMES):
+        raise BrowserError(_NO_FRAMES)
+    return page.locator(selector)
 
 
 async def _bounded(operation: Awaitable[_T]) -> _T:
@@ -479,13 +494,13 @@ class BrowserSession:
         assert self._browser is not None
         wanted = " ".join(text.split())
         if selector:
-            await page.locator(selector).count()  # a malformed selector fails at once
+            await _locate(page, selector).count()  # a malformed selector fails at once
         while self._blocked is None:
             try:
                 if ref:
                     found = await self._refs.visible(ref)
                 elif selector:
-                    found = bool(await page.locator(selector).count()) and bool(
+                    found = bool(await _locate(page, selector).count()) and bool(
                         await self._on_element(page, selector, "is_visible")
                     )
                 elif text:
@@ -612,14 +627,13 @@ class BrowserSession:
         return await getattr(await self._element(page, selector), method)(*arguments)
 
     async def _element(self, page: Any, selector: str) -> Any:
-        """The first match of ``selector``, unless a selector led it astray.
+        """The first match of ``selector``, which is always in the top document.
 
-        A selector can step into an iframe. The element is found first and its frames checked,
-        and then that same element is used: the selector is not resolved a second time.
+        The element is found once, checked, and then that same element is used.
         """
-        element = await page.locator(selector).first.element_handle()
-        if self._outside(page, await element.owner_frame()):
-            raise BrowserError(f"the selector reaches {_OUTSIDE}")
+        element = await _locate(page, selector).first.element_handle()
+        if await element.owner_frame() is not page.main_frame:  # a way in we do not know of
+            raise BrowserError(_NO_FRAMES)
         return element
 
     def _browser_context(self) -> Any:
