@@ -320,9 +320,8 @@ async def test_the_token_is_in_no_response_log_or_audit(
         # Nobody but the panel creates agents, so this one is created through it.
         browser = Browser(running)
         await browser.open(running.url)
-        await browser.post("/agents", f"name={keys.cli[:8]}ana")
-        agent = json.loads((await call("GET", "/agents")).text)["agents"][0]["id"]
-        body = json.dumps({"agent": agent, "prompt": "oi"}).encode()
+        await browser.post("/agents", "name=Ana")
+        body = json.dumps({"agent": "ana", "prompt": "oi"}).encode()
         replies = [await call("POST", "/tasks", body)]
         async with asyncio.timeout(5):
             while '"done"' not in (done := await call("GET", "/tasks/1")).text:  # noqa: ASYNC110
