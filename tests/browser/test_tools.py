@@ -137,6 +137,14 @@ class FakeSession:
         self.world.log.append(f"key {key}")
         return PageSnapshot(self.url, "Title", "pressed")
 
+    async def select(self, **given: object) -> PageSnapshot:
+        self.world.log.append(f"select {given}")
+        return PageSnapshot(self.url, "Title", "selected")
+
+    async def fill(self, fields: list[dict[str, str]]) -> PageSnapshot:
+        self.world.log.append(f"fill {fields}")
+        return PageSnapshot(self.url, "Title", "filled")
+
     async def close(self) -> None:
         self.closed = True
 
@@ -204,6 +212,8 @@ def test_tool_definitions(registry: ToolRegistry) -> None:
         "santo_browser_wait",
         "santo_browser_scroll",
         "santo_browser_key",
+        "santo_browser_select",
+        "santo_browser_fill",
     }
     assert all(t.input_schema["additionalProperties"] is False for t in tools.values())
     assert [name for name, t in tools.items() if t.read_only] == [
@@ -399,6 +409,69 @@ async def test_key(registry: ToolRegistry, world: World) -> None:
     result = await registry.call("alpha", "santo_browser_key", {"key": "Shift+Tab"})
     assert result.endswith("pressed")
     assert world.log[-1] == "key Shift+Tab"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"selector": "#s", "value": ""},
+        {"selector": "#s", "label": "Two"},
+        {"ref": "e1", "checked": False},
+    ],
+)
+async def test_select(registry: ToolRegistry, world: World, arguments: dict[str, Any]) -> None:
+    await _open(registry, A)
+    result = await registry.call("alpha", "santo_browser_select", arguments)
+    assert result.endswith("selected")
+    assert world.log[-1] == f"select {arguments}"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({"value": "a"}, "exactly one of 'ref' or 'selector'"),
+        ({"selector": "#s"}, "exactly one of 'value', 'label' or 'checked'"),
+        ({"ref": "e1", "value": "a", "checked": True}, "exactly one of 'value', 'label'"),
+        ({"ref": "e1", "checked": "yes"}, "boolean"),
+    ],
+)
+async def test_select_arguments(
+    registry: ToolRegistry, world: World, arguments: dict[str, Any], message: str
+) -> None:
+    await _open(registry, A)
+    with pytest.raises(ToolError, match=message):
+        await registry.call("alpha", "santo_browser_select", arguments)
+
+
+async def test_fill(registry: ToolRegistry, world: World) -> None:
+    await _open(registry, A)
+    fields = [{"ref": "e1", "text": "a"}, {"selector": "#b", "text": ""}]
+    result = await registry.call("alpha", "santo_browser_fill", {"fields": fields})
+    assert result.endswith("filled")
+    assert world.log[-1] == f"fill {fields}"
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ([], "1 to 20"),
+        ([{"ref": "e1", "text": "a"}] * 21, "at most 20"),
+        ([{"ref": "e1", "text": "x" * 2001}], "at most 2000"),
+        ([{"ref": "e1"}], "field 1"),
+        ([{"ref": "e1", "text": 1}], "field 1"),
+        ([{"text": "a"}], "field 1"),
+        ([{"ref": "e1", "selector": "a", "text": "a"}], "field 1"),
+        ([{"ref": "e1", "text": "a"}, {"ref": "e2", "text": "a", "js": "1"}], "field 2"),
+        (["e1"], "type object"),
+    ],
+)
+async def test_fill_limits(
+    registry: ToolRegistry, world: World, fields: list[Any], message: str
+) -> None:
+    await _open(registry, A)
+    with pytest.raises(ToolError, match=message):
+        await registry.call("alpha", "santo_browser_fill", {"fields": fields})
+    assert world.log == [f"gate {A}", f"goto {A}"]  # nothing is half filled
 
 
 async def test_scroll(registry: ToolRegistry, world: World) -> None:

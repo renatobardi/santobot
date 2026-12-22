@@ -108,6 +108,18 @@ def site() -> Iterator[Site]:
                 "<p id=log></p><script>onkeydown=e=>log.textContent+="
                 "(e.ctrlKey?'Control+':'')+(e.shiftKey?'Shift+':'')+e.key+' '</script>"
             )
+            pages["/choices"] = (
+                "<title>Choices</title><select id=s aria-label=Colour>"
+                "<option value=r>Red</option><option value=g>Green</option>"
+                "<option value=b disabled>Blue</option></select>"
+                "<label>News <input id=c type=checkbox></label>"
+                "<label><input id=r1 type=radio name=r checked> One</label>"
+                "<label><input id=r2 type=radio name=r> Two</label>"
+                "<div id=aria role=checkbox aria-checked=false tabindex=0 aria-label=Fancy"
+                " onclick=\"this.setAttribute('aria-checked',"
+                "this.getAttribute('aria-checked')!='true')\">fancy</div>"
+                "<p id=out></p><script>s.onchange=()=>out.textContent='chose '+s.value</script>"
+            )
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
                 f"<iframe src='{state.other('/inner?away')}'></iframe>"
@@ -581,3 +593,119 @@ async def test_keys_do_not_reach_a_frame_outside_the_scope(
     await inside.locator("button").focus()
     await session.press_key("Enter")
     assert await inside.locator("button").inner_text() == "pressed"
+
+
+# --- lists, boxes and filling several fields --------------------------------------------
+
+
+async def _state(session: BrowserSession) -> list[object]:
+    assert session._page is not None
+    return list(
+        await session._page.evaluate(
+            "[s.value, c.checked, r1.checked, r2.checked, aria.getAttribute('aria-checked')]"
+        )
+    )
+
+
+@pytest.mark.parametrize("by", ["selector", "ref"])
+async def test_select_options_and_check_boxes(site: Site, session: BrowserSession, by: str) -> None:
+    await session.goto(site.ok("/choices"))
+    tree = (await session.accessibility_tree()).text
+
+    def at(selector: str, role: str, name: str) -> dict[str, str]:
+        return {"selector": selector} if by == "selector" else {"ref": _ref(tree, role, name)}
+
+    colour = at("#s", "combobox", "Colour")
+    assert "chose g" in (await session.select(**colour, value="g")).text
+    assert "chose r" in (await session.select(**colour, label="Red")).text
+    await session.select(**colour, value="g")
+    await session.select(**at("#c", "checkbox", "News"), checked=True)
+    await session.select(**at("#c", "checkbox", "News"), checked=True)  # stays checked
+    await session.select(**at("#r2", "radio", "Two"), checked=True)
+    await session.select(**at("#aria", "checkbox", "Fancy"), checked=True)
+    assert await _state(session) == ["g", True, False, True, "true"]
+    await session.select(**at("#c", "checkbox", "News"), checked=False)
+    assert await _state(session) == ["g", False, False, True, "true"]
+    with pytest.raises(BrowserError):
+        await session.select(**at("#r2", "radio", "Two"), checked=False)
+    with pytest.raises(BrowserError):
+        await session.select(**colour, checked=True)
+    with pytest.raises(BrowserError):
+        await session.select(**at("#c", "checkbox", "News"), value="x")
+
+
+@pytest.mark.parametrize("choice", [{"value": "nope"}, {"label": "Blue"}])
+async def test_an_unavailable_option_is_refused(
+    site: Site, session: BrowserSession, choice: dict[str, str]
+) -> None:
+    await session.goto(site.ok("/choices"))
+    ref = _ref((await session.accessibility_tree()).text, "combobox", "Colour")
+    with pytest.raises(BrowserError, match="option"):
+        await session.select(ref=ref, **choice)
+    assert (await _state(session))[0] == "r"
+
+
+async def test_fill_several_fields_and_report_what_stayed(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/form"))
+    assert session._page is not None
+    await session._page.evaluate(
+        "() => { name_.oninput = () => name_.value = name_.value.toUpperCase() }"
+    )
+    ref = _ref((await session.accessibility_tree()).text, "textbox", "Name")
+    page = await session.fill(
+        [{"ref": ref, "text": "ada"}, {"selector": "[aria-label=Notes]", "text": 'a"b'}]
+    )
+    assert page.text.splitlines() == [
+        f'1. ref {ref}: "ADA"',
+        '2. selector "[aria-label=Notes]": "a\\"b"',
+    ]
+
+
+async def test_fill_stops_at_the_first_error_and_reports_the_earlier_fields(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/login"))
+    fields = [
+        {"selector": "#user", "text": "ada"},
+        {"selector": "label:has-text('Secret')", "text": "guess"},
+        {"selector": "#sly", "text": "later"},
+    ]
+    with pytest.raises(BrowserError) as error:
+        await session.fill(fields)
+    message = str(error.value)
+    assert "field 2" in message and _PASSWORD in message
+    assert '1. selector "#user": "ada"' in message
+    assert "hunter2" not in message and "guess" not in message
+    assert await _values(session) == ["ada", "hunter2", ""]
+
+
+@pytest.mark.parametrize("name", ["Secret", "Sly"])
+async def test_fill_refuses_a_password_field_by_reference(
+    site: Site, session: BrowserSession, name: str
+) -> None:
+    await session.goto(site.ok("/login"))
+    ref = _ref((await session.accessibility_tree()).text, "textbox", name)
+    with pytest.raises(BrowserError, match=_PASSWORD):
+        await session.fill([{"ref": ref, "text": "guess"}])
+    assert await _values(session) == ["", "hunter2", ""]
+
+
+async def test_fill_never_returns_a_password(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/login"))
+    assert session._page is not None
+    await session._page.evaluate(  # a field that becomes a password one after being typed in
+        "() => { user.oninput = () => { user.type = 'password'; user.value = 'kept-private' } }"
+    )
+    page = await session.fill([{"selector": "#user", "text": "ada"}])
+    assert "kept-private" not in page.text and "password field" in page.text
+
+
+async def test_fill_stays_out_of_frames_outside_the_scope(
+    site: Site, session: BrowserSession
+) -> None:
+    session.is_allowed = lambda url: url_host(url) == "127.0.0.1" and "/private" not in url
+    await session.goto(site.ok("/frames"))
+    with pytest.raises(BrowserError, match="frame outside the approved sites"):
+        await session.fill([{"selector": _in_frame(1, "input"), "text": "x"}])

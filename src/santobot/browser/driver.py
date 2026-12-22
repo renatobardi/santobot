@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
@@ -42,9 +44,8 @@ _KEYS = frozenset(
 _MODIFIERS = frozenset(("Alt", "Control", "Meta", "Shift"))
 _SHORTCUTS = frozenset("abiksyz")  # with Control or Meta; nothing that reaches the clipboard
 _OUTSIDE = "a frame outside the approved sites"
-# Whether filling ``element`` would type a password. Playwright's fill follows a label to its
-# field, so the same is done here; some pages also turn a field into a password one on focus.
-_REFUSES_TYPING = """element => {
+# The field Playwright's fill acts on when given ``element``: it follows a label to its field.
+_FIELD_OF = """const fieldOf = element => {
   let field = element;
   if (!field.matches('input, textarea, select') && !field.isContentEditable)
     field = field.closest('button, [role=button], [role=checkbox], [role=radio]') || field;
@@ -52,6 +53,14 @@ _REFUSES_TYPING = """element => {
     + '[role=link], [role=button], [role=checkbox], [role=radio]';
   if (!field.matches(own) && !field.isContentEditable)
     field = field.closest('label')?.control || field;
+  return field;
+};"""
+# Whether filling would type a password; some pages turn a field into a password one on focus.
+_REFUSES_TYPING = (
+    "element => {"
+    + _FIELD_OF
+    + """
+  const field = fieldOf(element);
   const password = node => node?.tagName === 'INPUT' && node.type === 'password';
   if (password(field)) return true;
   field.focus();
@@ -59,6 +68,18 @@ _REFUSES_TYPING = """element => {
   while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
   return password(field) || password(focused);
 }"""
+)
+# What a filled field holds; nothing of a password field is ever returned.
+_HELD = (
+    "element => {"
+    + _FIELD_OF
+    + """
+  const field = fieldOf(element);
+  if (field.tagName === 'INPUT' && field.type === 'password') return null;
+  return field.value ?? field.innerText;
+}"""
+)
+_MAX_HELD = 500
 
 
 class BrowserUnavailable(Exception):
@@ -268,6 +289,83 @@ class BrowserSession:
             await _bounded(page.keyboard.press(key))
 
         return await self._act(act)
+
+    async def select(
+        self,
+        *,
+        ref: str = "",
+        selector: str = "",
+        value: str | None = None,
+        label: str | None = None,
+        checked: bool | None = None,
+    ) -> PageSnapshot:
+        """Choose an option of a list, or else set a checkbox or radio button."""
+
+        async def act(page: Any) -> None:
+            if ref and checked is not None:
+                await _bounded(self._refs.set_checked(ref, checked))
+            elif ref:
+                wanted = label if value is None else value
+                assert wanted is not None
+                await _bounded(self._refs.select(ref, wanted, by_label=value is None))
+            elif checked is not None:
+                await (await self._element(page, selector)).set_checked(checked)
+            else:
+                option = {"label": label} if value is None else {"value": value}
+                await (await self._element(page, selector)).select_option(**option)
+
+        return await self._act(act)
+
+    async def fill(self, fields: Sequence[Mapping[str, str]]) -> PageSnapshot:
+        """Type into several fields in order; the text returned says what each one holds.
+
+        Stops at the first field that fails, with a ``BrowserError`` that also says it.
+        """
+        filled: list[tuple[str, Callable[[], Awaitable[Any]]]] = []
+        failure = ""
+
+        async def act(page: Any) -> None:
+            nonlocal failure
+            assert self._browser is not None
+            for number, field in enumerate(fields, 1):
+                await self._check_scope()  # the previous field may have moved the page
+                ref, selector = field.get("ref", ""), field.get("selector", "")
+                name = f"ref {ref}" if ref else f"selector {json.dumps(selector)}"
+                try:
+                    if ref:
+                        held = await _bounded(self._refs.type(ref, field["text"]))
+                    else:
+                        element = await self._fill(page, selector, field["text"])
+                        held = partial(element.evaluate, _HELD)
+                except (self._browser.error, RefError, BrowserError, TimeoutError) as error:
+                    reason = str(error).partition("\n")[0] or "the page did not answer in time"
+                    failure = f"stopped at field {number} ({name}): {reason}"
+                    return
+                filled.append((name, held))
+
+        async def report(page: Any) -> str:
+            assert self._browser is not None
+            lines = []
+            for number, (name, held) in enumerate(filled, 1):
+                try:
+                    value = await _bounded(held())
+                except (self._browser.error, TimeoutError):
+                    shown = "(no longer on the page)"
+                else:
+                    if value is None:
+                        shown = "(password field: not shown)"
+                    else:
+                        cut = "…" if len(value) > _MAX_HELD else ""
+                        shown = json.dumps(value[:_MAX_HELD] + cut, ensure_ascii=False)
+                lines.append(f"{number}. {name}: {shown}")
+            if failure:
+                earlier = "\n".join(["Filled before it:", *lines]) if lines else "Nothing filled."
+                raise BrowserError(f"{failure}\n{earlier}")
+            return "\n".join(lines)
+
+        async with self._lock:
+            await self._ensure_page()
+            return await self._run(act, read=report)
 
     async def close(self) -> None:
         async with self._lock:

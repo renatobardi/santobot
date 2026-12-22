@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -60,6 +60,26 @@ _CONTAINS = """function (node) {
 _VISIBLE = """function () {
   const box = this.getBoundingClientRect();
   return box.width > 0 && box.height > 0 && getComputedStyle(this).visibility === 'visible';
+}"""
+_HELD = """function () {
+  if (this.type === 'password') return null;
+  return this.value ?? this.innerText;
+}"""
+_CHECKED = """function () {
+  if (this.matches('input[type=checkbox], input[type=radio]')) return this.checked;
+  const state = this.getAttribute('aria-checked');
+  return state === null ? null : state === 'true';
+}"""
+_SELECT = """function (wanted, byLabel) {
+  if (!(this instanceof HTMLSelectElement)) return 'the element is not a list of options';
+  if (this.matches(':disabled')) return 'the element is disabled';
+  const found = [...this.options].find(o => (byLabel ? o.label.trim() : o.value) === wanted);
+  if (!found) return 'no option has that ' + (byLabel ? 'label' : 'value');
+  if (found.matches(':disabled')) return 'that option is disabled';
+  for (const option of this.options) option.selected = option === found;
+  this.dispatchEvent(new Event('input', {bubbles: true}));
+  this.dispatchEvent(new Event('change', {bubbles: true}));
+  return '';
 }"""
 # Focus and select everything, so that the typed text replaces it.
 _PREPARE = """function () {
@@ -312,13 +332,21 @@ class References:
         )
         return str(resolved["object"]["objectId"])
 
-    async def _call(self, target: _Target, element: str, script: str, *others: str) -> Any:
+    async def _call(
+        self,
+        target: _Target,
+        element: str,
+        script: str,
+        *others: str,
+        values: tuple[object, ...] = (),
+    ) -> Any:
         answer = await target.cdp.send(
             "Runtime.callFunctionOn",
             {
                 "objectId": element,
                 "functionDeclaration": script,
-                "arguments": [{"objectId": other} for other in others],
+                "arguments": [{"objectId": other} for other in others]
+                + [{"value": value} for value in values],
                 "returnByValue": True,
             },
         )
@@ -361,8 +389,30 @@ class References:
                 {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1},
             )
 
-    async def type(self, ref: str, text: str) -> None:
-        """Replace the content of a text field or editable element."""
+    async def select(self, ref: str, wanted: str, *, by_label: bool) -> None:
+        target, element, _, _ = await self._resolve(ref)
+        problem = await self._call(target, element, _SELECT, values=(wanted, by_label))
+        if problem:
+            raise RefError(f"cannot select in {ref}: {problem}")
+
+    async def set_checked(self, ref: str, checked: bool) -> None:
+        target, element, _, _ = await self._resolve(ref)
+        state = await self._call(target, element, _CHECKED)
+        if state is None:
+            raise RefError(f"element {ref} is not a checkbox or radio button")
+        if state is checked:
+            return
+        if target.role == "radio" and not checked:
+            raise RefError(f"element {ref} is a radio button: check another one instead")
+        await self.click(ref)
+        if await self._call(target, element, _CHECKED) is not checked:
+            raise RefError(f"clicking {ref} did not change it")
+
+    async def type(self, ref: str, text: str) -> Callable[[], Awaitable[str | None]]:
+        """Replace the content of a text field or editable element.
+
+        Returns how to read what it holds afterwards: ``None`` for a password field.
+        """
         target, element, _, _ = await self._resolve(ref)
         problem = await self._call(target, element, _PREPARE)
         if problem == "password":
@@ -371,9 +421,15 @@ class References:
             raise RefError(f"cannot type into {ref}: {problem}")
         if text:
             await target.cdp.send("Input.insertText", {"text": text})
-            return
-        for kind in ("keyDown", "keyUp"):  # inserting nothing would keep the old content
-            await target.cdp.send(
-                "Input.dispatchKeyEvent",
-                {"type": kind, "key": "Delete", "code": "Delete", "windowsVirtualKeyCode": 46},
-            )
+        else:
+            for kind in ("keyDown", "keyUp"):  # inserting nothing would keep the old content
+                await target.cdp.send(
+                    "Input.dispatchKeyEvent",
+                    {"type": kind, "key": "Delete", "code": "Delete", "windowsVirtualKeyCode": 46},
+                )
+
+        async def held() -> str | None:
+            value = await self._call(target, element, _HELD)
+            return None if value is None else str(value)
+
+        return held
