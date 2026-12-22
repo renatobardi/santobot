@@ -109,6 +109,18 @@ class FakeSession:
         self.world.log.append(f"type {selector} {text}")
         return PageSnapshot(self.url, "Title", "typed")
 
+    async def back(self) -> PageSnapshot:
+        self.world.log.append("back")
+        return self._load(self.world.links.get("back", self.url))
+
+    async def forward(self) -> PageSnapshot:
+        self.world.log.append("forward")
+        return self._load(self.world.links.get("forward", self.url))
+
+    async def reload(self) -> PageSnapshot:
+        self.world.log.append("reload")
+        return self._load(self.url)
+
     async def close(self) -> None:
         self.closed = True
 
@@ -170,6 +182,9 @@ def test_tool_definitions(registry: ToolRegistry) -> None:
         "santo_browser_snapshot",
         "santo_browser_click",
         "santo_browser_type",
+        "santo_browser_back",
+        "santo_browser_forward",
+        "santo_browser_reload",
     }
     assert all(t.input_schema["additionalProperties"] is False for t in tools.values())
     assert [name for name, t in tools.items() if t.read_only] == [
@@ -306,6 +321,24 @@ async def test_click_and_type_by_ref(registry: ToolRegistry, world: World) -> No
         await registry.call("alpha", "santo_browser_type", {"ref": "e2", "text": "x" * 2001})
 
 
+@pytest.mark.parametrize("move", ["back", "forward", "reload"])
+async def test_history(registry: ToolRegistry, world: World, move: str) -> None:
+    await _open(registry, A)
+    result = await registry.call("alpha", f"santo_browser_{move}", {})
+    assert f"URL: {A}" in result
+    assert world.log[-1] == move
+
+
+async def test_history_off_scope_asks_like_any_navigation(
+    registry: ToolRegistry, world: World
+) -> None:
+    await _open(registry, A)
+    world.links["back"] = B
+    result = await registry.call("alpha", "santo_browser_back", {})
+    assert f"URL: {B}" in result
+    assert world.log[-3:] == ["back", f"gate {B}", f"goto {B}"]
+
+
 @pytest.mark.parametrize("tool", ["santo_browser_click", "santo_browser_type"])
 @pytest.mark.parametrize("target", [{}, {"selector": "a", "ref": "e1"}])
 async def test_exactly_one_of_ref_or_selector(
@@ -326,6 +359,9 @@ async def test_exactly_one_of_ref_or_selector(
         ("santo_browser_click", {"ref": "e1"}),
         ("santo_browser_click", {"selector": "a"}),
         ("santo_browser_type", {"selector": "a", "text": "x"}),
+        ("santo_browser_back", {}),
+        ("santo_browser_forward", {}),
+        ("santo_browser_reload", {}),
     ],
 )
 async def test_no_page_open(

@@ -193,11 +193,36 @@ class BrowserSession:
             await self._ensure_page()
             return await self._run(lambda page: self._fill(page, selector, text))
 
+    async def back(self) -> PageSnapshot:
+        return await self._move(lambda page: page.go_back())
+
+    async def forward(self) -> PageSnapshot:
+        return await self._move(lambda page: page.go_forward())
+
+    async def reload(self) -> PageSnapshot:
+        return await self._move(lambda page: page.reload())
+
     async def close(self) -> None:
         async with self._lock:
             await self._shutdown()
 
     # --- internals -------------------------------------------------------------------------
+
+    async def _move(self, move: Callable[[Any], Awaitable[object]]) -> PageSnapshot:
+        """Move through history or reload, like any other navigation."""
+
+        async def act(page: Any) -> None:
+            assert self._browser is not None
+            try:
+                await move(page)
+            except self._browser.error:
+                # The error page of an aborted move lands late: blanking must come after it.
+                await page.wait_for_timeout(self.settle_ms)
+                raise
+
+        async with self._lock:
+            await self._ensure_page()
+            return await self._run(act)
 
     async def _run(
         self,

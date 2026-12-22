@@ -415,3 +415,32 @@ async def test_typing_into_a_password_field_by_reference_is_refused(
     with pytest.raises(BrowserError, match=_PASSWORD):
         await session.type_ref(ref, "guess")
     assert await _values(session) == ["", "hunter2", ""]
+
+
+# --- history ----------------------------------------------------------------------------
+
+
+async def test_back_forward_and_reload(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/"))
+    await session.goto(site.ok("/form"))
+    assert (await session.back()).url == site.ok("/")
+    assert (await session.forward()).url == site.ok("/form")
+    await session.type("#name", "typed")
+    hits = site.hits.count(f"127.0.0.1:{site.port}/form")
+    assert (await session.reload()).url == site.ok("/form")
+    assert site.hits.count(f"127.0.0.1:{site.port}/form") == hits + 1
+
+
+async def test_history_cannot_return_to_a_site_no_longer_in_scope(
+    site: Site, session: BrowserSession
+) -> None:
+    session.is_allowed = lambda url: True
+    await session.goto(site.other("/landing"))
+    await session.goto(site.ok("/"))
+    session.is_allowed = lambda url: url_host(url) == "127.0.0.1"
+    hits = len(site.off_scope_hits())
+    with pytest.raises(NavigationBlocked) as blocked:
+        await session.back()
+    assert blocked.value.url == site.other("/landing")
+    assert len(site.off_scope_hits()) == hits  # never asked for again
+    assert (await session.goto(site.ok("/"))).title == "Home"
