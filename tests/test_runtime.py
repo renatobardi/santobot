@@ -1,0 +1,815 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import stat
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fakes.fake_provider import FakeDevin, FakeProvider, say_ok
+from santobot import runtime as runtime_module
+from santobot.agents import AgentStore
+from santobot.approvals import Approval, ApprovalBroker
+from santobot.audit import Audit
+from santobot.bus import EventBus
+from santobot.db import Database
+from santobot.permissions.modes import PermissionMode
+from santobot.permissions.policy import OrgPolicy, PolicyError
+from santobot.permissions.rules import parse_rule
+from santobot.providers.base import (
+    FsDenied,
+    McpServerSpec,
+    PermissionDecision,
+    ProviderCrashed,
+    ProviderEvent,
+    TurnResult,
+)
+from santobot.runtime import AgentRuntime, RuntimeDeps
+from santobot.taskqueue import Task, TaskQueue
+
+ALLOW, REJECT = PermissionDecision.ALLOW, PermissionDecision.REJECT
+GH = "ghp_" + "a1B2c3D4" * 5
+BRIDGE = McpServerSpec("santobot", "python", ("-m", "santobot.mcp_bridge"))
+
+
+def org(allows_full: bool = True, **rules: str) -> OrgPolicy:
+    return OrgPolicy(
+        allows_full=allows_full, **{effect: (parse_rule(text),) for effect, text in rules.items()}
+    )
+
+
+class World:
+    def __init__(self, db: Database, tmp_path: Path) -> None:
+        self.db = db
+        self.ws = tmp_path / "ws"
+        self.ws.mkdir()
+        self.outside = tmp_path / "outside"
+        self.outside.mkdir()
+        self.agents = AgentStore(db, tmp_path / "home")
+        self.agents.create("ana", workspace=self.ws)
+        self.bus = EventBus()
+        self.audit = Audit(db, tmp_path / "logs", self.bus)
+        self.approvals = ApprovalBroker(db, self.audit)
+        self.queue = TaskQueue(db)
+        self.devin = FakeDevin()
+        self.org = OrgPolicy()
+        self.deps = RuntimeDeps(
+            db=db,
+            agents=self.agents,
+            audit=self.audit,
+            approvals=self.approvals,
+            org_policy=lambda: self.org,
+            provider_factory=self.devin.factory,
+            mcp_servers=lambda agent_id: [BRIDGE],
+            platform="darwin",
+        )
+        self.runtime = AgentRuntime("ana", self.deps)
+
+    def task(self, prompt: str = "faça") -> Task:
+        return self.queue.enqueue("ana", prompt)
+
+    async def turn(self, prompt: str = "faça") -> TurnResult:
+        return await asyncio.wait_for(self.runtime.run_turn(self.task(prompt)), 1)
+
+    async def during(self, action: Callable[[FakeProvider], Awaitable[Any]]) -> Any:
+        """Run ``action`` inside a turn and return what it returned or raised."""
+        task = self.begin(action)
+        return await asyncio.wait_for(task, 1)
+
+    def begin(self, action: Callable[[FakeProvider], Awaitable[Any]]) -> asyncio.Task[Any]:
+        outcome: list[Any] = []
+
+        async def script(provider: FakeProvider, prompt: str) -> None:
+            try:
+                outcome.append(await action(provider))
+            except FsDenied as exc:
+                outcome.append(exc)
+
+        async def run() -> Any:
+            self.devin.script = script
+            await self.runtime.run_turn(self.task())
+            return outcome[0] if outcome else None
+
+        return asyncio.create_task(run())
+
+    async def pending(self, count: int = 1) -> list[Approval]:
+        for _ in range(200):
+            rows = self.approvals.pending()
+            if len(rows) >= count:
+                return rows
+            await asyncio.sleep(0)
+        raise AssertionError("nothing became pending")
+
+    def kinds(self) -> list[str]:
+        return [event.kind for event in self.audit.list()]
+
+    def payloads(self, kind: str) -> list[dict[str, Any]]:
+        return [event.payload for event in self.audit.list(kind=kind)]
+
+    def sessions(self) -> list[tuple[str, str]]:
+        rows = self.db.query("SELECT provider_session_id, status FROM sessions ORDER BY id")
+        return [tuple(row) for row in rows]
+
+
+@pytest.fixture
+def world(db: Database, tmp_path: Path) -> World:
+    return World(db, tmp_path.resolve())
+
+
+# --- start-up and sessions ---------------------------------------------------------------
+
+
+async def test_a_turn(world: World) -> None:
+    assert world.runtime.effective_mode is None
+    result = await world.turn("oi")
+    assert (result.stop_reason, result.text) == ("end_turn", "ok")
+    provider = world.devin.last
+    assert provider.prompts == ["oi"]
+    assert provider.cwd == world.ws
+    assert provider.mcp_servers == (BRIDGE,)
+    assert (provider.sandbox, provider.model, provider.resume_asked) == (False, None, None)
+    assert world.runtime.effective_mode is PermissionMode.ASK
+    assert world.sessions() == [("s1", "active")]
+    assert world.kinds() == [
+        "turn.started",
+        "session.started",
+        "mode.applied",
+        "agent.message",
+        "turn.finished",
+    ]
+    assert world.payloads("turn.started")[0]["prompt"] == "oi"
+    assert world.payloads("agent.message") == [{"text": "ok"}]
+    assert world.payloads("turn.finished")[0]["stop_reason"] == "end_turn"
+
+
+async def test_the_provider_is_reused(world: World) -> None:
+    await world.turn()
+    await world.turn()
+    assert len(world.devin.spawned) == 1
+
+
+async def test_devin_config(world: World) -> None:
+    world.agents.add_rule("ana", "deny", "Exec(rm)")
+    world.agents.add_rule("ana", "deny", "App(Safari)")
+    world.agents.add_rule("ana", "allow", "Exec(ls)")
+    world.agents.add_rule("ana", "deny", "lixo")
+    world.agents.add_rule("ana", "ask", "Exec(touch)")
+    world.agents.add_rule("ana", "ask", "App(Mail)")
+    world.org = OrgPolicy(
+        allow=(parse_rule("Exec(cat)"),),
+        ask=tuple(parse_rule(r) for r in ("Write(/data)", "Browser(domain:b.com)")),
+        deny=tuple(parse_rule(r) for r in ("Read(**/.env)", "mcp__x__*", "Browser(domain:a.com)")),
+    )
+    path = world.agents.agent_dir("ana") / "devin-config.json"
+    path.write_text("old")
+    path.chmod(0o644)
+    await world.turn()
+    await world.during(lambda p: p.permission("Exec(ls)", "ls"))
+    assert world.devin.last.config_path == path
+    assert json.loads(path.read_text()) == {
+        "version": 1,
+        "permissions": {
+            "allow": [],
+            "ask": ["Write(/data)", "Exec(touch)"],
+            "deny": ["Read(**/.env)", "mcp__x__*", "Exec(rm)"],
+        },
+    }
+    if os.name == "posix":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert world.payloads("policy.invalid_rule") == [{"rule": "lixo"}]
+
+
+async def test_session_survives_a_new_runtime(world: World) -> None:
+    await world.turn()
+    await world.runtime.stop()
+    await world.runtime.stop()
+    assert world.runtime.effective_mode is None
+    world.runtime = AgentRuntime("ana", world.deps)
+    await world.turn()
+    assert world.devin.last.resume_asked == "s1"
+    assert world.sessions() == [("s1", "active")]
+    assert "session.resumed" in world.kinds()
+    messages = world.payloads("agent.message")
+    assert messages == [{"text": "ok"}, {"text": "ok"}]  # the replay is not recorded
+    assert "tool.call" not in world.kinds()
+
+
+@pytest.mark.parametrize("unsupported", [True, False])
+async def test_resume_impossible_starts_over(world: World, unsupported: bool) -> None:
+    await world.turn()
+    await world.runtime.stop()
+    if unsupported:
+        world.devin.can_load = False
+    else:
+        world.devin.sessions = ["lost"]
+    await world.turn()
+    assert world.sessions() == [("s1", "closed"), ("s2", "active")]
+    first, second = world.payloads("session.started")
+    assert first["resume_attempted"] is False
+    assert second["resume_attempted"] is True
+
+
+async def test_a_session_that_crashes_on_load_is_not_tried_again(world: World) -> None:
+    await world.turn()
+    await world.runtime.stop()
+    world.devin.crash_on_load = True
+    with pytest.raises(ProviderCrashed):
+        await world.turn()
+    assert world.sessions() == [("s1", "closed")]
+    await world.turn()
+    assert world.sessions() == [("s1", "closed"), ("s2", "active")]
+
+
+async def test_crash_restarts_and_resumes(world: World) -> None:
+    with pytest.raises(ProviderCrashed):
+        await world.during(lambda p: p.crash())
+    assert world.kinds()[-1] == "provider.crashed"
+    assert world.runtime.effective_mode is None
+    assert await world.during(lambda p: p.permission("mcp__santobot__santo_list_agents")) is ALLOW
+    assert len(world.devin.spawned) == 2
+    assert world.devin.last.resume_asked == "s1"
+
+
+async def test_failed_start_is_not_reused(world: World) -> None:
+    world.devin.modes = ("plan",)  # accept-edits cannot be set
+    with pytest.raises(Exception, match="unknown mode"):
+        await world.turn()
+    assert world.kinds()[-1] == "turn.failed"
+    assert world.devin.last.closed
+    assert world.runtime.effective_mode is None
+    world.devin.modes = ("accept-edits",)
+    await world.turn()
+    assert len(world.devin.spawned) == 2
+
+
+# --- modes -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("mode", "sandbox", "acp_mode"),
+    [
+        ("accept_edits", False, "accept-edits"),
+        ("smart", False, "smart"),
+        ("full", False, "bypass"),
+        ("full_sandbox", True, "autonomous"),
+    ],
+)
+async def test_mode_is_applied(world: World, mode: str, sandbox: bool, acp_mode: str) -> None:
+    world.agents.set_permission_mode("ana", mode)
+    await world.turn()
+    assert [p.sandbox for p in world.devin.spawned] == [sandbox]
+    assert world.devin.last.mode == acp_mode
+    assert world.runtime.effective_mode == PermissionMode(mode)
+    [applied] = world.payloads("mode.applied")
+    assert (applied["requested"], applied["effective"], applied["reason"]) == (mode, mode, None)
+
+
+@pytest.mark.parametrize("mode", ["full", "full_sandbox"])
+async def test_org_without_full_is_an_audited_downgrade(world: World, mode: str) -> None:
+    world.agents.set_permission_mode("ana", mode)
+    world.org = org(allows_full=False)
+    await world.turn()
+    assert [p.sandbox for p in world.devin.spawned] == [False]
+    assert world.devin.last.mode == "accept-edits"
+    assert world.runtime.effective_mode is PermissionMode.ASK
+    [applied] = world.payloads("mode.applied")
+    assert (applied["requested"], applied["effective"]) == (mode, "ask")
+    assert "organização" in applied["reason"]
+
+
+async def test_no_sandbox_on_windows(world: World) -> None:
+    world.deps.platform = "win32"
+    world.agents.set_permission_mode("ana", "full_sandbox")
+    world.devin.modes = (*world.devin.modes, "autonomous")
+    await world.turn()
+    assert [p.sandbox for p in world.devin.spawned] == [False]
+    assert world.runtime.effective_mode is PermissionMode.ASK
+    assert world.payloads("mode.applied")[0]["reason"]
+
+
+async def test_sandbox_without_autonomous_respawns_unsandboxed_in_ask(world: World) -> None:
+    world.agents.set_permission_mode("ana", "full_sandbox")
+    world.devin.sandbox_modes = ("plan",)
+    await world.turn()
+    assert [p.sandbox for p in world.devin.spawned] == [True, False]
+    assert world.devin.spawned[0].closed
+    assert world.devin.spawned[0].prompts == []
+    assert world.devin.last.mode == "accept-edits"
+    assert world.runtime.effective_mode is PermissionMode.ASK
+    [applied] = world.payloads("mode.applied")
+    assert (applied["effective"], bool(applied["reason"])) == ("ask", True)
+
+
+async def test_setting_changes_restart_the_provider(world: World) -> None:
+    await world.turn()
+    world.agents.set_permission_mode("ana", "full_sandbox")
+    await world.turn()
+    world.agents.set_model("ana", "opus")
+    await world.turn()
+    world.org = org(deny="Exec(rm)")  # a new denial must reach Devin's own config
+    await world.turn()
+    world.org = org(allows_full=False, deny="Exec(rm)")
+    await world.turn()
+    assert [(p.sandbox, p.model) for p in world.devin.spawned] == [
+        (False, None),
+        (True, None),
+        (True, "opus"),
+        (True, "opus"),
+        (False, "opus"),
+    ]
+    assert [p.closed for p in world.devin.spawned] == [True, True, True, True, False]
+    assert world.runtime.effective_mode is PermissionMode.ASK
+
+
+async def test_new_ask_rules_restart_the_provider(world: World) -> None:
+    await world.turn()
+    world.agents.add_rule("ana", "ask", "Exec(touch)")
+    await world.turn()
+    world.org = org(ask="Exec(npm publish)")
+    await world.turn()
+    await world.turn()
+    assert [p.config["permissions"]["ask"] for p in world.devin.spawned] == [
+        [],
+        ["Exec(touch)"],
+        ["Exec(npm publish)", "Exec(touch)"],
+    ]
+
+
+# --- permission requests -----------------------------------------------------------------
+
+
+async def test_allowed_by_category(world: World) -> None:
+    world.agents.set_categories("ana", ["build_test"])
+    assert await world.during(lambda p: p.permission("Exec(pytest)", "pytest -q")) is ALLOW
+    assert world.approvals.recent() == []
+    [allowed] = world.payloads("permission.allowed")
+    assert allowed["command"] == "pytest -q"
+
+
+@pytest.mark.parametrize("approve", [True, False])
+async def test_asks_the_human(world: World, approve: bool) -> None:
+    async def action(provider: FakeProvider) -> PermissionDecision:
+        await provider.tool_call("t1", "Criar z.txt", command="touch z.txt")
+        return await provider.permission("Exec(touch)", "touch z.txt", "t1")
+
+    turn = world.begin(action)
+    [row] = await world.pending()
+    assert (row.origin, row.rule, row.title) == ("acp", "Exec(touch)", "Criar z.txt")
+    assert row.detail["command"] == "touch z.txt"
+    assert row.task_id == world.queue.list()[0].id
+    world.approvals.decide([row.id], approve=approve)
+    assert await turn is (ALLOW if approve else REJECT)
+    assert ("permission.allowed" in world.kinds()) is approve
+
+
+async def test_the_whole_command_line_counts(world: World) -> None:
+    world.agents.add_rule("ana", "allow", "Exec(touch)")
+    turn = world.begin(lambda p: p.permission("Exec(touch)", "touch a; rm -rf b"))
+    [row] = await world.pending()
+    world.approvals.decide([row.id], approve=False)
+    assert await turn is REJECT
+
+
+async def test_a_different_command_in_the_tool_call_also_counts(world: World) -> None:
+    world.org = org(deny="Exec(rm)")
+    world.agents.add_rule("ana", "allow", "Exec(touch)")
+
+    async def action(provider: FakeProvider) -> PermissionDecision:
+        await provider.tool_call("t1", "x", command="rm b")
+        return await provider.permission("Exec(touch)", "touch a", "t1")
+
+    assert await world.during(action) is REJECT
+
+
+async def test_org_ask_beats_the_agent_allow(world: World) -> None:
+    world.agents.add_rule("ana", "allow", "Exec(touch)")
+    world.org = org(ask="Exec(touch)")
+    turn = world.begin(lambda p: p.permission("Exec(touch)", "touch a"))
+    [row] = await world.pending()
+    assert "organização" in row.reason
+    assert row.detail["org"] is True
+    world.approvals.decide([row.id], approve=True)
+    assert await turn is ALLOW
+
+
+async def test_org_deny_is_refused_without_asking(world: World) -> None:
+    world.org = org(deny="Exec(touch)")
+    assert await world.during(lambda p: p.permission("Exec(touch)", "touch a")) is REJECT
+    assert world.approvals.recent() == []
+    assert "organização" in world.payloads("permission.denied")[0]["reason"]
+
+
+async def test_devin_asking_in_full_mode_is_the_org(world: World) -> None:
+    world.agents.set_permission_mode("ana", "full")
+    turn = world.begin(lambda p: p.permission("Exec(touch)", "touch a"))
+    [row] = await world.pending()
+    assert "organização" in row.reason
+    world.approvals.decide([row.id], approve=True)
+    assert await turn is ALLOW
+
+
+@pytest.mark.parametrize("approve", [True, False])
+@pytest.mark.parametrize("mode", ["full", "full_sandbox"])
+async def test_agent_ask_rule_holds_in_full_mode(world: World, mode: str, approve: bool) -> None:
+    world.agents.set_permission_mode("ana", mode)
+    world.agents.add_rule("ana", "ask", "Exec(touch)")
+
+    async def action(provider: FakeProvider) -> PermissionDecision | str:
+        # In these modes the real Devin only asks about what its own config says to ask.
+        if "Exec(touch)" not in provider.config["permissions"]["ask"]:
+            return "ran without asking"
+        return await provider.permission("Exec(touch)", "touch a")
+
+    turn = world.begin(action)
+    [row] = await world.pending()
+    await asyncio.sleep(0.01)
+    assert not turn.done()
+    world.approvals.decide([row.id], approve=approve)
+    assert await turn is (ALLOW if approve else REJECT)
+
+
+@pytest.mark.parametrize(
+    ("rule", "command"),
+    [
+        ("", None),
+        ("lixo(", "ls"),
+        ("Exec(touch)", None),
+        ("Write(/tmp)", None),
+        ("Fetch(domain:a.com)", None),
+        ("mcp__santobot__*", None),
+        ("Browser(domain:a.com)", None),
+    ],
+)
+async def test_unrecognised_requests_ask(world: World, rule: str, command: str | None) -> None:
+    world.agents.set_categories("ana", ["shell_read", "workspace_read", "santo_read"])
+    for text in ("Exec(*)", "Write(/**)", "Fetch(domain:*)", "mcp__*", "Browser(domain:*)"):
+        world.agents.add_rule("ana", "allow", text)
+    turn = world.begin(lambda p: p.permission(rule, command))
+    [row] = await world.pending()
+    assert "não reconhecido" in row.reason
+    world.approvals.decide([row.id], approve=False)
+    assert await turn is REJECT
+
+
+async def test_unrecognised_request_still_obeys_a_denial(world: World) -> None:
+    world.org = org(deny="Exec(rm)")
+    assert await world.during(lambda p: p.permission("???", "rm -rf x")) is REJECT
+    assert world.approvals.recent() == []
+
+
+@pytest.mark.parametrize(
+    ("allow", "rule", "raw_input"),
+    [
+        ("Read(/data)", "Read(/data)", {"file_path": "/data/a"}),
+        ("Write(/data)", "Write(/data)", {"file_path": "/data/a"}),
+        ("Fetch(domain:a.com)", "Fetch(domain:a.com)", {"url": "https://a.com/x"}),
+        ("mcp__jira__*", "mcp__jira__get", {}),
+    ],
+)
+async def test_target_comes_from_the_tool_call(
+    world: World, allow: str, rule: str, raw_input: dict[str, str]
+) -> None:
+    world.agents.add_rule("ana", "allow", allow)
+
+    async def action(provider: FakeProvider) -> PermissionDecision:
+        await provider.tool_call("t1", "x", **raw_input)
+        return await provider.permission(rule, None, "t1")
+
+    assert await world.during(action) is ALLOW
+    assert await world.during(lambda p: p.permission(rule, None, "t1", **raw_input)) is ALLOW
+
+
+async def test_tool_calls_are_forgotten_between_turns(world: World) -> None:
+    world.agents.add_rule("ana", "allow", "Read(/data)")
+    await world.during(lambda p: p.tool_call("t1", "x", file_path="/data/a"))
+    turn = world.begin(lambda p: p.permission("Read(/data)", None, "t1"))
+    [row] = await world.pending()
+    world.approvals.decide([row.id], approve=False)
+    assert await turn is REJECT
+
+
+async def test_a_denial_added_while_waiting_wins(world: World) -> None:
+    turn = world.begin(lambda p: p.permission("Exec(touch)", "touch a"))
+    [row] = await world.pending()
+    world.org = org(deny="Exec(touch)")
+    world.approvals.decide([row.id], approve=True)
+    assert await turn is REJECT
+
+
+async def test_nothing_can_be_asked_outside_a_turn(world: World) -> None:
+    await world.turn()
+    assert await world.devin.last.permission("Exec(touch)", "touch a") is REJECT
+    assert world.approvals.recent() == []
+
+
+# --- files -------------------------------------------------------------------------------
+
+
+async def test_read_in_the_workspace(world: World) -> None:
+    text = "um\r\ndois\x0cx\ntrês\nquatro"
+    (world.ws / "a.txt").write_bytes(text.encode() + b"\xff")
+    path = str(world.ws / "a.txt")
+
+    async def action(provider: FakeProvider) -> list[str]:
+        read = provider.handlers.read_text_file
+        return [
+            await read(path, None, None),
+            await read(path, 2, 2),
+            await read(path, None, 1),
+            await read(path, 4, None),
+            await read(path, 9, 3),
+            await read("a.txt", 1, 1),
+        ]
+
+    assert await world.during(action) == [
+        text + "\ufffd",
+        "dois\x0cx\ntrês\n",
+        "um\r\n",
+        "quatro\ufffd",
+        "",
+        "um\r\n",
+    ]
+    events = world.payloads("fs.read")
+    assert events[0] == {"path": path, "allowed": True}
+    assert "dois" not in str(events)
+
+
+@pytest.mark.parametrize("name", ["missing", ".", "bad\x00name"])
+async def test_unreadable_paths(world: World, name: str) -> None:
+    result = await world.during(lambda p: p.handlers.read_text_file(name, None, None))
+    assert isinstance(result, FsDenied)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX FIFO")
+async def test_a_fifo_does_not_block_the_app(world: World) -> None:
+    os.mkfifo(world.ws / "fifo")
+    result = await world.during(lambda p: p.handlers.read_text_file("fifo", None, None))
+    assert isinstance(result, FsDenied)
+
+
+@pytest.mark.parametrize("approve", [True, False])
+@pytest.mark.parametrize("via_link", [True, False])
+async def test_read_outside_asks(world: World, approve: bool, via_link: bool) -> None:
+    secret = world.outside / "b.txt"
+    secret.write_text("fora")
+    path = secret
+    if via_link:
+        path = world.ws / "link.txt"
+        path.symlink_to(secret)
+    turn = world.begin(lambda p: p.handlers.read_text_file(str(path), None, None))
+    [row] = await world.pending()
+    assert (row.origin, row.rule) == ("acp", f"Read({secret})")
+    world.approvals.decide([row.id], approve=approve)
+    result = await turn
+    if approve:
+        assert result == "fora"
+    else:
+        assert isinstance(result, FsDenied)
+    assert world.payloads("fs.read") == [{"path": str(secret), "allowed": approve}]
+
+
+async def test_denied_name_is_denied_through_a_link(world: World) -> None:
+    (world.ws / "plain.txt").write_text("x")
+    (world.ws / "secret.txt").symlink_to(world.ws / "plain.txt")
+    (world.ws / "other").symlink_to(world.ws / "real.key")
+    (world.ws / "real.key").write_text("x")
+    world.agents.add_rule("ana", "deny", "Read(**/secret.txt)")
+    world.agents.add_rule("ana", "deny", "Read(**/*.key)")
+    for name in ("secret.txt", "other"):
+        result = await world.during(
+            lambda p, name=name: p.handlers.read_text_file(name, None, None)
+        )
+        assert isinstance(result, FsDenied)
+    assert world.approvals.recent() == []
+
+
+async def test_path_swapped_while_waiting_is_refused(world: World) -> None:
+    folder = world.outside / "d"
+    folder.mkdir()
+    (folder / "a").write_text("inocente")
+    (world.outside / "secret").mkdir()
+    (world.outside / "secret" / "a").write_text("segredo")
+    turn = world.begin(lambda p: p.handlers.read_text_file(str(folder / "a"), None, None))
+    [row] = await world.pending()
+    folder.rename(world.outside / "moved")
+    folder.symlink_to(world.outside / "secret")
+    world.approvals.decide([row.id], approve=True)
+    assert isinstance(await turn, FsDenied)
+
+
+async def test_write_in_ask_mode_waits_for_the_human(world: World) -> None:
+    path = world.ws / "sub" / "a.txt"
+    turn = world.begin(lambda p: p.handlers.write_text_file(str(path), "olá\r\n"))
+    [row] = await world.pending()
+    assert row.rule == f"Write({path})"
+    assert row.detail["content"] == "olá\r\n"  # the human sees what will be written
+    assert not path.parent.exists()
+    world.approvals.decide([row.id], approve=True)
+    await turn
+    assert path.read_bytes() == "olá\r\n".encode()
+    [event] = world.payloads("fs.write")
+    assert event == {"path": str(path), "bytes": 6, "allowed": True}
+
+
+async def test_rejected_write(world: World) -> None:
+    turn = world.begin(lambda p: p.handlers.write_text_file("a.txt", "x"))
+    [row] = await world.pending()
+    world.approvals.decide([row.id], approve=False)
+    assert isinstance(await turn, FsDenied)
+    assert not (world.ws / "a.txt").exists()
+    assert world.payloads("fs.write")[0]["allowed"] is False
+
+
+async def test_accept_edits_writes_directly_only_in_the_workspace(world: World) -> None:
+    world.agents.set_permission_mode("ana", "accept_edits")
+    await world.during(lambda p: p.handlers.write_text_file("a.txt", "x"))
+    assert (world.ws / "a.txt").read_text() == "x"
+    (world.ws / "out").symlink_to(world.outside)
+    for path in ("out/b.txt", ".git/hooks/pre-commit"):
+        turn = world.begin(
+            lambda p, path=path: p.handlers.write_text_file(str(world.ws / path), "x")
+        )
+        [row] = await world.pending()
+        world.approvals.decide([row.id], approve=False)
+        assert isinstance(await turn, FsDenied)
+    assert list(world.outside.iterdir()) == []
+
+
+async def test_impossible_write_is_reported(world: World) -> None:
+    world.agents.set_permission_mode("ana", "accept_edits")
+    (world.ws / "dir").mkdir()
+    result = await world.during(lambda p: p.handlers.write_text_file("dir", "x"))
+    assert isinstance(result, FsDenied)
+
+
+# --- events ------------------------------------------------------------------------------
+
+
+async def test_events(world: World) -> None:
+    async def action(provider: FakeProvider) -> None:
+        await provider.say("um ")
+        await provider.handlers.on_event(ProviderEvent("thought", {"text": "hmm"}))
+        await provider.tool_call("t1", "ls", command="ls")
+        await provider.tool_update("in_progress", "par")
+        await provider.tool_update("completed", f"token {GH}")
+        await provider.handlers.on_event(ProviderEvent("usage", {"n": 1}))
+        await provider.handlers.on_event(ProviderEvent("other", {"n": 1}))
+        await provider.handlers.on_event(ProviderEvent("mode", {"mode_id": "plan"}))
+        await provider.say("dois")
+
+    async with world.bus.subscribe() as sub:
+        await world.during(action)
+        live = []
+        while not sub._queue.empty():
+            live.append(await anext(sub))
+    assert [e["kind"] for e in live if e["id"] is None] == [
+        "stream.message",
+        "stream.thought",
+        "stream.tool",
+        "stream.message",
+    ]
+    assert world.payloads("agent.message") == [{"text": "um dois"}]
+    assert world.payloads("tool.call")[0]["title"] == "ls"
+    [result] = world.payloads("tool.result")
+    assert (result["status"], result["tool_call_id"]) == ("completed", "t1")
+    assert result["output"].startswith("token ")
+    assert world.payloads("mode.changed") == [{"mode_id": "plan"}]
+    stored = str([tuple(row) for row in world.db.query("SELECT * FROM events")])
+    assert GH not in stored
+    assert "hmm" not in stored
+
+
+# --- cancelling and failing --------------------------------------------------------------
+
+
+async def test_cancel_expires_what_was_waiting(world: World) -> None:
+    turn = world.begin(lambda p: p.permission("Exec(touch)", "touch a"))
+    await world.pending()
+    tool = asyncio.create_task(  # a SantoBot tool of the same agent, waiting too
+        world.approvals.request("ana", origin="tool", rule="App(x)", title="x")
+    )
+    await world.pending(2)
+    await world.runtime.cancel()
+    await turn
+    assert world.devin.last.cancels == 1
+    assert await tool is False
+    assert {row.status for row in world.approvals.recent()} == {"expired"}
+    assert world.payloads("turn.finished")[0]["stop_reason"] == "cancelled"
+    world.devin.script = say_ok
+    await world.turn()  # the provider is still usable
+    assert len(world.devin.spawned) == 1
+
+
+async def test_cancel_refuses_a_waiting_write(world: World) -> None:
+    turn = world.begin(lambda p: p.handlers.write_text_file("a.txt", "x"))
+    await world.pending()
+    await world.runtime.cancel()
+    await turn
+    assert not (world.ws / "a.txt").exists()
+
+
+async def test_cancel_when_idle(world: World) -> None:
+    await world.runtime.cancel()
+    await world.turn()
+    await world.runtime.cancel()
+    assert world.devin.last.cancels == 0
+    assert (await world.turn()).stop_reason == "end_turn"
+
+
+async def test_cancel_while_starting_never_prompts(world: World) -> None:
+    opening, go = asyncio.Event(), asyncio.Event()
+
+    async def on_open() -> None:
+        opening.set()
+        await go.wait()
+
+    world.devin.on_open = on_open
+    turn = asyncio.create_task(world.runtime.run_turn(world.task()))
+    await asyncio.wait_for(opening.wait(), 1)
+    cancel = asyncio.create_task(world.runtime.cancel())
+    await asyncio.sleep(0)
+    go.set()
+    assert (await turn).stop_reason == "cancelled"
+    await cancel
+    assert world.devin.last.prompts == []
+
+
+async def test_ignored_cancel_kills_the_provider(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runtime_module, "CANCEL_GRACE_S", 0.02)
+    world.devin.honours_cancel = False
+    world.agents.set_permission_mode("ana", "accept_edits")
+    seen: list[object] = []
+    prompted, cancelling = asyncio.Event(), asyncio.Event()
+
+    async def action(provider: FakeProvider) -> None:
+        prompted.set()
+        await cancelling.wait()
+        for attempt in (
+            provider.handlers.write_text_file("late.txt", "x"),
+            provider.permission("mcp__santobot__santo_list_agents"),
+        ):
+            try:
+                seen.append(await attempt)
+            except FsDenied as exc:
+                seen.append(exc)
+        await asyncio.Event().wait()
+
+    turn = world.begin(action)
+    await asyncio.wait_for(prompted.wait(), 1)
+    cancel = asyncio.create_task(world.runtime.cancel())
+    await asyncio.sleep(0)
+    cancelling.set()
+    await asyncio.wait_for(cancel, 1)
+    await turn
+    assert world.payloads("turn.finished")[0]["stop_reason"] == "cancelled"
+    assert world.devin.last.closed
+    assert isinstance(seen[0], FsDenied)
+    assert seen[1] is REJECT
+    assert not (world.ws / "late.txt").exists()
+
+
+async def test_other_errors_fail_the_turn(world: World) -> None:
+    async def action(provider: FakeProvider) -> None:
+        raise ValueError("boom")
+
+    with pytest.raises(ValueError, match="boom"):
+        await world.during(action)
+    assert world.kinds()[-1] == "turn.failed"
+    assert (await world.during(lambda p: p.say("de novo"))) is None
+
+
+async def test_no_turn_without_a_readable_org_policy(world: World) -> None:
+    def broken() -> OrgPolicy:
+        raise PolicyError("bad file")
+
+    world.deps.org_policy = broken
+    with pytest.raises(PolicyError):
+        await world.turn()
+    assert world.devin.spawned == []
+    assert world.kinds() == ["turn.started", "policy.error", "turn.failed"]
+
+
+async def test_org_policy_breaking_mid_turn_stops_it(world: World) -> None:
+    world.agents.set_permission_mode("ana", "accept_edits")
+
+    def broken() -> OrgPolicy:
+        raise PolicyError("bad file")
+
+    async def action(provider: FakeProvider) -> None:
+        world.deps.org_policy = broken
+        with pytest.raises(FsDenied):
+            await provider.handlers.write_text_file("a.txt", "x")
+        await asyncio.Event().wait()
+
+    with pytest.raises(PolicyError):
+        await world.during(action)
+    assert not (world.ws / "a.txt").exists()
+    assert world.devin.last.cancels == 1
+    assert "policy.error" in world.kinds()
+    assert world.kinds()[-1] == "turn.failed"
