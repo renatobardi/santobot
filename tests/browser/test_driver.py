@@ -438,6 +438,15 @@ async def test_password_field_is_not_filled(session: FakeSession) -> None:
         "Meta+c",
         "Control+x",
         "Control+w",
+        "Control+k",  # kill and yank carry text from one field into another
+        "Control+y",
+        "Meta+y",
+        "Control+z",  # undo brings text back
+        "Meta+Shift+z",
+        "Control+b",
+        "Control+i",
+        "Alt+Backspace",
+        "Alt+Enter",
         "Shift+Delete",
         "Shift+Insert",
         "Hyper+Enter",

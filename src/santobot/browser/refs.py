@@ -211,6 +211,12 @@ def _box(quad: list[float], left: float, top: float) -> dict[str, float]:
     }
 
 
+def _attributes(node: dict[str, Any]) -> dict[str, str]:
+    """A DOM node's attributes as CDP lists them, names and values in lower case."""
+    flat = node.get("attributes", [])
+    return {name.lower(): value.lower() for name, value in zip(flat[::2], flat[1::2], strict=True)}
+
+
 async def _detach(sessions: list[Any]) -> None:
     for session in sessions:
         with contextlib.suppress(Exception):  # the frame is gone, and its session with it
@@ -504,17 +510,21 @@ class References:
             await _detach(sessions)
         return outside, revealed
 
+    def _note(self, loader: str, node: dict[str, Any]) -> bool:
+        """Whether the DOM node is a password field, remembering it if it is one now."""
+        if node.get("nodeName", "").upper() != "INPUT":
+            return False
+        secret = (loader, node["backendNodeId"])
+        attributes = _attributes(node)
+        hints = set(attributes.get("autocomplete", "").split())
+        if attributes.get("type") == "password" or _AUTOCOMPLETE & hints:
+            self._secrets.add(secret)
+        return secret in self._secrets
+
     async def _shows_secret(self, cdp: Any, frame: str, loader: str, node: dict[str, Any]) -> bool:
         """Note a password field, and tell whether what it holds is on the screen."""
-        flat = node.get("attributes", [])
-        attributes = {
-            name.lower(): value.lower() for name, value in zip(flat[::2], flat[1::2], strict=True)
-        }
-        secret = (loader, node["backendNodeId"])
-        is_password = attributes.get("type") == "password"
-        if is_password or _AUTOCOMPLETE & set(attributes.get("autocomplete", "").split()):
-            self._secrets.add(secret)
-        if is_password or secret not in self._secrets:
+        is_password = _attributes(node).get("type") == "password"
+        if not self._note(loader, node) or is_password:
             return False
         world = await _world(cdp, frame)
         target = _Target(cdp, frame, loader, node["backendNodeId"], "", "")
@@ -541,8 +551,11 @@ class References:
             return True
         return await self._call(target, found, _IS_SECRET) is True
 
-    async def require_focus_in_scope(self, context: Any, page: Any, cdp: Any) -> None:
-        """Keys go to whatever has the focus: refuse if that is in a frame outside the scope."""
+    async def focus_takes_secret(self, context: Any, page: Any, cdp: Any) -> bool:
+        """Whether the focus, where keys go, is on a password field.
+
+        Raises if it is in a frame outside the scope.
+        """
         frames = await _frames(cdp)
         sessions: list[Any] = []
         frame = next(iter(frames))
@@ -550,7 +563,7 @@ class References:
             while True:
                 node = await self._focused(frames[frame][0], frame)
                 if node.get("nodeName", "").upper() not in _FRAME_OWNERS or "frameId" not in node:
-                    return
+                    return self._note(frames[frame][1]["loaderId"], node)
                 frame = node["frameId"]
                 if frame not in frames:
                     frames |= await self._remote_frames(context, page, sessions)

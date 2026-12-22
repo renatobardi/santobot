@@ -1126,3 +1126,37 @@ async def test_a_hidden_password_and_a_new_page_do_not_stop_pictures(
     await session.click("#eye")
     await session.click("#eye")  # hidden again: dots only
     assert (await session.screenshot()).png
+
+
+# --- keys on a password field --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["/eye", "/eyeframe", "/autocomplete"])
+async def test_only_leaving_keys_are_pressed_in_a_password_field(
+    site: Site, session: BrowserSession, path: str
+) -> None:
+    await session.goto(site.ok(path))
+    assert session._page is not None
+    frame = session._page.frames[-1]
+    if path != "/autocomplete":
+        await session.accessibility_tree()
+        await frame.locator("#eye").click()  # revealed: still a password field
+    field = frame.locator("input").first
+    for key in ("Backspace", "Delete", "Control+a", "ArrowLeft", "Home", "Control+Backspace"):
+        await field.focus()
+        with pytest.raises(BrowserError, match=_PASSWORD):
+            await session.press_key(key)
+    assert await field.input_value() == "hunter2"
+    for key in ("Escape", "Enter", "Tab", "Shift+Tab"):
+        await field.focus()
+        await session.press_key(key)
+
+
+async def test_other_fields_still_take_the_editing_keys(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/login"))
+    await session.type("#user", "ada")  # leaves it focused, its text selected or not
+    await session.press_key("Control+a")
+    await session.press_key("Meta+a")
+    await session.press_key("Backspace")

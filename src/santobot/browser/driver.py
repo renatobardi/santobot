@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
-from santobot.browser.refs import OUTSIDE, References, RefError
+from santobot.browser.refs import OUTSIDE, TYPED_BY_PERSON, References, RefError
 from santobot.paths import ensure_private_dir
 
 _MAX_TEXT = 20_000
@@ -44,8 +44,12 @@ _KEYS = frozenset(
         *("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"),
     )
 )
-_MODIFIERS = frozenset(("Alt", "Control", "Meta", "Shift"))
-_SHORTCUTS = frozenset("abiksyz")  # with Control or Meta; nothing that reaches the clipboard
+# No Alt: with Backspace or Enter it undoes and submits, with arrows it walks the history.
+_MODIFIERS = frozenset(("Control", "Meta", "Shift"))
+# With Control or Meta: select all and save. Others carry text (the clipboard; Control+K and
+# Control+Y cut and paste on macOS), bring it back (undo) or change it (bold, italic).
+_SHORTCUTS = frozenset("as")
+_LEAVING = frozenset(("Tab", "Shift+Tab", "Enter", "Escape"))  # all a password field gets
 # What makes a Playwright selector step into a frame: the engine behind ``frame_locator`` (and
 # ``any-frame``), and the references of an aria snapshot. Refusing by the answer, once resolved,
 # would still tell whether something matched in there.
@@ -266,7 +270,9 @@ class BrowserSession:
 
         async def act(page: Any) -> None:
             context = self._browser_context()
-            await _bounded(self._refs.require_focus_in_scope(context, page, self._cdp))
+            secret = await _bounded(self._refs.focus_takes_secret(context, page, self._cdp))
+            if secret and key not in _LEAVING:
+                raise BrowserError(f"{TYPED_BY_PERSON}: only {', '.join(sorted(_LEAVING))} there")
             await _bounded(page.keyboard.press(key))
 
         return await self._locked(act)
