@@ -624,7 +624,15 @@ class Scheduler:
     def _skip(
         self, routine: Routine, cause: dict[str, Any] | None, reason: str | None = None
     ) -> bool:
-        """Record that it did not fire; always False, for ``_fire`` to return."""
+        """Record that it did not fire; always False, for ``_fire`` to return.
+
+        What events fire is recorded once until it fires again: nothing limits how often
+        they happen.
+        """
+        if routine.schedule_kind in EVENT_KINDS:
+            last = self._store.runs(routine.id, limit=1)
+            if last and last[0].status == "missed":
+                return False
         self._store.add_run(routine.id, "missed")
         why = {"reason": reason} if reason else {}
         self._record("routine.skipped", routine, {**(cause or {}), **why})

@@ -1357,3 +1357,16 @@ async def test_a_turn_the_clock_fired_may_run(rig: Rig) -> None:
     await fire_timed(rig)
     assert rig.messaging.may_run(rig.enqueued[0]) is None
     assert rig.audit.list(kind="routine.blocked") == []
+
+
+# --- one record per busy stretch ----------------------------------------------
+
+
+async def test_a_busy_listener_is_recorded_once_per_stretch(rig: Rig, obra: int) -> None:
+    routine = listener(rig, obra)
+    for _ in range(2):
+        for text in ("um", "dois", "três", "quatro"):
+            rig.messaging.post(obra, "user", text)
+        rig.finish()
+    assert rig.statuses(routine) == ["done", "missed", "done", "missed"]
+    assert rig.kinds().count("routine.skipped") == 2
