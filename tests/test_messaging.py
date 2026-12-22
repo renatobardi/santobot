@@ -22,6 +22,7 @@ from santobot.messaging import (
     MessagingError,
     register_messaging_tools,
 )
+from santobot.permissions.modes import PermissionMode
 from santobot.permissions.policy import OrgPolicy
 from santobot.runtime import AgentRuntime, RuntimeDeps
 from santobot.supervisor import Supervisor
@@ -551,6 +552,160 @@ def test_a_full_agent_needs_no_matching_rules(box: Box) -> None:
     box.agents.set_permission_mode("ana", "full")
     box.agents.add_rule("bob", "allow", "Exec(deploy)")
     box.messaging.send("ana", "bob", "vai")
+
+
+# --- restrictions, effective mode and workspaces -------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["ask", "full", "full_sandbox"])
+@pytest.mark.parametrize("effect", ["deny", "ask"])
+def test_a_wake_cannot_shed_the_senders_restrictions(box: Box, mode: str, effect: str) -> None:
+    box.agents.set_permission_mode("ana", mode)
+    box.agents.set_permission_mode("bob", mode)
+    box.agents.add_rule("ana", effect, "Exec(deploy)")
+    _assert_cannot_wake(box, "regras deny/ask")
+
+
+def test_a_deny_is_not_covered_by_an_ask(box: Box) -> None:
+    box.agents.add_rule("ana", "deny", "Exec(deploy)")
+    box.agents.add_rule("bob", "ask", "Exec(deploy)")
+    _assert_cannot_wake(box, "regras deny/ask")
+
+
+@pytest.mark.parametrize(
+    ("mine", "effect", "theirs"),
+    [
+        ("Exec(deploy)", "deny", "Exec( deploy )"),
+        ("Mcp(mcp__x__y)", "deny", "mcp__x__y"),
+        ("Exec(deploy)", "ask", "Exec(deploy)"),
+    ],
+)
+def test_a_target_with_the_same_restrictions_may_be_woken(
+    box: Box, mine: str, effect: str, theirs: str
+) -> None:
+    box.agents.add_rule("ana", effect, mine)
+    box.agents.add_rule("bob", "deny", theirs)
+    box.messaging.send("ana", "bob", "vai")
+
+
+def _move(box: Box, agent_id: str, directory: Path) -> None:
+    directory.mkdir(exist_ok=True)
+    box.db.execute(
+        "UPDATE agents SET workspace = ? WHERE id = ?", (str(directory.resolve()), agent_id)
+    )
+
+
+def test_a_relative_restriction_means_another_thing_elsewhere(box: Box) -> None:
+    for name in ("ana", "bob"):
+        box.agents.add_rule(name, "deny", "Read(secrets/**)")
+    _assert_cannot_wake(box, "regras deny/ask")
+
+
+def test_a_relative_restriction_counts_in_a_shared_workspace(box: Box, tmp_path: Path) -> None:
+    for name in ("ana", "bob"):
+        _move(box, name, tmp_path / "projeto")
+        box.agents.add_rule(name, "deny", "Read(secrets/**)")
+    box.messaging.send("ana", "bob", "vai")
+
+
+def test_an_anywhere_restriction_counts_across_workspaces(box: Box) -> None:
+    for name in ("ana", "bob"):
+        box.agents.add_rule(name, "deny", "Read(**/.env)")
+    box.messaging.send("ana", "bob", "vai")
+
+
+def _effective(box: Box, **modes: str) -> None:
+    """Rebuild the service with modes in force that differ from the stored ones."""
+    box.messaging = Messaging(
+        db=box.db,
+        agents=box.agents,
+        audit=box.audit,
+        enqueue=box.enqueue,
+        effective_mode=lambda agent_id: PermissionMode(
+            modes.get(agent_id, box.agents.get(agent_id).permission_mode)
+        ),
+    )
+
+
+def test_a_downgraded_sender_is_judged_by_the_mode_in_force(box: Box) -> None:
+    box.agents.set_permission_mode("ana", "full")
+    box.agents.set_permission_mode("bob", "full")
+    _effective(box, ana="ask")
+    _assert_cannot_wake(box, "modo full")
+
+
+def test_a_downgraded_target_is_judged_by_the_mode_in_force(box: Box) -> None:
+    box.agents.set_permission_mode("bob", "full")
+    _effective(box, bob="ask")
+    box.messaging.send("ana", "bob", "vai")
+    assert box.messaging.may_run(box.sent[-1]) is None
+
+
+def test_may_run_uses_the_mode_in_force(box: Box) -> None:
+    box.agents.set_permission_mode("ana", "full")
+    box.agents.set_permission_mode("bob", "full")
+    box.messaging.send("ana", "bob", "vai")
+    _effective(box, ana="ask")
+    reason = box.messaging.may_run(box.sent[-1])
+    assert reason is not None and "modo full" in reason
+
+
+@pytest.mark.parametrize("sender", ["ask", "full_sandbox"])
+def test_a_target_over_an_unreadable_workspace_is_more_privileged(
+    box: Box, tmp_path: Path, sender: str
+) -> None:
+    box.agents.set_permission_mode("ana", sender)
+    box.agents.set_permission_mode("bob", sender)
+    _move(box, "bob", tmp_path / "projeto")
+    _assert_cannot_wake(box, "workspace")
+
+
+def test_editing_another_workspace_is_more_privileged(box: Box, tmp_path: Path) -> None:
+    for name in ("ana", "bob"):
+        box.agents.set_permission_mode(name, "accept_edits")
+        box.agents.set_categories(name, [])
+    _move(box, "bob", tmp_path / "projeto")
+    _assert_cannot_wake(box, "workspace")
+
+
+def test_a_relative_allow_rule_is_not_the_same_elsewhere(box: Box) -> None:
+    for name in ("ana", "bob"):
+        box.agents.add_rule(name, "allow", "Read(docs/**)")
+    _assert_cannot_wake(box, "workspace")
+
+
+def test_a_scratch_folder_replaced_by_a_link_is_not_scratch(box: Box, tmp_path: Path) -> None:
+    scratch = box.agents.get("bob").workspace
+    (tmp_path / "projeto").mkdir()
+    scratch.rmdir()
+    scratch.symlink_to(tmp_path / "projeto")
+    _assert_cannot_wake(box, "workspace")
+
+
+def test_a_shared_workspace_grants_are_the_same(box: Box, tmp_path: Path) -> None:
+    for name in ("ana", "bob"):
+        _move(box, name, tmp_path / "projeto")
+    box.messaging.send("ana", "bob", "vai")
+
+
+def test_a_target_holding_nothing_of_its_workspace_may_be_woken(box: Box, tmp_path: Path) -> None:
+    box.agents.set_categories("bob", ["santo_read"])
+    _move(box, "bob", tmp_path / "projeto")
+    box.messaging.send("ana", "bob", "vai")
+
+
+def test_an_unrestricted_full_sender_reaches_any_workspace(box: Box, tmp_path: Path) -> None:
+    box.agents.set_permission_mode("ana", "full")
+    _move(box, "bob", tmp_path / "projeto")
+    box.messaging.send("ana", "bob", "vai")
+
+
+def test_a_restricted_full_sender_does_not_reach_other_workspaces(box: Box, tmp_path: Path) -> None:
+    box.agents.set_permission_mode("ana", "full")
+    for name in ("ana", "bob"):
+        box.agents.add_rule(name, "deny", "Exec(deploy)")
+    _move(box, "bob", tmp_path / "projeto")
+    _assert_cannot_wake(box, "workspace")
 
 
 # --- re-check at claim time ----------------------------------------------------------

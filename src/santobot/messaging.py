@@ -2,7 +2,8 @@
 
 An agent waking another is limited in depth, in number per turn and in total per request, so
 that agents cannot keep each other busy forever while the human is away. It never wakes an agent
-allowed to do more than itself, and a sandboxed agent wakes only sandboxed ones.
+allowed to do more than itself or held back by less, and a sandboxed agent wakes only sandboxed
+ones.
 """
 
 from __future__ import annotations
@@ -10,15 +11,19 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
-from santobot.agents import AgentStore
+from santobot.agents import Agent, AgentStore
 from santobot.audit import Audit
 from santobot.db import Database
+from santobot.permissions.modes import PermissionMode
+from santobot.permissions.rules import Rule, RuleKind, RuleSyntaxError, parse_rule
 from santobot.redact import redact
 from santobot.taskqueue import Task
 from santobot.timeutil import to_iso, utcnow
@@ -31,6 +36,8 @@ _MAX_BODY = 8000
 _MAX_TITLE = 200
 _CHANNEL_NAME = re.compile(r"[a-z0-9-]{1,40}")
 _HUMAN = "user"
+# Categories that release something of the agent's own workspace.
+_WORKSPACE_CATEGORIES = frozenset({"workspace_read", "shell_read", "build_test"})
 # How much each permission mode releases without asking; higher releases more.
 _MODE_RANK = {"ask": 0, "accept_edits": 1, "smart": 2, "full_sandbox": 3, "full": 4}
 _TOO_DEEP = "limite de encadeamento entre agentes atingido"
@@ -98,6 +105,20 @@ class Delegation:
     created_at: str
 
 
+def _parsed(rule: str) -> Rule | None:
+    try:
+        return parse_rule(rule)
+    except RuleSyntaxError:
+        return None
+
+
+def _relative(rule: Rule | None) -> bool:
+    """Whether what the rule covers depends on the workspace of whoever holds it."""
+    if rule is None or rule.kind not in (RuleKind.READ, RuleKind.WRITE):
+        return False
+    return not Path(os.path.expanduser(rule.pattern)).is_absolute()
+
+
 def _text(value: str, what: str, limit: int = _MAX_BODY) -> str:
     if not value.strip():
         raise MessagingError(f"{what} em branco")
@@ -116,6 +137,7 @@ class Messaging:
         enqueue: Callable[..., Task],
         cancel_work_item: Callable[[int, str], Awaitable[None]] | None = None,
         now: Callable[[], datetime] = utcnow,
+        effective_mode: Callable[[str], PermissionMode] | None = None,
     ) -> None:
         self._db = db
         self._agents = agents
@@ -124,6 +146,7 @@ class Messaging:
         self._cancel_work_item = cancel_work_item
         self._cancelling: set[asyncio.Future[None]] = set()
         self._now = now
+        self._effective_mode = effective_mode
 
     # --- direct messages -----------------------------------------------------------------
 
@@ -420,7 +443,7 @@ class Messaging:
             return f"o agente {sender_id if sender is None else target_id} não existe mais"
         if sender_id == target_id:
             return None
-        mine, theirs = sender.permission_mode, target.permission_mode
+        mine, theirs = self._mode(sender), self._mode(target)
         if _MODE_RANK[theirs] > _MODE_RANK[mine]:
             if theirs in ("full", "full_sandbox"):
                 return (
@@ -428,13 +451,55 @@ class Messaging:
                     "ou do usuário"
                 )
             return f"{target_id} está em um modo de permissão mais amplo que o de {sender_id}"
-        if mine == "full":  # it already does anything without asking
+        same_workspace = sender.workspace.resolve() == target.workspace.resolve()
+        restrictions = self._restrictions(sender_id)
+        held = self._restrictions(target_id)
+        for effect, rule in restrictions:
+            covered = ("deny", rule) in held or (effect == "ask" and ("ask", rule) in held)
+            parsed = _parsed(rule)
+            # A leading "**/" also holds outside the workspace, so it means the same in any.
+            anywhere = parsed is not None and parsed.pattern.startswith("**/")
+            if not covered or (_relative(parsed) and not anywhere and not same_workspace):
+                return f"{target_id} não tem todas as regras deny/ask de {sender_id}"
+        if mine == "full" and not restrictions:  # it already does anything without asking
+            return None
+        if not same_workspace and self._holds_workspace(target, theirs):
+            return f"{target_id} tem acesso a um workspace que {sender_id} não pode acessar"
+        if mine == "full":
             return None
         if mine == "full_sandbox" and theirs != "full_sandbox":
             return f"{sender_id} está em sandbox e só pode acionar agentes também em sandbox"
         if self._grants(target_id) - self._grants(sender_id):
             return f"{target_id} tem permissões que {sender_id} não tem (categorias ou regras)"
         return None
+
+    def _mode(self, agent: Agent) -> str:
+        """The mode in force, which policy may have lowered below the stored one."""
+        if self._effective_mode is None:
+            return agent.permission_mode
+        return self._effective_mode(agent.id)
+
+    def _restrictions(self, agent_id: str) -> set[tuple[str, str]]:
+        """The agent's deny and ask rules, canonical so that spelling does not matter."""
+        found = set()
+        for stored in self._agents.rules(agent_id):
+            if stored.effect != "allow":
+                parsed = _parsed(stored.rule)
+                found.add((stored.effect, stored.rule if parsed is None else parsed.text))
+        return found
+
+    def _holds_workspace(self, agent: Agent, mode: str) -> bool:
+        """Whether the agent may use its workspace in ways that someone outside it may not."""
+        allowed = (r.rule for r in self._agents.rules(agent.id) if r.effect == "allow")
+        if any(_relative(_parsed(rule)) for rule in allowed):
+            return True
+        # The scratch folder SantoBot made for it holds only its own work, not the user's.
+        # The expected path is not resolved: a link planted there does not count.
+        if agent.workspace.resolve() == self._agents.home / "agents" / agent.id / "workspace":
+            return False
+        return _MODE_RANK[mode] >= _MODE_RANK["accept_edits"] or bool(
+            self._agents.categories(agent.id) & _WORKSPACE_CATEGORIES
+        )
 
     def _grants(self, agent_id: str) -> set[tuple[str, str]]:
         """What the agent has pre-approved: its categories and allow rules."""
