@@ -253,6 +253,7 @@ class Messaging:
             if task.source.startswith("agent:"):
                 sender = task.source.removeprefix("agent:")
             elif task.source.startswith("routine:"):  # fired by the clock, or by someone
+                blocked = "routine.blocked"  # tells the scheduler that this was no failure
                 sender = (self._wake_event(task.id) or {}).get("by")
             elif task.source.startswith("channel:"):
                 wake = self._wake_event(task.id)
@@ -276,6 +277,17 @@ class Messaging:
     def on_post(self, listener: Callable[[Channel, list[str], str, str], None]) -> None:
         """Called with the channel, its members, the author and the body of every message."""
         self._post_listeners.append(listener)
+
+    def refuse_routine_wake(self, sender: str, target: str) -> str | None:
+        """Why a chain that ``sender`` started may not go on in ``target``, or None.
+
+        The permission rule alone: the sender's turn that posted is usually over by now.
+        """
+        if reason := self._escalation(sender, target):
+            self._audit.record(
+                "routine.blocked", agent_id=sender, payload={"to": target, "reason": reason}
+            )
+        return reason
 
     def authorize_routine_wake(self, author: str, agent_id: str) -> dict[str, int]:
         """May ``author`` fire a routine of ``agent_id``? The rule and limits of a message."""

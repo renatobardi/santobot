@@ -98,6 +98,7 @@ class Rig:
             "now": self.clock,
         }
         options["authorize_wake"] = self.messaging.authorize_routine_wake
+        options["check_wake"] = self.messaging.refuse_routine_wake
         return Scheduler(**{**options, **kwargs})
 
     def enqueue(
@@ -1299,3 +1300,53 @@ async def test_a_paused_agent_fires_no_routine(rig: Rig, obra: int, kind: str, r
     assert event.payload["reason"] == "o agente está pausado"
     assert rig.store.get(routine.id).last_run_at is None
     assert rig.audit.list(kind="routine.blocked") == []
+
+
+# --- the wake rule along a chain ----------------------------------------------
+
+
+@pytest.mark.parametrize("follower_runner", ["queue", "print"])
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_a_follower_is_authorised_again_before_it_fires(
+    rig: Rig, obra: int, follower_runner: str, allowed: bool
+) -> None:
+    follower = after(rig, listener(rig, obra), runner=follower_runner)
+    start_turn(rig, "bob")
+    rig.messaging.post(obra, "bob", "oi")
+    source = rig.queue.claim_next("ana")
+    assert source is not None
+    if not allowed:  # changed while the source was running
+        rig.agents.set_permission_mode("ana", PermissionMode.FULL)
+    rig.scheduler.handle_task_finished(rig.queue.finish(source.id, status="done"))
+    assert rig.statuses(follower) == (
+        [f"{'queued' if follower_runner == 'queue' else 'running'}"] if allowed else []
+    )
+    blocked = rig.audit.list(kind="routine.blocked")
+    assert [e.agent_id for e in blocked] == ([] if allowed else ["bob"])
+    await rig.scheduler.stop()
+
+
+async def test_a_print_follower_of_a_print_run_is_authorised_again(rig: Rig, obra: int) -> None:
+    follower = after(rig, listener(rig, obra, runner="print"), runner="print")
+    start_turn(rig, "bob")
+    rig.messaging.post(obra, "bob", "oi")
+    await until(lambda: rig.printer.pending)
+    rig.agents.set_permission_mode("ana", PermissionMode.FULL)
+    rig.printer.pending[0].set_result("ok")
+    await until(lambda: rig.audit.list(kind="routine.blocked"))
+    assert rig.statuses(follower) == [] and len(rig.printer.calls) == 1
+
+
+async def test_a_turn_the_wake_rule_refused_is_no_failure_to_follow(rig: Rig, obra: int) -> None:
+    follower = after(rig, listener(rig, obra), "failed")
+    start_turn(rig, "bob")
+    rig.messaging.post(obra, "bob", "oi")
+    source = rig.queue.claim_next("ana")
+    assert source is not None
+    rig.agents.set_permission_mode("ana", PermissionMode.FULL)
+    reason = rig.messaging.may_run(source)
+    assert reason is not None
+    # Lowered again before the end is heard of: only the refusal itself holds the follower.
+    rig.agents.set_permission_mode("ana", PermissionMode.ASK)
+    rig.scheduler.handle_task_finished(rig.queue.finish(source.id, status="failed", error=reason))
+    assert rig.statuses(follower) == []

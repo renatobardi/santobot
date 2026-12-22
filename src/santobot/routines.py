@@ -400,6 +400,7 @@ class Scheduler:
         enqueue: Callable[..., Task],
         print_runner: PrintRunner,
         authorize_wake: Callable[[str, str], dict[str, int]],
+        check_wake: Callable[[str, str], str | None],
         now: Callable[[], datetime] = utcnow,
         tick_s: float = 15.0,
     ) -> None:
@@ -409,6 +410,7 @@ class Scheduler:
         self._enqueue = enqueue
         self._print_runner = print_runner
         self._authorize_wake = authorize_wake
+        self._check_wake = check_wake
         self._now = now
         self._tick_s = tick_s
         self._stopping = asyncio.Event()
@@ -525,7 +527,10 @@ class Scheduler:
             run_id, routine_id = found
             routine = self._store.get(routine_id)
             self._close_queued(routine, run_id, task.status, task.result, task.error)
-            if task.status != "cancelled":  # stopping an agent must not give it more work
+            # Stopping an agent must not give it more work, and a turn that the wake rule
+            # refused never ran: it is not a failure that others may follow.
+            refused = self._audit.list(kind="routine.blocked", task_id=task.id)
+            if task.status != "cancelled" and not refused:
                 self._follow(routine, run_id)
 
     def _follow(self, source: Routine, run_id: int) -> None:
@@ -540,7 +545,11 @@ class Scheduler:
             (run.output or "")[:_MAX_CONTEXT],
         )
         wake = json.loads(run.origin) if run.origin else {}
-        for routine in self._store.followers(source, "done" if done else "failed"):
+        followers = self._store.followers(source, "done" if done else "failed")
+        # Permissions may have changed since another agent started this chain.
+        if followers and "by" in wake and self._check_wake(wake["by"], source.agent_id):
+            return
+        for routine in followers:
             if run.chain >= MAX_CHAIN:
                 reason = f"limite de {MAX_CHAIN} disparos seguidos entre rotinas atingido"
                 self._record("routine.chain_limit", routine, {"after": source.id, "reason": reason})
