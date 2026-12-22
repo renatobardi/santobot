@@ -27,6 +27,8 @@ def create_app(core: Core, *, keys: Keys, port: int) -> FastAPI:
     # On Windows the registry may map these to text/plain, which `nosniff` then blocks.
     mimetypes.add_type("text/javascript", ".js")
     mimetypes.add_type("text/css", ".css")
+    mimetypes.add_type("font/woff2", ".woff2")  # Windows takes these from its registry
+    mimetypes.add_type("image/svg+xml", ".svg")
 
     app = FastAPI(
         docs_url=None,
