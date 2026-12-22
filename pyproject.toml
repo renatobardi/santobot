@@ -1,0 +1,72 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "santobot"
+version = "0.1.0"
+description = "Local agent workspace in Python, orchestrating the Devin CLI (clean-room)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "jinja2>=3.1",
+    "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+browser = ["playwright>=1.45"]
+computer = [
+    "mss>=9.0",
+    "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices>=10.0; sys_platform == 'darwin'",
+    "pywinauto>=0.6.8; sys_platform == 'win32'",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "pip-licenses>=5.0",
+]
+
+[project.scripts]
+santobot = "santobot.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/santobot"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "live: talks to the real Devin CLI (spends model quota); opt in with SANTOBOT_LIVE=1",
+    "browser: drives the locally installed Chrome/Edge through Playwright",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC", "SIM", "RUF"]
+ignore = [
+    "S101", # assert is the pytest idiom
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106", "S108", "S603", "S607"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["src/santobot"]
+mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["playwright.*", "mss.*", "Quartz.*", "AppKit.*", "ApplicationServices.*", "pywinauto.*"]
+ignore_missing_imports = true
