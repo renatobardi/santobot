@@ -13,6 +13,7 @@ from pathlib import Path
 import uvicorn
 from fastapi import FastAPI
 
+from santobot import credential
 from santobot.core import build_core
 from santobot.runtime import ProviderFactory
 from santobot.web.app import create_app
@@ -82,11 +83,13 @@ async def serve(
         )
         try:
             keys = Keys()
-            for secret in (keys.launch, keys.session, keys.csrf):
+            for secret in (keys.launch, keys.session, keys.csrf, keys.cli):
                 core.audit.add_secret(secret)
             running = Running(f"http://127.0.0.1:{port}/?token={keys.launch}", keys.launch, port)
 
             def started() -> None:
+                url = f"http://127.0.0.1:{port}"
+                credential.write(home, url=url, token=keys.cli)
                 if ready is not None:
                     ready(running)
                 if open_browser:
@@ -101,5 +104,7 @@ async def serve(
                 server.should_exit = True
                 await serving
                 raise
+            finally:
+                credential.remove(home, keys.cli)
         finally:
             await core.stop()

@@ -23,6 +23,7 @@ from santobot.web.server import WebServer
 LAUNCH = "launch-token-for-tests-0123456789"
 SESSION = "session-secret-for-tests-0123456789"
 CSRF = "csrf-token-for-tests-0123456789"
+CLI = "cli-token-for-tests-0123456789"
 COOKIE = "santobot_session"
 Form = Mapping[str, str | int | list[str] | list[int]]
 
@@ -110,7 +111,7 @@ async def running_site(home: Path, env: Mapping[str, str] | None = None) -> Asyn
         env=env or {},
     )
     await core.start()
-    app = create_app(core, keys=Keys(LAUNCH, SESSION, CSRF), port=port)
+    app = create_app(core, keys=Keys(LAUNCH, SESSION, CSRF, CLI), port=port)
     started = asyncio.Event()
     server = WebServer(app, on_started=started.set)
     serving = asyncio.create_task(server.serve(sockets=[sock]))

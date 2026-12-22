@@ -499,6 +499,11 @@ class Scheduler:
                 raise TooSoon(math.ceil(WEBHOOK_INTERVAL_S - since))
         return self._fire_on_event(routine, "webhook", _untrusted("de um webhook", body))
 
+    def fire_by_hand(self, routine_id: int) -> bool:
+        """The person asked for it now; False if nothing new was started."""
+        routine = self._store.get(routine_id)
+        return routine.enabled and self._fire_on_event(routine, "cli", "")
+
     def handle_channel_post(
         self, channel: Channel, members: builtins.list[str], author: str, body: str
     ) -> None:

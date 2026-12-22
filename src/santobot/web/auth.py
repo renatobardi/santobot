@@ -3,7 +3,8 @@
 Other sites open in the user's browser, other programs on the machine and the browser that an
 agent drives can all reach 127.0.0.1. Only the first browser to open the link printed in the
 terminal gets in, and only our own pages may read or change anything. The MCP bridge has its own
-tokens, valid under ``/bridge/`` and nowhere else. A webhook (``POST /hooks/<id>``) needs no
+tokens, valid under ``/bridge/`` and nowhere else; so does the CLI, under ``/api/v1/``, where no
+session counts. A webhook (``POST /hooks/<id>``) needs no
 session: its route checks the routine's own token, and no web page may call it.
 
 The session cookie proves little: browsers send it to every port of this machine, so a server
@@ -59,6 +60,7 @@ class Keys:
     launch: str = field(default_factory=_secret)  # in the printed link; works once
     session: str = field(default_factory=_secret)  # in the cookie
     csrf: str = field(default_factory=_secret)  # in app.js's storage, sent as a header
+    cli: str = field(default_factory=_secret)  # in the credential file, for the CLI
 
 
 class _TooLarge(Exception):
@@ -139,6 +141,13 @@ class Guard:
             if agent_id is None:
                 return _plain("Não autorizado.", 401)
             request.state.agent_id = agent_id
+            return None
+        if path.startswith("/api/v1/"):
+            # A script sends no Origin: whatever does is a web page, and none may come here.
+            if "origin" in headers:
+                return _plain("Origem não permitida.", 403)
+            if not _same(_bearer(headers), self._keys.cli):
+                return _plain("Não autorizado.", 401)
             return None
 
         has_session = any(
