@@ -100,7 +100,8 @@
       <label class="print-only">Tempo limite <span class="hint">em segundos</span>
         <input name="timeout_s" type="number" min="1" max="86400" value="{{ form.timeout_s }}" required>
       </label>
-      <label class="check wide print-only">
+      <p class="hint wide print-only event-only">Disparada por acontecimento, a execução avulsa é sempre somente leitura.</p>
+      <label class="check wide print-only read-only">
         <input type="checkbox" name="read_only" value="on"{% if form.read_only %} checked{% endif %}>
         <span>Somente leitura<span class="hint">A execução avulsa não tem como pedir aprovação: sem esta opção, ela pode editar a pasta de trabalho por conta própria.</span></span>
       </label>

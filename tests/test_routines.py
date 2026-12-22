@@ -1203,3 +1203,40 @@ def test_a_channel_routine_needs_a_channel_of_its_agent(rig: Rig, expr: str) -> 
     with pytest.raises(ScheduleError, match="canal de que o agente participa"):
         rig.routine("channel", expr)
     assert rig.store.list() == []
+
+
+# --- content from outside never drives unapproved edits ----------------------
+
+
+@pytest.mark.parametrize("kind", ["webhook", "after", "channel"])
+def test_an_event_print_routine_cannot_be_allowed_to_edit(rig: Rig, obra: int, kind: str) -> None:
+    expr = str(obra) if kind == "channel" else ""
+    with pytest.raises(ScheduleError, match="sempre somente leitura"):
+        rig.routine(kind, expr, event_filter="any", runner="print", read_only=False)
+    assert rig.store.list() == []
+    assert rig.routine(kind, expr, event_filter="any", runner="print").read_only
+    # The queue asks for approval according to the agent's mode: it stays allowed.
+    assert rig.routine(kind, expr, event_filter="any", runner="queue").runner == "queue"
+
+
+@pytest.mark.parametrize("kind", ["webhook", "after", "channel"])
+async def test_an_editing_row_from_before_is_never_fired_by_an_event(
+    rig: Rig, obra: int, kind: str
+) -> None:
+    source = rig.routine()
+    expr = str(obra) if kind == "channel" else ""
+    routine = rig.routine(kind, expr, event_filter="any" if kind == "after" else "", runner="print")
+    rig.db.execute("UPDATE routines SET read_only = 0 WHERE id = ?", (routine.id,))
+    if kind == "webhook":
+        assert routine.token is not None
+        assert rig.scheduler.fire_webhook(routine.id, routine.token, "x") is False
+    elif kind == "channel":
+        rig.messaging.post(obra, "user", "x")
+    else:
+        await fire_timed(rig)
+        rig.finish()
+    assert source.id != routine.id
+    assert rig.printer.calls == [] and rig.scheduler._prints == {}
+    [event] = rig.audit.list(kind="routine.skipped")
+    assert event.payload["routine_id"] == routine.id
+    assert "somente leitura" in event.payload["reason"]

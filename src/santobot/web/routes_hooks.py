@@ -30,5 +30,5 @@ async def fire(request: Request, routine_id: str) -> Response:
     if fired is None:
         return PlainTextResponse("Não encontrado.", 404)
     if not fired:
-        return PlainTextResponse("A rotina já está em execução.", 409)
+        return PlainTextResponse("A rotina não foi disparada: já está em execução ou parada.", 409)
     return PlainTextResponse("Rotina disparada.", 202)

@@ -50,6 +50,10 @@ MAX_CHAIN = 3
 # How much of the previous routine's output goes into the next one's prompt.
 _MAX_CONTEXT = 4000
 _MAX_FILTER = 200
+# Text from outside must never drive edits that nobody approves.
+_EVENT_PRINT_EDITS = (
+    "Disparada por acontecimento, a execução avulsa é sempre somente leitura: marque a opção."
+)
 # What a fired routine inherits from whoever woke it, for the wake rule and its limits.
 _WAKE_FIELDS = ("by", "depth", "root")
 # Compared when there is no token to compare with, so that every refusal does the same work.
@@ -162,6 +166,8 @@ class RoutineStore:
             raise ValueError("somente leitura só vale para rotinas Print")
         if read_only is None:
             read_only = runner == "print"
+        if schedule_kind in EVENT_KINDS and runner == "print" and not read_only:
+            raise ScheduleError(_EVENT_PRINT_EDITS)
         if timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
         if not self._db.query_opt("SELECT 1 FROM agents WHERE id = ?", (agent_id,)):
@@ -552,10 +558,11 @@ class Scheduler:
             self._store.set_enabled(routine.id, False)
             self._record("routine.disabled", routine, {"reason": "agent no longer exists"})
             return False
+        editing = routine.runner == "print" and not routine.read_only
+        if editing and routine.schedule_kind in EVENT_KINDS:  # stored before it was refused
+            return self._skip(routine, cause, _EVENT_PRINT_EDITS)
         if self._busy(routine):
-            self._store.add_run(routine.id, "missed")
-            self._record("routine.skipped", routine, cause)
-            return False
+            return self._skip(routine, cause)
         self._store.mark_fired(routine.id)
         if context:
             routine = replace(routine, prompt=f"{routine.prompt}\n\n{context}")
@@ -581,6 +588,15 @@ class Scheduler:
         self._prints.pop(routine.id, None)  # first, so that a follower finds it free
         if not task.cancelled():
             self._follow(routine, run_id)
+
+    def _skip(
+        self, routine: Routine, cause: dict[str, Any] | None, reason: str | None = None
+    ) -> bool:
+        """Record that it did not fire; always False, for ``_fire`` to return."""
+        self._store.add_run(routine.id, "missed")
+        why = {"reason": reason} if reason else {}
+        self._record("routine.skipped", routine, {**(cause or {}), **why})
+        return False
 
     def _busy(self, routine: Routine) -> bool:
         return routine.id in self._prints or self._store.has_pending_task(routine.id)

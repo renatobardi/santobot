@@ -1041,3 +1041,13 @@ async def test_every_kind_of_page_points_to_the_icon_and_names_its_theme(site: S
             in page.text
         )
         assert 'class="sakura"' in page.text  # the mark, next to the name
+
+
+async def test_an_event_print_routine_is_always_read_only(site: Site) -> None:
+    site.core.create_agent("Ana")
+    form = event_form("webhook", runner="print", read_only="")
+    reply = await site.post("/routines", form, hx=True)
+    assert reply.status == 422 and "sempre somente leitura" in reply.text
+    assert site.core.routines.list() == []
+    assert (await site.post("/routines", form | {"read_only": "on"}, hx=True)).status == 200
+    assert site.core.routines.list()[0].read_only
