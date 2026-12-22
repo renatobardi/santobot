@@ -29,8 +29,11 @@ def kill_tree(
         run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True, check=False)
         return
     # macOS answers EPERM, not ESRCH, for a group made only of zombies.
+    # Looked up dynamically: neither name exists on Windows builds, where mypy would reject them.
+    killpg: Callable[[int, int], None] = getattr(os, "killpg")  # noqa: B009
+    sigkill: int = getattr(signal, "SIGKILL")  # noqa: B009
     with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(pid, signal.SIGKILL)
+        killpg(pid, sigkill)
 
 
 async def wait_exit(proc: asyncio.subprocess.Process) -> None:
