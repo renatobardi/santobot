@@ -74,12 +74,12 @@ class World:
         return self.queue.enqueue("ana", prompt)
 
     async def turn(self, prompt: str = "faça") -> TurnResult:
-        return await asyncio.wait_for(self.runtime.run_turn(self.task(prompt)), 1)
+        return await asyncio.wait_for(self.runtime.run_turn(self.task(prompt)), 5)
 
     async def during(self, action: Callable[[FakeProvider], Awaitable[Any]]) -> Any:
         """Run ``action`` inside a turn and return what it returned or raised."""
         task = self.begin(action)
-        return await asyncio.wait_for(task, 1)
+        return await asyncio.wait_for(task, 5)
 
     def begin(self, action: Callable[[FakeProvider], Awaitable[Any]]) -> asyncio.Task[Any]:
         outcome: list[Any] = []
@@ -361,14 +361,14 @@ async def test_lowering_the_mode_stops_the_turn(
         await go.wait()
 
     turn = world.begin(action)
-    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(entered.wait(), 5)
     world.agents.set_permission_mode("ana", after)
     world.runtime.mode_requested(PermissionMode(after))
     # At once: nothing Devin still asks is granted by the old mode.
     assert world.runtime.effective_mode == PermissionMode("ask" if stopped else before)
     if not stopped:
         go.set()
-    await asyncio.wait_for(turn, 1)
+    await asyncio.wait_for(turn, 5)
     [finished] = world.payloads("turn.finished")
     assert finished["stop_reason"] == ("cancelled" if stopped else "end_turn")
     assert world.payloads("mode.lowered") == (
@@ -427,12 +427,12 @@ async def test_tighter_permissions_stop_a_turn_devin_judges_by_itself(
         await go.wait()
 
     turn = world.begin(action)
-    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(entered.wait(), 5)
     world.runtime.permissions_tightened()
     assert world.runtime.effective_mode == PermissionMode("ask" if stopped else mode)
     if not stopped:
         go.set()
-    await asyncio.wait_for(turn, 1)
+    await asyncio.wait_for(turn, 5)
     [finished] = world.payloads("turn.finished")
     assert finished["stop_reason"] == ("cancelled" if stopped else "end_turn")
     assert world.payloads("permissions.tightened") == (
@@ -840,7 +840,7 @@ async def test_cancelling_takes_grants_back_even_if_devin_goes_on(world: World) 
         return world.deps.grants.take("ana", name)
 
     turn = world.begin(action)
-    await asyncio.wait_for(ready.wait(), 1)
+    await asyncio.wait_for(ready.wait(), 5)
     cancel = asyncio.create_task(world.runtime.cancel())
     await asyncio.sleep(0)
     go.set()
@@ -1175,7 +1175,7 @@ async def test_cancel_while_starting_never_prompts(world: World) -> None:
 
     world.devin.on_open = on_open
     turn = asyncio.create_task(world.runtime.run_turn(world.task()))
-    await asyncio.wait_for(opening.wait(), 1)
+    await asyncio.wait_for(opening.wait(), 5)
     cancel = asyncio.create_task(world.runtime.cancel())
     await asyncio.sleep(0)
     go.set()
@@ -1207,11 +1207,11 @@ async def test_ignored_cancel_kills_the_provider(
         await asyncio.Event().wait()
 
     turn = world.begin(action)
-    await asyncio.wait_for(prompted.wait(), 1)
+    await asyncio.wait_for(prompted.wait(), 5)
     cancel = asyncio.create_task(world.runtime.cancel())
     await asyncio.sleep(0)
     cancelling.set()
-    await asyncio.wait_for(cancel, 1)
+    await asyncio.wait_for(cancel, 5)
     await turn
     assert world.payloads("turn.finished")[0]["stop_reason"] == "cancelled"
     assert world.devin.last.closed

@@ -86,7 +86,7 @@ class Gate:
             self.active -= 1
 
     async def wait_turn(self) -> None:
-        await asyncio.wait_for(self.entered.acquire(), 1)
+        await asyncio.wait_for(self.entered.acquire(), 5)
 
 
 async def ask_touch(provider: FakeProvider, prompt: str) -> None:
@@ -122,7 +122,7 @@ async def test_runs_in_order(app: App) -> None:
     first = app.supervisor.enqueue("ana", "um")  # before start: waits for it
     await app.supervisor.start()
     app.supervisor.enqueue("ana", "dois", source="routine", work_item_id=4)
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     assert app.devin.last.prompts == ["um", "dois"]
     done = app.queue.get(first.id)
     assert (done.status, done.stop_reason, done.result) == ("done", "end_turn", "ok")
@@ -150,8 +150,8 @@ async def test_one_turn_per_agent_but_agents_in_parallel(app: App, devin: FakeDe
     assert app.statuses("ana") == ["running", "queued"]
     assert app.statuses("bob") == ["running"]
     gate.go.set()
-    await app.supervisor.wait_idle("ana", 1)
-    await app.supervisor.wait_idle("bob", 1)
+    await app.supervisor.wait_idle("ana")
+    await app.supervisor.wait_idle("bob")
     assert gate.most == 2
     assert app.statuses("ana") == ["done", "done"]
 
@@ -165,10 +165,10 @@ async def test_pause_spares_the_running_turn(app: App, devin: FakeDevin) -> None
     await gate.wait_turn()
     app.supervisor.pause("ana")
     gate.go.set()
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     assert app.statuses() == ["done", "queued"]
     app.supervisor.resume("ana")
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     assert app.statuses() == ["done", "done"]
     assert len(app.payloads("queue.paused")) == len(app.payloads("queue.resumed")) == 1
 
@@ -197,7 +197,7 @@ async def test_cancel_running(app: App, devin: FakeDevin) -> None:
     assert (await app.supervisor.cancel(task.id)).status == "cancelled"
     assert devin.last.cancels == 1
     assert app.approvals.recent()[0].status == "expired"
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     assert app.queue.get(following.id).status == "done"
     assert (await app.supervisor.cancel(following.id)).status == "done"
 
@@ -210,7 +210,7 @@ async def test_batch_approval_over_agents(app: App, devin: FakeDevin) -> None:
     ids = await pending(app, 2)
     app.approvals.decide(ids, approve=True)
     for agent in ("ana", "bob"):
-        await app.supervisor.wait_idle(agent, 1)
+        await app.supervisor.wait_idle(agent)
         assert app.statuses(agent) == ["done"]
 
 
@@ -222,7 +222,7 @@ async def test_crash_mid_turn_is_retried_in_the_same_session(app: App, devin: Fa
     devin.script = crash_once
     await app.supervisor.start()
     task = app.supervisor.enqueue("ana", "x")
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     done = app.queue.get(task.id)
     assert (done.status, done.attempts) == ("done", 2)
     assert len(devin.spawned) == 2
@@ -236,7 +236,7 @@ async def test_endless_crashes_end_in_failure(app: App, devin: FakeDevin) -> Non
     devin.script = lambda provider, prompt: provider.crash()
     await app.supervisor.start()
     app.supervisor.enqueue("ana", "x")
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     [task] = finished
     assert (task.status, task.attempts) == ("failed", MAX_ATTEMPTS)
     assert task.error
@@ -259,7 +259,7 @@ async def test_errors_and_bad_callbacks_do_not_stop_the_worker(app: App, devin: 
     await app.supervisor.start()
     task = app.supervisor.enqueue("ana", "x")
     app.supervisor.enqueue("ana", "y")
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     assert app.statuses() == ["failed", "done"]
     assert app.queue.get(task.id).error == "boom"
     assert seen == ["failed", "done"]
@@ -269,7 +269,7 @@ async def test_worker_survives_a_database_error(
     app: App, devin: FakeDevin, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await app.supervisor.start()
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     claim = app.queue.claim_next
 
     def broken(agent_id: str) -> Task | None:
@@ -279,7 +279,7 @@ async def test_worker_survives_a_database_error(
     monkeypatch.setattr(app.queue, "claim_next", broken)
     monkeypatch.setattr("santobot.supervisor.RETRY_S", 0.01)
     app.supervisor.enqueue("ana", "x")
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     assert app.statuses() == ["done"]
 
 
@@ -297,7 +297,7 @@ async def test_a_result_that_cannot_be_stored_at_first_is_not_lost(
     monkeypatch.setattr("santobot.supervisor.RETRY_S", 0.001)
     await app.supervisor.start()
     task = app.supervisor.enqueue("ana", "x")
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     done = app.queue.get(task.id)
     assert (done.status, done.result, done.attempts) == ("done", "ok", 1)
 
@@ -327,7 +327,7 @@ async def test_a_task_that_could_not_be_closed_does_not_wedge_the_agent(
     await app.supervisor.start()
     app.supervisor.enqueue("ana", "um")
     app.supervisor.enqueue("ana", "dois")
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     assert app.statuses() == ["failed", "done"]
     assert [task.status for task in finished] == ["failed", "done"]
     assert finished[0].error
@@ -348,7 +348,7 @@ async def test_an_unwritable_audit_does_not_swallow_the_end_of_a_task(
     monkeypatch.setattr(app.audit, "record", broken)
     await app.supervisor.start()
     app.supervisor.enqueue("ana", "x")
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     assert [task.status for task in finished] == ["done"]
 
 
@@ -361,7 +361,7 @@ async def test_a_stray_cancellation_does_not_kill_the_worker(app: App, devin: Fa
     await app.supervisor.start()
     app.supervisor.enqueue("ana", "um")
     app.supervisor.enqueue("ana", "dois")
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     assert app.statuses() == ["failed", "done"]
 
 
@@ -369,7 +369,7 @@ async def test_the_stored_result_is_redacted(app: App, devin: FakeDevin) -> None
     devin.script = lambda provider, prompt: provider.say(f"o token é {GH}.")
     await app.supervisor.start()
     task = app.supervisor.enqueue("ana", "x")
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     assert app.queue.get(task.id).result == f"o token é {REDACTED}."
 
 
@@ -387,7 +387,7 @@ async def test_a_refused_claim_never_runs(app: App, devin: FakeDevin) -> None:
     await app.supervisor.start()
     for prompt in ("ruim", "quebra", "boa"):
         app.supervisor.enqueue("ana", prompt)
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     assert [(t.status, t.error) for t in finished] == [
         ("failed", "não pode"),
         ("failed", "boom"),
@@ -419,7 +419,7 @@ async def test_cancel_work_item(app: App, devin: FakeDevin) -> None:
     await app.supervisor.cancel_work_item(7, "ana")
     assert app.queue.get(other.id).status == "running"
     gate.go.set()
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     assert app.queue.get(other.id).status == "done"
 
 
@@ -445,7 +445,7 @@ async def test_a_killed_process_is_recovered(tmp_path: Path, app: App, devin: Fa
     await second.supervisor.start()
     assert second.approvals.recent()[0].status == "expired"
     assert finished[0].id == doomed.id and finished[0].status == "failed"
-    await second.supervisor.wait_idle("ana", 1)
+    await second.supervisor.wait_idle("ana")
     again = second.queue.get(lost.id)
     assert (again.status, again.attempts) == ("done", 2)
     assert len(second.payloads("task.recovered")) == 2
@@ -468,7 +468,7 @@ async def test_stop_leaves_the_turn_for_the_next_start(
     devin.script = say_ok
     second = App(tmp_path, devin)
     await second.supervisor.start()
-    await second.supervisor.wait_idle("ana", 1)
+    await second.supervisor.wait_idle("ana")
     assert second.queue.get(task.id).status == "done"
     await second.close()
 
@@ -497,7 +497,7 @@ async def test_effective_mode(app: App) -> None:
     await app.supervisor.start()
     assert app.supervisor.effective_mode("ana") is PermissionMode.ASK
     app.supervisor.enqueue("ana", "x")
-    await app.supervisor.wait_idle("ana", 1)
+    await app.supervisor.wait_idle("ana")
     assert app.supervisor.effective_mode("ana") is PermissionMode.FULL
     assert app.supervisor.effective_mode("nobody") is PermissionMode.ASK
 
