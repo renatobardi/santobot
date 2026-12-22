@@ -65,8 +65,19 @@ def test_03_org_ask_beats_full_and_allows(ws: Path) -> None:
 
 @pytest.mark.parametrize("mode", [M.FULL, M.FULL_SANDBOX])
 def test_04_provider_asking_in_bypass_is_org(ws: Path, mode: M) -> None:
-    a = agent(ws, mode, ask=("Exec(touch)",), allow=("Exec(touch)",))
+    a = agent(ws, mode, allow=("Exec(touch)",))
     check(decide(TOUCH, a, OrgPolicy(), asked_by_provider=True), Effect.ASK, org=True)
+
+
+@pytest.mark.parametrize("mode", [M.FULL, M.FULL_SANDBOX])
+def test_04a_provider_asking_in_bypass_for_an_agent_ask_rule_is_not_blamed_on_org(
+    ws: Path, mode: M
+) -> None:
+    # The agent's ask rules are mirrored into Devin's config, so Devin asks because of them.
+    a = agent(ws, mode, ask=("Exec(touch)",), allow=("Exec(touch)",))
+    d = decide(TOUCH, a, OrgPolicy(), asked_by_provider=True)
+    check(d, Effect.ASK, org=False)
+    assert d.rule == "Exec(touch)"
 
 
 def test_04b_provider_asking_outside_bypass(ws: Path) -> None:

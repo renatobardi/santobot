@@ -171,6 +171,13 @@ def decide(
     )
     if rule:
         return Decision(Effect.ASK, "A organização exige aprovação para isto.", rule.text, org=True)
+    # Before the provider check: the agent's ask rules are mirrored into Devin's config, so a
+    # request they caused must not be blamed on the organisation.
+    rule = _blocking(agent.ask, action, workspace, read + write) or _blocking(
+        agent.deny, action, workspace, write
+    )
+    if rule:
+        return Decision(Effect.ASK, "Regra do agente pede aprovação.", rule.text)
     full = agent.mode in _FULL_MODES
     if asked_by_provider and full:
         return Decision(
@@ -178,11 +185,6 @@ def decide(
             "O Devin pediu aprovação mesmo em modo full: exigência da política da organização.",
             org=True,
         )
-    rule = _blocking(agent.ask, action, workspace, read + write) or _blocking(
-        agent.deny, action, workspace, write
-    )
-    if rule:
-        return Decision(Effect.ASK, "Regra do agente pede aprovação.", rule.text)
     if full and org.allows_full:
         return Decision(Effect.ALLOW, "Modo full.")
     if allowed := _allowed(action, agent, org):
