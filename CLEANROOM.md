@@ -18,6 +18,9 @@ Não entra no repositório:
 
 - código, prompts, assets ou textos copiados de produtos proprietários ou de outros
   produtos de workspace de agentes, **mesmo que o código-fonte esteja visível**;
+  - exceção (decisão do dono em 2026-12-22, issue #35): os tokens de design, o glifo
+    sakura e o favicon do **DS Kubo**, que é do mesmo dono. A origem de cada cópia fica
+    registrada em `docs/design/README.md`;
 - nada obtido por descompilação ou engenharia reversa de binários.
 
 ## Fontes permitidas
@@ -42,6 +45,18 @@ Permitidas: **MIT, BSD, Apache-2.0 e PSF**.
   pois as dependências mudam por plataforma. Na dúvida, o script reprova.
 - Ferramentas de desenvolvimento (extra `dev`) não são distribuídas e ficam fora
   da checagem.
+
+### Exceção: assets estáticos da interface
+
+Decisão do dono em 2026-12-22 (issue #35). Vale **só** para arquivos estáticos em
+`src/santobot/web/static/vendor/`, nunca para dependências Python:
+
+- **OFL-1.1** para arquivos de fonte (hoje: Inter).
+- **ISC** para conjuntos de ícones em SVG (hoje: Lucide).
+
+Cada arquivo dessa pasta precisa do texto da sua licença ao lado, em `<nome>.LICENSE`.
+`python scripts/check_licenses.py --assets src/santobot/web/static/vendor` confere, e o CI
+roda essa checagem.
 
 ### Exemplo real
 
