@@ -737,3 +737,10 @@ async def test_a_day_in_the_ui(site: Site) -> None:
     assert (await site.post("/agents/ana/delete")).status == 303
     assert (await site.get("/agents/ana")).status == 404
     assert "agent.deleted" in (await site.get("/audit?agent=ana")).text
+
+
+async def test_the_font_and_the_icons_are_served_from_here(site: Site) -> None:
+    for path, kind in (("InterVariable.woff2", "font/woff2"), ("lucide.svg", "image/svg+xml")):
+        # No session: the shell needs them. HEAD, since the font is not text.
+        reply = await site.raw("HEAD", f"/static/vendor/{path}", {})
+        assert (reply.status, reply.headers["Content-Type"]) == (200, kind), path
