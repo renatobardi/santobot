@@ -124,8 +124,9 @@ class FakeCdp(Emitter):
         return self.sent[-1][0]
 
 
-class FakePage:
+class FakePage(Emitter):
     def __init__(self, context: FakeContext) -> None:
+        super().__init__()
         self.context = context
         self.main_frame = Frame(self)
         self.url = "about:blank"

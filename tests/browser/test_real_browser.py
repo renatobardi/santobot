@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
@@ -12,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from santobot.browser.channels import detect_channel
-from santobot.browser.driver import BrowserSession, NavigationBlocked, url_host
+from santobot.browser.driver import BrowserError, BrowserSession, NavigationBlocked, url_host
 
 pytestmark = [
     pytest.mark.browser,
@@ -68,6 +69,31 @@ def site() -> Iterator[Site]:
                 "<input id=q oninput='echo.textContent=this.value'><p id=echo></p>",
                 "/meta": f"<meta http-equiv=refresh content='0;url={state.other('/landing')}'>meta",
             }
+            pages["/form"] = (
+                "<title>Form</title><h1>Sign up</h1><form id=f onsubmit='return false'>"
+                "<label>Name <input id=name required></label>"
+                "<label>Secret <input type=password value=hunter2></label>"
+                "<label><input type=checkbox checked> News</label>"
+                "<button disabled>Off</button>"
+                "<button type=button onclick=\"out.textContent='sent '+name_.value\">Send</button>"
+                "</form><div style=height:3000px></div>"
+                "<div contenteditable role=textbox aria-label=Notes>old</div>"
+                "<div id=host></div><p id=out></p>"
+                "<script>const name_=document.getElementById('name');"
+                "host.attachShadow({mode:'open'}).innerHTML="
+                "'<button onclick=\"this.textContent=1+1\">Shadow</button>'</script>"
+            )
+            pages["/frames"] = (
+                "<title>Frames</title><iframe src='/inner'></iframe>"
+                f"<iframe src='{state.other('/inner?away')}'></iframe>"
+                "<iframe src='/private'></iframe><iframe sandbox src='/private?box'></iframe>"
+                "<iframe srcdoc='<button>Inline</button>'></iframe>"
+            )
+            pages["/inner"] = pages["/inner?away"] = (
+                "<input aria-label=Inner oninput='echo.textContent=this.value'><p id=echo></p>"
+                "<button onclick=\"this.textContent='pressed'\">Press</button>"
+            )
+            pages["/private"] = pages["/private?box"] = "<button>TOPSECRET</button>"
             body = pages.get(self.path, "<title>Other</title>other page").encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -143,3 +169,58 @@ async def test_popups_load_nothing_and_are_closed(
     assert not [hit for hit in site.hits if "/popup" in hit]
     assert session._browser is not None
     assert len(session._browser.context.pages) == 1
+
+
+# --- accessibility snapshot and references ----------------------------------------------
+
+
+def _ref(tree: str, role: str, name: str) -> str:
+    found = re.search(rf'- {role} "{name}" \[(e\d+)\]', tree)
+    assert found, tree
+    return found[1]
+
+
+async def test_snapshot_of_a_form(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/form"))
+    page = await session.accessibility_tree()
+    assert (page.url, page.title) == (site.ok("/form"), "Form")
+    tree = page.text
+    assert '- heading "Sign up" (level=1)' in tree
+    assert re.search(r'- textbox "Name" \[e\d+\] \(.*required', tree)
+    assert re.search(r'- checkbox "News" \[e\d+\] \(.*checked=true', tree)
+    assert re.search(r'- button "Off" \[e\d+\] \(.*disabled', tree)
+    assert "hunter2" not in tree
+
+
+async def test_snapshot_part_of_the_page_and_truncation(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/form"))
+    part = (await session.accessibility_tree("#f")).text
+    assert '"Send"' in part and "Sign up" not in part and "Notes" not in part
+    with pytest.raises(BrowserError, match="no element matches"):
+        await session.accessibility_tree("#nope")
+
+    assert session._page is not None
+    await session._page.evaluate("document.body.innerHTML = '<button>item</button>'.repeat(3000)")
+    text = (await session.accessibility_tree()).text
+    assert len(text) < 20_200
+    assert text.splitlines()[-1].startswith("…[truncated")
+
+
+async def test_frames_outside_the_scope_leak_nothing(site: Site, session: BrowserSession) -> None:
+    session.is_allowed = lambda url: url_host(url) == "127.0.0.1" and "/private" not in url
+    await session.goto(site.ok("/frames"))
+    tree = (await session.accessibility_tree()).text
+    assert "TOPSECRET" not in tree
+    assert tree.count("- iframe [out of scope]") == 3  # other host, denied URL, sandboxed
+    assert tree.count('"Press"') == 1  # only the in-scope /inner
+    assert '- button "Inline"' in tree
+
+
+async def test_cross_site_frame_inside_the_scope_is_included(
+    site: Site, session: BrowserSession
+) -> None:
+    session.is_allowed = lambda url: "/private" not in url
+    await session.goto(site.ok("/frames"))
+    assert (await session.accessibility_tree()).text.count('"Press"') == 2
