@@ -6,7 +6,7 @@ import asyncio
 import mimetypes
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
@@ -15,6 +15,7 @@ from starlette.staticfiles import StaticFiles
 from santobot.core import Core
 from santobot.web import routes_bridge, routes_ui
 from santobot.web.auth import Guard, Keys
+from santobot.web.quiet import wait_for_quiet
 
 _MESSAGES = {404: "Página não encontrada.", 405: "Método não permitido."}
 
@@ -24,9 +25,14 @@ def create_app(core: Core, *, keys: Keys, port: int) -> FastAPI:
     mimetypes.add_type("text/javascript", ".js")
     mimetypes.add_type("text/css", ".css")
 
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    app = FastAPI(
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        redirect_slashes=False,
+        dependencies=[Depends(wait_for_quiet)],
+    )
     app.state.core = core
-    app.state.csrf = keys.csrf
     app.state.closing = asyncio.Event()  # set when the server starts to shut down
     app.include_router(routes_ui.router)
     app.include_router(routes_bridge.router)
@@ -39,13 +45,14 @@ def create_app(core: Core, *, keys: Keys, port: int) -> FastAPI:
         port=port,
         agent_for=core.bridge_tokens.agent_for,
         unauthorized=routes_ui.unauthorized_page,
+        shell=routes_ui.shell_page,
     )
     return app
 
 
 async def _http_error(request: Request, exc: Exception) -> Response:
     assert isinstance(exc, HTTPException)
-    if isinstance(exc, routes_ui.NotFound):
+    if isinstance(exc, routes_ui.NotFound | routes_ui.Busy):
         message = exc.detail
     else:  # the framework's own, in English
         message = _MESSAGES.get(exc.status_code, "Não foi possível atender à requisição.")

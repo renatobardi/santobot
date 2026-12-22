@@ -2,8 +2,13 @@
 
 Other sites open in the user's browser, other programs on the machine and the browser that an
 agent drives can all reach 127.0.0.1. Only the first browser to open the link printed in the
-terminal gets in, and only our own pages may change anything. The MCP bridge has its own
+terminal gets in, and only our own pages may read or change anything. The MCP bridge has its own
 tokens, valid under ``/bridge/`` and nowhere else.
+
+The session cookie proves little: browsers send it to every port of this machine, so a server
+started by an agent may hold it. What it cannot hold is the CSRF token, which leaves here once,
+in the fragment of the launch redirect, and which app.js keeps in storage bound to our port.
+Without it every address answers with the same empty page.
 """
 
 from __future__ import annotations
@@ -44,7 +49,7 @@ class Keys:
 
     launch: str = field(default_factory=_secret)  # in the printed link; works once
     session: str = field(default_factory=_secret)  # in the cookie
-    csrf: str = field(default_factory=_secret)  # in our pages, sent back as a header
+    csrf: str = field(default_factory=_secret)  # in app.js's storage, sent as a header
 
 
 class _TooLarge(Exception):
@@ -62,6 +67,7 @@ class Guard:
         port: int,
         agent_for: Callable[[str], str | None],
         unauthorized: Callable[[Request], Response],
+        shell: Callable[[Request], Response],
     ) -> None:
         self._app = app
         self._keys = keys
@@ -70,6 +76,7 @@ class Guard:
         self._origins = tuple(f"http://{host}" for host in self._hosts)
         self._agent_for = agent_for
         self._unauthorized = unauthorized
+        self._shell = shell
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":  # the server is started without lifespan and websockets
@@ -127,7 +134,7 @@ class Guard:
             launching = _same(request.query_params["token"], self._keys.launch)
             if launching and not self._launched:
                 self._launched = True
-                reply = RedirectResponse("/", 303)
+                reply = RedirectResponse(f"/#csrf={self._keys.csrf}", 303)
                 # No Max-Age: it ends with the browser. No Domain: this host only.
                 reply.set_cookie(
                     COOKIE, self._keys.session, path="/", httponly=True, samesite="strict"
@@ -137,8 +144,11 @@ class Guard:
                 return RedirectResponse("/", 303)
         if not has_session:
             return self._unauthorized(request)
-        if request.method not in _SAFE_METHODS and not (
-            self._is_ours(headers) and _same(headers.get("x-csrf-token", ""), self._keys.csrf)
+        reading = request.method in _SAFE_METHODS
+        if reading and "x-csrf-token" not in headers:  # as in any navigation
+            return self._shell(request)
+        if not _same(headers.get("x-csrf-token", ""), self._keys.csrf) or not (
+            reading or self._is_ours(headers)
         ):
             return _plain("Origem não permitida.", 403)
         return None

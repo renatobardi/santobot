@@ -74,15 +74,21 @@ class Site:
 
     @property
     def session(self) -> dict[str, str]:
+        """The cookie alone: browsers also send it to every other port of this machine."""
         return {"Cookie": f"{COOKIE}={SESSION}"}
+
+    @property
+    def reader(self) -> dict[str, str]:
+        """What a read made by one of our own pages carries."""
+        return self.session | {"X-CSRF-Token": CSRF}
 
     @property
     def ours(self) -> dict[str, str]:
         """What a request made by one of our own pages carries."""
-        return self.session | {"Origin": self.origin, "X-CSRF-Token": CSRF}
+        return self.reader | {"Origin": self.origin}
 
     async def get(self, path: str, *, hx: bool = False) -> Reply:
-        return await self.raw("GET", path, self.session | ({"HX-Request": "true"} if hx else {}))
+        return await self.raw("GET", path, self.reader | ({"HX-Request": "true"} if hx else {}))
 
     async def post(self, path: str, form: Form | None = None, *, hx: bool = False) -> Reply:
         headers = self.ours | {"Content-Type": "application/x-www-form-urlencoded"}

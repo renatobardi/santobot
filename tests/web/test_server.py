@@ -45,15 +45,14 @@ class Browser:
 
     async def open(self, url: str) -> Reply:
         first = await self._fetch("GET", url.partition(str(self._port))[2])
-        assert (first.status, first.headers["Location"]) == (303, "/")
+        # The part after the # stays in the browser, out of reach of any server.
+        page, _, csrf = first.headers["Location"].partition("#csrf=")
+        assert (first.status, page) == (303, "/") and csrf
         cookie = first.headers["Set-Cookie"].split(";")[0]
         self._headers["Cookie"] = cookie
-        home = await self._fetch("GET", "/")
-        found = re.search(r'"X-CSRF-Token":"([^"]+)"', home.text)
-        assert found is not None
-        self._headers["X-CSRF-Token"] = found[1]
-        self.secrets = [cookie.removeprefix(f"{COOKIE}="), found[1]]
-        return home
+        self._headers["X-CSRF-Token"] = csrf
+        self.secrets = [cookie.removeprefix(f"{COOKIE}="), csrf]
+        return await self._fetch("GET", "/")
 
     async def get(self, path: str) -> Reply:
         return await self._fetch("GET", path)

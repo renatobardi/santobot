@@ -5,6 +5,7 @@ import stat
 import struct
 import sys
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -480,3 +481,61 @@ async def test_inputs_are_serialized_and_rechecked(rig: Rig) -> None:
     with pytest.raises(ToolError, match=MOVED):
         await second
     assert rig.backend.events == [("type", "a")]
+
+
+# --- when was the last synthetic input ----------------------------------------------------------
+
+
+async def test_no_input_yet(rig: Rig) -> None:
+    assert rig.controller.last_input_at() is None
+    await rig.call("santo_screen_capture", {})  # looking is not touching
+    rig.gate.reject = True
+    with pytest.raises(ToolError):
+        await rig.call("santo_screen_type", {"text": "oi"}, agent="other")
+    assert rig.controller.last_input_at() is None
+
+
+@pytest.mark.parametrize(("name", "arguments"), INPUTS)
+async def test_every_input_is_timed(rig: Rig, name: str, arguments: dict[str, Any]) -> None:
+    before = time.monotonic()
+    await rig.call(name, arguments)
+    after = time.monotonic()
+    last = rig.controller.last_input_at()
+    assert last is not None and before <= last <= after
+    await asyncio.sleep(0.02)
+    assert rig.controller.last_input_at() == last
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_input_still_being_sent_counts_as_now(rig: Rig, cancel: bool) -> None:
+    """Long texts take a while, and a cancelled call does not stop the thread that types."""
+    typing, finish = threading.Event(), threading.Event()
+
+    def slow(text: str) -> None:
+        typing.set()
+        finish.wait(5)
+
+    rig.backend.type_text = slow  # type: ignore[method-assign]
+    call = asyncio.create_task(rig.call("santo_screen_type", {"text": "oi"}))
+    try:
+        await asyncio.to_thread(typing.wait, 5)
+        if cancel:
+            call.cancel()
+            await asyncio.wait({call})
+        await asyncio.sleep(0.02)
+        asked = time.monotonic()
+        last = rig.controller.last_input_at()
+        assert last is not None and last >= asked
+    finally:
+        finish.set()
+    await asyncio.wait({call})
+    async with asyncio.timeout(5):
+        while rig.controller.last_input_at() != rig.controller.last_input_at():  # noqa: ASYNC110
+            await asyncio.sleep(0.005)
+
+
+async def test_a_failed_input_counts_too(rig: Rig) -> None:
+    rig.backend.trusted = False
+    with pytest.raises(ToolError):
+        await rig.call("santo_screen_type", {"text": "oi"})
+    assert rig.controller.last_input_at() is not None

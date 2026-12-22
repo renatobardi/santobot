@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -35,10 +35,14 @@ class Stream:
 
 
 @contextlib.asynccontextmanager
-async def stream(site: Site, path: str) -> AsyncIterator[Stream]:
+async def stream(
+    site: Site, path: str, headers: Mapping[str, str] | None = None
+) -> AsyncIterator[Stream]:
     reader, writer = await asyncio.open_connection("127.0.0.1", site.port)
     head = f"GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{site.port}\r\n"  # 1.0: no chunk framing
-    writer.write(f"{head}Cookie: {site.session['Cookie']}\r\n\r\n".encode())
+    sent = site.reader if headers is None else headers
+    lines = "".join(f"{name}: {value}\r\n" for name, value in sent.items())
+    writer.write(f"{head}{lines}\r\n".encode())
     try:
         async with asyncio.timeout(5):
             answer = await reader.readuntil(b"\r\n\r\n")
@@ -100,6 +104,14 @@ async def test_shutdown_ends_open_streams(tmp_path: Path) -> None:
             await events.frame()
         assert await events.rest() == b""
         assert not site.core.bus._subscribers
+
+
+async def test_the_cookie_alone_opens_no_stream(site: Site) -> None:
+    site.core.create_agent("Ana")
+    for path in ("/events", "/agents/ana/events"):
+        async with stream(site, path, site.session) as events:
+            assert "text/event-stream" not in events.head
+            assert not site.core.bus._subscribers
 
 
 async def test_unknown_agent_has_no_stream(site: Site) -> None:

@@ -11,7 +11,8 @@
   <script src="/static/vendor/htmx.min.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
-<body hx-headers='{"X-CSRF-Token":"{{ csrf }}"}'>
+<body>
+{% block body %}
   <a class="skip" href="#conteudo">Pular para o conteúdo</a>
   <header class="side">
     <a class="brand" href="/">SantoBot</a>
@@ -35,5 +36,6 @@
     <div id="aviso" role="alert"></div>
     {% block content %}{% endblock %}
   </main>
+{% endblock %}
 </body>
 </html>

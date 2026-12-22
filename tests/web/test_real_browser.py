@@ -1,0 +1,163 @@
+"""The UI in the installed Chrome/Edge, headless; opt in with SANTOBOT_BROWSER_TESTS=1."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import threading
+from collections.abc import AsyncIterator, Iterator
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import pytest
+
+from fakes.fake_provider import FakeProvider
+from santobot.browser.channels import detect_channel
+from web import CSRF, LAUNCH, SESSION, Site, eventually
+
+pytestmark = [
+    pytest.mark.browser,
+    pytest.mark.skipif(
+        os.environ.get("SANTOBOT_BROWSER_TESTS") != "1",
+        reason="set SANTOBOT_BROWSER_TESTS=1 to drive the installed browser",
+    ),
+]
+
+LINK_NOTICE = "Abra o link impresso pelo `santobot serve`"
+
+
+@pytest.fixture
+async def context() -> AsyncIterator[Any]:
+    from playwright.async_api import async_playwright
+
+    channel = detect_channel()
+    if channel is None:
+        pytest.skip("no Chrome or Edge installed")
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(channel=channel, headless=True)
+        context = await browser.new_context()
+        context.set_default_timeout(5000)
+        yield context
+        await browser.close()
+
+
+@dataclass
+class Intruder:
+    """What an agent can run: a server on another port of this machine."""
+
+    port: int = 0
+    seen: list[str] = field(default_factory=list)  # every request, headers included
+
+
+@pytest.fixture
+def intruder() -> Iterator[Intruder]:
+    state = Intruder()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            state.seen.append(f"{self.path}\n{self.headers}")
+            self.send_response(200)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"hi")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    state.port = server.server_port
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield state
+    server.shutdown()
+    server.server_close()
+
+
+async def launch(site: Site, context: Any) -> tuple[Any, list[str]]:
+    """The page the launch link leads to, and the errors of its console from then on."""
+    page = await context.new_page()
+    errors: list[str] = []
+    page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    await page.goto(f"{site.origin}/?token={LAUNCH}")
+    await page.wait_for_selector("h1:text('Agentes')")
+    return page, errors
+
+
+async def test_the_launch_link_leads_to_a_working_ui(site: Site, context: Any) -> None:
+    async def work(provider: FakeProvider, prompt: str) -> None:
+        await provider.permission("Exec(touch)", "touch x")
+        await provider.say("Feito.")
+
+    site.devin.script = work
+    page, errors = await launch(site, context)
+    assert page.url == f"{site.origin}/"
+    assert await page.title() == "Agentes · SantoBot"
+    assert CSRF not in await page.content()
+
+    await page.fill("input[name=name]", "Ana")
+    await page.click("button:text('Criar agente')")
+    await page.click("a.row-main")
+    await page.fill("#mensagem", "oi")
+    await page.press("#mensagem", "Enter")
+    # Both arrive through the event streams, without a reload.
+    await page.wait_for_selector("#historico >> text=Aguardando sua aprovação")
+    await page.wait_for_selector("#pendentes:text('1')")
+
+    approvals = await context.new_page()  # another tab, straight to its address
+    await approvals.goto(f"{site.origin}/approvals")
+    await approvals.check("input[name=ids]")
+    await approvals.click("button:text('Aprovar selecionadas')")
+    await approvals.wait_for_selector("#decididas >> text=Aprovada")
+    await page.wait_for_selector("#historico >> text=Feito.")
+    assert [task.status for task in site.core.queue.list("ana")] == ["done"]
+
+    await page.reload()
+    await page.wait_for_selector("#historico >> text=Feito.")
+    await page.goto(f"{site.origin}/audit")
+    await page.fill("input[name=kind]", "approval.")
+    await page.click("button:text('Filtrar')")
+    await page.wait_for_url("**/audit?*kind=approval.")
+    await page.wait_for_selector("td.kind:text('approval.approved')")
+    assert errors == []
+
+    # An agent that controls the screen has just clicked somewhere.
+    setattr(site.core.computer, "_last_input", asyncio.get_running_loop().time())  # noqa: B010
+    await page.goto(f"{site.origin}/agents/ana")
+    await page.click("button:text('Pausar')")  # stopping it always works
+    await page.click("button:text('Retomar')")
+    await page.wait_for_selector("#aviso >> text=entrada sintética recente")
+    assert site.core.agents.get("ana").queue_paused
+
+
+async def test_another_port_gets_the_cookie_and_nothing_else(
+    site: Site, context: Any, intruder: Intruder
+) -> None:
+    site.core.create_agent("Ana")
+    page, _ = await launch(site, context)
+    await page.goto(f"http://127.0.0.1:{intruder.port}/")
+    assert SESSION in intruder.seen[0]  # the premise: cookies ignore ports
+    # An address that a careless script would take for another server's.
+    await page.goto(f"{site.origin}//127.0.0.1:{intruder.port}/stolen")
+    await page.wait_for_selector("text=Página não encontrada.")
+    assert CSRF not in "".join(intruder.seen)
+
+
+async def test_a_foreign_link_does_not_replace_the_token(site: Site, context: Any) -> None:
+    page, _ = await launch(site, context)
+    await page.goto("about:blank")
+    await page.goto(f"{site.origin}/approvals#csrf=forged")
+    await page.wait_for_selector("h1:text('Aprovações')")
+    assert page.url == f"{site.origin}/approvals"
+    await page.reload()
+    await page.wait_for_selector("h1:text('Aprovações')")
+
+
+async def test_without_the_token_the_page_asks_for_the_link(site: Site, context: Any) -> None:
+    page, _ = await launch(site, context)
+    for stored in ("localStorage.clear()", "localStorage.setItem('santobot.csrf', 'old')"):
+        await page.evaluate(stored)
+        await page.reload()
+        await page.wait_for_selector(f"#aviso >> text={LINK_NOTICE}")
+        await eventually(lambda: not site.core.bus._subscribers)

@@ -27,8 +27,9 @@ def example(path: str) -> str:
 
 async def test_the_launch_link_becomes_a_session_cookie_once(site: Site) -> None:
     reply = await site.raw("GET", f"/?token={LAUNCH}")
-    assert (reply.status, reply.headers["Location"]) == (303, "/")
+    assert (reply.status, reply.headers["Location"]) == (303, f"/#csrf={CSRF}")
     assert LAUNCH not in reply.text and LAUNCH not in str(reply.headers)
+    assert CSRF not in reply.text
     name, *flags = reply.headers["Set-Cookie"].split("; ")
     assert name == f"{COOKIE}={SESSION}"
     assert {flag.lower() for flag in flags} == {"httponly", "samesite=strict", "path=/"}
@@ -37,6 +38,7 @@ async def test_the_launch_link_becomes_a_session_cookie_once(site: Site) -> None
     # Whoever reads the link later, on the screen or in a history, gets nothing with it.
     again = await site.raw("GET", f"/?token={LAUNCH}")
     assert again.status == 401 and "Set-Cookie" not in again.headers
+    assert CSRF not in str(again.headers)
 
 
 async def test_the_launch_token_is_no_session(site: Site) -> None:
@@ -59,7 +61,8 @@ async def test_token_is_only_exchanged_at_the_root(site: Site) -> None:
 
 
 async def test_a_reused_link_also_leaves_the_address_bar(site: Site) -> None:
-    reply = await site.get(f"/?token={LAUNCH}")
+    await site.raw("GET", f"/?token={LAUNCH}")
+    reply = await site.raw("GET", f"/?token={LAUNCH}", site.session)
     assert (reply.status, reply.headers["Location"]) == (303, "/")
 
 
@@ -79,7 +82,12 @@ async def test_wrong_credentials_are_refused(site: Site, headers: dict[str, str]
 
 
 async def test_bearer_token_works_for_scripts(site: Site) -> None:
-    assert (await site.raw("GET", "/", {"Authorization": f"Bearer {SESSION}"})).status == 200
+    headers = {"Authorization": f"Bearer {SESSION}"}
+    assert (await site.raw("GET", "/", headers)).text == (
+        await site.raw("GET", "/", site.session)
+    ).text
+    reply = await site.raw("GET", "/", headers | {"X-CSRF-Token": CSRF})
+    assert reply.status == 200 and "Nenhum agente ainda" in reply.text
 
 
 async def test_every_route_but_static_needs_the_session(site: Site) -> None:
@@ -95,11 +103,45 @@ async def test_every_route_but_static_needs_the_session(site: Site) -> None:
     assert (await site.raw("GET", "/static/vendor/htmx.min.js")).status == 200
 
 
-async def test_the_token_is_never_echoed(site: Site) -> None:
-    for path in ("/", "/audit", "/nope", f"/nope?q={SESSION}"):
-        reply = await site.get(path)
-        assert SESSION not in reply.text
-        assert SESSION not in str(reply.headers)
+async def test_the_secrets_are_never_echoed(site: Site) -> None:
+    site.core.create_agent("Ana")
+    pages = ("/", "/agents/ana", "/approvals", "/routines", "/channels", "/audit", "/doctor")
+    for path in (*pages, "/nope", f"/nope?q={SESSION}", f"/?token={LAUNCH}x"):
+        for headers in (site.reader, site.session):
+            reply = await site.raw("GET", path, headers)
+            for secret in (SESSION, CSRF):
+                assert secret not in reply.text + str(reply.headers), path
+
+
+# --- the cookie alone: browsers send it to every port of this machine ----------------------------
+
+
+async def test_the_cookie_alone_reads_nothing(site: Site) -> None:
+    """Walks the route table: whatever the address, the answer is the same empty page."""
+    site.core.create_agent("Ana Secreta", permission_mode="full")
+    empty = await site.raw("GET", "/", site.session)
+    assert empty.status == 200 and "/static/app.js" in empty.text
+    assert "Ana" not in empty.text and "pendentes" not in empty.text
+    paths = [
+        example(route.path).replace("/ana", "/ana-secreta")
+        for route in routes(site.app)
+        if "GET" in (getattr(route, "methods", None) or ()) and not route.path.startswith("/bridge")
+    ]
+    assert len(paths) > 8
+    forged = {"Origin": site.origin, "Referer": f"{site.origin}/", "HX-Request": "true"}
+    for path in (*paths, "/nope", "/agents/nope"):
+        for headers in (site.session, site.session | forged):
+            reply = await site.raw("GET", path, headers)
+            assert (reply.status, reply.text) == (200, empty.text), path
+        for wrong in ("wrong", SESSION, ""):
+            reply = await site.raw("GET", path, site.session | {"X-CSRF-Token": wrong})
+            assert reply.status == 403 and "Ana" not in reply.text, path
+        assert (await site.raw("GET", path, {"X-CSRF-Token": CSRF})).status == 401, path
+
+
+async def test_the_empty_page_says_what_to_do_without_javascript(site: Site) -> None:
+    page = (await site.raw("GET", "/", site.session)).text
+    assert "<noscript>" in page and "JavaScript" in page
 
 
 async def test_no_generated_docs(site: Site) -> None:
@@ -137,7 +179,7 @@ async def test_foreign_host_header_is_refused(site: Site, path: str, host: str) 
 
 
 async def test_localhost_is_an_accepted_host(site: Site) -> None:
-    headers = site.session | {"Host": f"localhost:{site.port}"}
+    headers = site.reader | {"Host": f"localhost:{site.port}"}
     assert (await site.raw("GET", "/", headers)).status == 200
 
 
@@ -175,11 +217,6 @@ async def test_every_mutating_route_needs_our_origin(site: Site) -> None:
     bearer = {"Authorization": f"Bearer {SESSION}"}
     assert (await site.raw("POST", "/agents", bearer)).status == 403
     assert site.core.agents.list() == []
-
-
-async def test_pages_carry_the_csrf_token_for_htmx(site: Site) -> None:
-    assert f'hx-headers=\'{{"X-CSRF-Token":"{CSRF}"}}\'' in (await site.get("/")).text
-    assert CSRF not in (await site.raw("GET", "/")).text
 
 
 async def test_referer_stands_in_for_a_missing_origin(site: Site) -> None:

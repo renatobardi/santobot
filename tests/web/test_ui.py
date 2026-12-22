@@ -11,6 +11,7 @@ import pytest
 from fakes.fake_provider import FakeProvider
 from santobot.doctor import CheckResult, DoctorReport, Status
 from santobot.providers.base import PermissionDecision
+from santobot.web.routes_ui import _reveal
 from web import Form, Site, eventually, running_site
 
 XSS = "<script>alert(1)</script>"
@@ -325,6 +326,25 @@ async def test_what_is_approved_cannot_be_disguised(site: Site) -> None:
     assert not [char for char in "\u202e\u200b\x1b\u2066\u2069" if char in page]
     assert "curl \\u202emoc.x\\u200b\\u000d\\u001b" in page
     asking.cancel()
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("a\u3164b", "a\\u3164b"),  # Hangul fillers: letters that draw nothing
+        ("a\u115f\u1160\uffa0b", "a\\u115f\\u1160\\uffa0b"),
+        ("a\u2800b", "a\\u2800b"),  # Braille blank
+        ("a\ufe0f\ufe00\U000e0100\u180bb", "a\\ufe0f\\ufe00\\ue0100\\u180bb"),
+        ("a\u034fb", "a\\u034fb"),
+        ("a\u00a0\u2003\u3000b", "a\\u00a0\\u2003\\u3000b"),
+        ("a\u200d\u00adb", "a\\u200d\\u00adb"),
+        ("\u0301\u0338a", "\\u0301\\u0338a"),  # would be drawn over what comes before the text
+        ("cafe\u0301 ação 日本 한글\nrm -rf", "cafe\u0301 ação 日本 한글\nrm -rf"),
+        ("", ""),
+    ],
+)
+def test_invisible_characters_are_spelled_out(text: str, shown: str) -> None:
+    assert _reveal(text) == shown
 
 
 async def test_the_real_action_is_visible_whatever_the_agent_calls_it(site: Site) -> None:

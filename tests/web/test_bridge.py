@@ -26,6 +26,8 @@ async def working(site: Site, name: str) -> str:
     """The bridge token of a new agent in the middle of a turn: tools only work inside one."""
     site.devin.script = busy
     agent = site.core.create_agent(name)
+    # Devin did not ask about the calls made here, so without a rule each would wait for a human.
+    site.core.add_rule(agent.id, "allow", "Mcp(mcp__santobot__*)")
     site.core.send(agent.id, "trabalhe")
     await eventually(lambda: bool(site.devin.spawned and site.devin.last.prompts))
     return site.devin.last.mcp_servers[0].env["SANTOBOT_BRIDGE_TOKEN"]

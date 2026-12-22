@@ -10,8 +10,8 @@ window that is not the approved app's (Dock, menu bar, another app), whenever th
 tell.
 
 Approval of an app is not approval of what is on its screen: the SantoBot approvals panel must
-never be approvable by a click alone (the web layer has to require a per-request secret), since
-an agent allowed to use a browser app could otherwise click its own requests through.
+never be approvable by such a click, since an agent allowed to use a browser app could otherwise
+click its own requests through. The web layer refuses changes for a while after ``last_input_at``.
 """
 
 from __future__ import annotations
@@ -65,11 +65,19 @@ class ComputerController:
         self._approved: dict[str, set[str]] = {}  # agent_id -> app targets, never persisted
         self._sequence = itertools.count()
         self._input_lock = asyncio.Lock()  # input runs in threads: never interleave two
+        self._last_input: float | None = None
+        self._sending = 0  # inputs still being posted
 
     def forget_agent(self, agent_id: str) -> None:
         """Ask again from now on; call when an agent is removed or its permissions change."""
         self._approved.pop(agent_id, None)
         self._scales.pop(agent_id, None)
+
+    def last_input_at(self) -> float | None:
+        """``time.monotonic()`` of the last synthetic input: now, while one is being sent."""
+        if self._sending:
+            self._last_input = time.monotonic()
+        return self._last_input
 
     async def capture(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
@@ -176,9 +184,21 @@ class ComputerController:
                     target = app.bundle_id or app.name
                     if owner is not None and owner.casefold() != target.casefold():
                         raise ToolError(f"o ponto {at} pertence a {owner}, não a {app.name}")
-                await asyncio.to_thread(post)
+                await self._post(post)
             except (ComputerUnavailable, ValueError) as error:
                 raise ToolError(str(error)) from error
+
+    async def _post(self, post: Callable[[], None]) -> None:
+        def sent(_: asyncio.Future[None]) -> None:
+            self._sending -= 1
+            self._last_input = time.monotonic()
+
+        self._sending += 1
+        self._last_input = time.monotonic()
+        sending = asyncio.ensure_future(asyncio.to_thread(post))
+        sending.add_done_callback(sent)
+        # Shielded: cancelling the call does not stop the thread, which goes on typing.
+        await asyncio.shield(sending)
 
     def _save(self, png: bytes) -> Path:
         self._shots_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

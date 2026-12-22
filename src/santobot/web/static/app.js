@@ -2,17 +2,41 @@
 // events is only ever inserted as text.
 "use strict";
 
-const notice = document.getElementById("aviso");
+const notice = () => document.getElementById("aviso");
 
 function warn(message) {
   const line = document.createElement("p");
   line.className = "notice error";
   line.textContent = message;
-  notice.replaceChildren(line);
+  notice().replaceChildren(line);
 }
 
+// --- the token that shows a request is ours ------------------------------------------------
+
+// The cookie also goes to every other port of this machine, so it is not enough to read or
+// change anything. The token comes once, after the # of the launch link, which no server sees,
+// and is kept where only this very address (port included) can read it.
+const KEPT = "santobot.csrf";
+const given = /^#csrf=([\w-]+)$/.exec(location.hash)?.[1];
+if (given) history.replaceState(null, "", location.href.split("#")[0]);
+let token = "";
+
+const request = (url, options = {}) =>
+  fetch(url, { ...options, cache: "no-store", headers: { "X-CSRF-Token": token } });
+
+const isRefusal = (status) => status === 401 || status === 403;
+
+const askForTheLink = () => warn(
+  "Abra o link impresso pelo `santobot serve`. " +
+    "Se ele já foi usado, encerre o SantoBot no terminal e inicie de novo.",
+);
+
+document.addEventListener("htmx:configRequest", (event) => {
+  event.detail.headers["X-CSRF-Token"] = token;
+});
+
 async function fetchPage(url) {
-  const response = await fetch(url);
+  const response = await request(url);
   if (!response.ok) throw new Error(`${response.status} ${url}`);
   return response.status === 204 ? "" : response.text();
 }
@@ -74,7 +98,7 @@ document.addEventListener("focusout", () => {
   });
 });
 
-const title = document.title;
+let title = document.title;
 
 function showPendingInTitle() {
   const count = Number(document.getElementById("pendentes")?.dataset.count ?? 0);
@@ -83,21 +107,53 @@ function showPendingInTitle() {
 
 const followers = () => [...document.querySelectorAll("[data-refresh]")];
 
+// Server-Sent Events by hand: EventSource cannot send the token. Returns how to stop.
+function listen(url, { onOpen, onEvent }) {
+  const stop = new AbortController();
+  const run = async () => {
+    while (!stop.signal.aborted) {
+      try {
+        const response = await request(url, { signal: stop.signal });
+        if (!response.ok) return; // like EventSource, which only insists on lost connections
+        onOpen();
+        await readEvents(response.body, onEvent);
+      } catch (error) {
+        if (!stop.signal.aborted) console.warn(error);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    }
+  };
+  run();
+  return () => stop.abort();
+}
+
+async function readEvents(body, onEvent) {
+  const reader = body.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    const frames = (pending + value).split("\n\n");
+    pending = frames.pop();
+    for (const frame of frames) {
+      const data = frame.split("\n").find((line) => line.startsWith("data: "));
+      if (data) onEvent(JSON.parse(data.slice("data: ".length)));
+    }
+  }
+}
+
 function followServer() {
-  const source = new EventSource("/events");
-  // Also after a reconnection: whatever happened in between is in the pages, not in the stream.
-  source.addEventListener("open", () => followers().forEach((element) => refreshSoon(element.id)));
-  const kinds = new Set(followers().flatMap((element) => element.dataset.refresh.split(" ")));
-  for (const kind of kinds) {
-    source.addEventListener(kind, (message) => {
-      const event = JSON.parse(message.data);
+  listen("/events", {
+    // Also after a reconnection: whatever happened in between is in the pages, not in the stream.
+    onOpen: () => followers().forEach((element) => refreshSoon(element.id)),
+    onEvent: (event) => {
       for (const element of followers()) {
-        const follows = element.dataset.refresh.split(" ").includes(kind);
+        const follows = element.dataset.refresh.split(" ").includes(event.kind);
         const agent = element.dataset.agent;
         if (follows && (!agent || agent === event.agent_id)) refreshSoon(element.id);
       }
-    });
-  }
+    },
+  });
 }
 
 // --- conversation ----------------------------------------------------------------------------
@@ -106,7 +162,7 @@ function followConversation(log) {
   const scroller = document.getElementById("rolagem");
   const typing = document.getElementById("digitando");
   const typed = typing.querySelector(".text");
-  let source = null;
+  let stop = null;
   let work = Promise.resolve(); // one step at a time, so that events stay in order
 
   const later = (step) => {
@@ -137,9 +193,10 @@ function followConversation(log) {
     });
   };
 
+  const live = log.dataset.live.split(" ");
+
   const open = () => {
-    source = new EventSource(log.dataset.events);
-    source.addEventListener("open", () => later(async () => {
+    const onOpen = () => later(async () => {
       const page = parse(await fetchPage(log.dataset.from));
       const fresh = page.getElementById(log.id);
       const current = document.getElementById(log.id);
@@ -149,30 +206,27 @@ function followConversation(log) {
       }
       if (!fresh || fresh.isEqualNode(current)) return;
       keepingTheEndInView(() => current.replaceWith(document.adoptNode(fresh)));
-    }));
-    for (const kind of log.dataset.live.split(" ")) {
-      source.addEventListener(kind, (message) => {
-        const event = JSON.parse(message.data);
-        later(() => append(event));
-        if (kind === "turn.finished" || kind === "turn.failed") later(stopTyping);
-      });
-    }
-    source.addEventListener("stream.message", (message) => {
-      const { text } = JSON.parse(message.data).payload;
-      later(() => keepingTheEndInView(() => {
-        typing.hidden = false;
-        typed.append(text);
-      }));
     });
+    const onEvent = (event) => {
+      if (live.includes(event.kind)) later(() => append(event));
+      if (event.kind === "turn.finished" || event.kind === "turn.failed") later(stopTyping);
+      if (event.kind === "stream.message") {
+        later(() => keepingTheEndInView(() => {
+          typing.hidden = false;
+          typed.append(event.payload.text);
+        }));
+      }
+    };
+    stop = listen(log.dataset.events, { onOpen, onEvent });
   };
 
   // Browsers allow six connections per server: hidden tabs give theirs back.
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
-      source?.close();
-      source = null;
+      stop?.();
+      stop = null;
       later(stopTyping);
-    } else if (!source) {
+    } else if (!stop) {
       open();
     }
   });
@@ -198,22 +252,52 @@ document.addEventListener("change", (event) => {
   }
 });
 
-document.addEventListener("htmx:beforeRequest", () => notice.replaceChildren());
+document.addEventListener("htmx:beforeRequest", () => notice().replaceChildren());
 
 document.addEventListener("htmx:responseError", (event) => {
   const { status } = event.detail.xhr;
-  warn(
-    status === 401 || status === 403
-      ? "Sua sessão terminou. Abra o SantoBot pelo link mostrado no terminal."
-      : `O SantoBot não conseguiu atender ao pedido (erro ${status}).`,
-  );
+  if (isRefusal(status)) askForTheLink();
+  else warn(`O SantoBot não conseguiu atender ao pedido (erro ${status}).`);
 });
 
-document.addEventListener("htmx:sendError", () => {
+const warnOfSilence = () =>
   warn("O SantoBot não respondeu. Confira se ele ainda está aberto no terminal.");
-});
 
-const conversation = document.getElementById("historico");
-if (conversation) followConversation(conversation);
-followServer();
-showPendingInTitle();
+document.addEventListener("htmx:sendError", warnOfSilence);
+
+// --- start -------------------------------------------------------------------------------------
+
+// The page for this address, or null if no token opens it. One that came in the address is only
+// kept once it works: any site can link to us with a made-up one.
+async function loadPage() {
+  for (const candidate of [given, localStorage.getItem(KEPT)]) {
+    if (!candidate) continue;
+    token = candidate;
+    const response = await request(location.href);
+    if (isRefusal(response.status)) continue;
+    localStorage.setItem(KEPT, token);
+    return response;
+  }
+  return null;
+}
+
+async function start() {
+  const response = await loadPage();
+  if (!response) return askForTheLink();
+  const text = await response.text();
+  if (!response.headers.get("Content-Type")?.startsWith("text/html")) return warn(text);
+  const page = parse(text);
+  title = page.title;
+  document.title = title;
+  document.body.replaceChildren(...page.body.childNodes);
+  htmx.process(document.body);
+  const conversation = document.getElementById("historico");
+  if (conversation) followConversation(conversation);
+  followServer();
+  showPendingInTitle();
+}
+
+start().catch((error) => {
+  console.warn(error);
+  warnOfSilence();
+});

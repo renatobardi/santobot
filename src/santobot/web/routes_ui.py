@@ -34,9 +34,20 @@ class NotFound(HTTPException):
         super().__init__(404, message)
 
 
+class Busy(HTTPException):
+    """An agent has just used the mouse or the keyboard: the click may be its own."""
+
+    def __init__(self, seconds: int) -> None:
+        super().__init__(
+            409,
+            "Um agente acabou de usar o mouse ou o teclado — "
+            f"entrada sintética recente: aguarde {seconds} s e tente de novo.",
+        )
+
+
 def _layout(request: Request) -> dict[str, Any]:
     core: Core = request.app.state.core
-    return {"pending_count": len(core.approvals.pending()), "csrf": request.app.state.csrf}
+    return {"pending_count": len(core.approvals.pending())}
 
 
 def _local(ts: str) -> str:
@@ -47,14 +58,27 @@ def _pretty(value: object) -> str:
     return json.dumps(value, indent=2, ensure_ascii=False)
 
 
+# Drawn as nothing or as a space, though their categories are those of letters and marks:
+# Hangul fillers, the Braille blank, the grapheme joiner and the variation selectors.
+_BLANK = re.compile(
+    "[\u115f\u1160\u3164\uffa0\u2800\u034f\u17b4\u17b5\u180b-\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef]"
+)
+
+
 def _reveal(text: str) -> str:
     """Spell out characters that would hide or reorder what the human is about to approve."""
-    return "".join(
-        f"\\u{ord(char):04x}"
-        if char != "\n" and unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp")
-        else char
-        for char in text
-    )
+    shown = []
+    leading = True  # marks at the start would be drawn over whatever comes before the text
+    for char in text:
+        category = unicodedata.category(char)
+        leading = leading and category == "Mn"
+        hidden = (
+            (category in ("Cc", "Cf", "Zl", "Zp", "Zs") and char not in "\n ")
+            or leading
+            or _BLANK.match(char)
+        )
+        shown.append(f"\\u{ord(char):04x}" if hidden else char)
+    return "".join(shown)
 
 
 def _source(source: str) -> str:
@@ -140,6 +164,11 @@ def unauthorized_page(request: Request) -> Response:
     return Response(
         _templates.get_template("unauthorized.html").render(), 401, media_type="text/html"
     )
+
+
+def shell_page(request: Request) -> Response:
+    # Not `render` either: a session alone does not prove that our own page is asking.
+    return Response(_templates.get_template("shell.html").render(), media_type="text/html")
 
 
 async def _core(request: Request) -> Core:
