@@ -47,6 +47,7 @@ def _by(actor: str) -> str:
 _WORKSPACE_CATEGORIES = frozenset({"workspace_read", "shell_read", "build_test"})
 # How much each permission mode releases without asking; higher releases more.
 _MODE_RANK = {"ask": 0, "accept_edits": 1, "smart": 2, "full_sandbox": 3, "full": 4}
+_UNCONFIRMED = "não foi possível confirmar quem fez este pedido"
 _TOO_DEEP = "limite de encadeamento entre agentes atingido"
 _TOO_MANY = "limite de mensagens/tarefas por turn atingido"
 _TOO_MANY_PER_ROOT = "limite total de turns entre agentes para este pedido atingido"
@@ -254,11 +255,15 @@ class Messaging:
                 sender = task.source.removeprefix("agent:")
             elif task.source.startswith("routine:"):  # fired by the clock, or by someone
                 blocked = "routine.blocked"  # tells the scheduler that this was no failure
-                sender = (self._wake_event(task.id) or {}).get("by")
+                wake = self._wake_event(task.id)
+                if wake is None:
+                    reason = _UNCONFIRMED
+                else:
+                    sender = wake.get("by")
             elif task.source.startswith("channel:"):
                 wake = self._wake_event(task.id)
                 if wake is None:
-                    reason = "não foi possível confirmar quem fez este pedido"
+                    reason = _UNCONFIRMED
                 elif wake["by"] != _HUMAN:
                     sender = wake["by"]
         if sender is not None:

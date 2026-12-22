@@ -1350,3 +1350,10 @@ async def test_a_turn_the_wake_rule_refused_is_no_failure_to_follow(rig: Rig, ob
     rig.agents.set_permission_mode("ana", PermissionMode.ASK)
     rig.scheduler.handle_task_finished(rig.queue.finish(source.id, status="failed", error=reason))
     assert rig.statuses(follower) == []
+
+
+async def test_a_turn_the_clock_fired_may_run(rig: Rig) -> None:
+    rig.routine()
+    await fire_timed(rig)
+    assert rig.messaging.may_run(rig.enqueued[0]) is None
+    assert rig.audit.list(kind="routine.blocked") == []

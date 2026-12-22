@@ -726,7 +726,13 @@ def test_a_restricted_full_sender_does_not_reach_other_workspaces(box: Box, tmp_
 def test_may_run_ignores_turns_no_agent_asked_for(box: Box) -> None:
     box.agents.set_permission_mode("bob", "full")
     assert box.messaging.may_run(box.queue.enqueue("bob", "x")) is None
-    assert box.messaging.may_run(box.queue.enqueue("bob", "x", source="routine:1")) is None
+
+
+def test_a_routine_turn_without_its_firing_on_record_does_not_run(box: Box) -> None:
+    task = box.queue.enqueue("bob", "x", source="routine:1")
+    assert box.messaging.may_run(task) == "não foi possível confirmar quem fez este pedido"
+    [event] = box.audit.list(kind="routine.blocked")
+    assert event.task_id == task.id
 
 
 @pytest.mark.parametrize(("operation", "kind"), [("message", "message"), ("item", "work_item")])
