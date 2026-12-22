@@ -9,14 +9,15 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 from santobot.audit import Audit
 from santobot.db import Database
-from santobot.redact import redact_obj
+from santobot.permissions.rules import Action, Rule, narrowest_rule
+from santobot.redact import redact, redact_obj
 from santobot.timeutil import to_iso, utcnow
 
 
@@ -54,6 +55,8 @@ class ApprovalBroker:
         self._now = now
         self._waiters: dict[int, asyncio.Future[bool]] = {}
         self._raw: dict[int, str] = {}  # unredacted requests, never written anywhere
+        # What each pending request would do, and who can tell whether a rule would settle it.
+        self._standing: dict[int, tuple[Sequence[Action], Callable[[Rule], bool]]] = {}
 
     async def request(
         self,
@@ -65,8 +68,14 @@ class ApprovalBroker:
         detail: Mapping[str, Any] | None = None,
         reason: str = "",
         task_id: int | None = None,
+        actions: Sequence[Action] = (),
+        covered_by: Callable[[Rule], bool] | None = None,
     ) -> bool:
-        """Suspend until a human approves (True) or the request is rejected or expires (False)."""
+        """Suspend until a human approves (True) or the request is rejected or expires (False).
+
+        ``covered_by`` says whether the request would need nobody if the agent had one more
+        allow rule; with it and ``actions`` the human can approve for good.
+        """
         fields = {"rule": rule, "title": title, "detail": detail or {}, "reason": reason}
         # Plain JSON types, storable as UTF-8.
         text = json.dumps(fields, ensure_ascii=False, default=str)
@@ -95,6 +104,8 @@ class ApprovalBroker:
         waiter: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
         self._waiters[approval_id] = waiter
         self._raw[approval_id] = raw
+        if covered_by is not None:
+            self._standing[approval_id] = (tuple(actions), covered_by)
         try:
             return await waiter
         except asyncio.CancelledError:
@@ -103,6 +114,7 @@ class ApprovalBroker:
         finally:
             self._waiters.pop(approval_id, None)
             self._raw.pop(approval_id, None)
+            self._standing.pop(approval_id, None)
 
     def decide(
         self, approval_ids: Iterable[int], *, approve: bool, decided_by: str = "human"
@@ -119,6 +131,24 @@ class ApprovalBroker:
         for approval in decided:
             self._wake(approval.id, approve)
         return decided
+
+    def standing_rule(self, approval_id: int) -> str | None:
+        """The narrowest allow rule that would have spared the human this pending request."""
+        actions = self._standing[approval_id][0] if approval_id in self._standing else ()
+        rules = filter(None, map(narrowest_rule, actions))
+        return next((rule.text for rule in rules if self.covers(approval_id, rule)), None)
+
+    def covers(self, approval_id: int, rule: Rule) -> bool:
+        """Whether, with ``rule`` allowed, this pending request would not have been asked."""
+        if approval_id not in self._standing or not self._waiting(approval_id):
+            return False
+        if redact(rule.text) != rule.text:  # a rule is stored and shown: it may name no secret
+            return False
+        return self._standing[approval_id][1](rule)
+
+    def _waiting(self, approval_id: int) -> bool:
+        waiter = self._waiters.get(approval_id)
+        return waiter is not None and not waiter.done()
 
     def pending(self, agent_id: str | None = None) -> list[Approval]:
         """Oldest first."""

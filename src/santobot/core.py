@@ -175,6 +175,25 @@ class Core:
         self._permissions_changed(agent_id, {"rule_added": canonical, "effect": effect})
         return added
 
+    def approve_always(self, approval_id: int, rule: str) -> AgentRule:
+        """Approve a pending request and keep ``rule`` so that the like of it is not asked again.
+
+        Raises ``ValueError`` when the rule would not have spared this very request: then nothing
+        is approved and nothing is stored.
+        """
+        wanted = parse_rule(rule)
+        approval = next((a for a in self.approvals.pending() if a.id == approval_id), None)
+        if approval is None or not self.approvals.covers(approval_id, wanted):
+            raise ValueError("rule does not cover the request")
+        added = self.add_rule(approval.agent_id, "allow", wanted.text)
+        self.audit.record(
+            "approval.rule_created",
+            agent_id=approval.agent_id,
+            payload={"approval_id": approval_id, "rule_id": added.id, "rule": added.rule},
+        )
+        self.approvals.decide([approval_id], approve=True)
+        return added
+
     def remove_rule(self, agent_id: str, rule_id: int) -> bool:
         allowing = [r.id for r in self.agents.rules(agent_id) if r.effect == "allow"]
         removed = self.agents.remove_rule(agent_id, rule_id)

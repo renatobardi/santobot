@@ -331,6 +331,110 @@ async def test_deciding_what_is_no_longer_pending_says_so(site: Site) -> None:
     assert "1 pedido já não estava pendente" in reply.text
 
 
+async def test_approving_always_turns_the_request_into_a_rule(site: Site) -> None:
+    answers: list[PermissionDecision] = []
+
+    async def run(provider: FakeProvider, prompt: str) -> None:
+        answers.append(await provider.permission(f"Exec({prompt})", prompt))
+
+    site.devin.script = run
+    site.core.create_agent("Ana")
+    site.core.send("ana", "git status")
+    await eventually(lambda: len(site.core.approvals.pending()) == 1)
+    [approval] = site.core.approvals.pending()
+    page = (await site.get("/approvals")).text
+    assert "Aprovar sempre" in page and 'value="Exec(git status)"' in page
+
+    path = f"/approvals/{approval.id}/always"
+    reply = await site.post(path, {"rule": "Exec(git status)"}, hx=True)
+    assert reply.status == 200 and "<html" not in reply.text
+    await site.core.supervisor.wait_idle("ana")
+    [rule] = site.core.agents.rules("ana")
+    assert (rule.effect, rule.rule) == ("allow", "Exec(git status)")
+    [decided] = site.core.approvals.recent()
+    assert (decided.status, decided.decided_by) == ("approved", "human")
+    [event] = [e for e in site.core.audit.list() if e.kind == "approval.rule_created"]
+    assert event.agent_id == "ana"
+    assert event.payload == {
+        "approval_id": approval.id,
+        "rule_id": rule.id,
+        "rule": "Exec(git status)",
+    }
+
+    # The same command, flags or not, no longer asks; another one still does.
+    site.core.send("ana", "git status --short")
+    await site.core.supervisor.wait_idle("ana")
+    assert answers == [PermissionDecision.ALLOW] * 2
+    assert site.core.approvals.pending() == []
+    site.core.send("ana", "git commit -m x")
+    await eventually(lambda: len(site.core.approvals.pending()) == 1)
+    assert "Exec(git status)" in (await site.get("/agents/ana")).text
+
+
+async def test_the_rule_can_be_edited_but_has_to_cover_the_request(site: Site) -> None:
+    async def run(provider: FakeProvider, prompt: str) -> None:
+        await provider.permission(f"Exec({prompt})", prompt)
+
+    site.devin.script = run
+    site.core.create_agent("Ana")
+    site.core.send("ana", "git status")
+    await eventually(lambda: len(site.core.approvals.pending()) == 1)
+    [approval] = site.core.approvals.pending()
+    path = f"/approvals/{approval.id}/always"
+
+    for rule in ("Exec(git commit)", "Read(**)", "not a rule", ""):
+        reply = await site.post(path, {"rule": rule}, hx=True)
+        assert reply.status == 422, rule
+    assert "não cobre este pedido" in (await site.post(path, {"rule": "Read(**)"}, hx=True)).text
+    assert site.core.agents.rules("ana") == []
+    assert [a.id for a in site.core.approvals.pending()] == [approval.id]
+
+    assert (await site.post(path, {"rule": "Exec(git)"}, hx=True)).status == 200  # wider
+    await site.core.supervisor.wait_idle("ana")
+    assert [r.rule for r in site.core.agents.rules("ana")] == ["Exec(git)"]
+    # Already answered: nothing happens twice.
+    assert (await site.post(path, {"rule": "Exec(git)"}, hx=True)).status == 422
+    assert len(site.core.agents.rules("ana")) == 1
+
+
+async def test_a_secret_never_becomes_a_rule(site: Site) -> None:
+    command = "deploy --token ghp_" + "a1B2c3D4" * 5
+
+    async def run(provider: FakeProvider, prompt: str) -> None:
+        await provider.permission("Exec(deploy)", command)
+
+    site.devin.script = run
+    site.core.send(site.core.create_agent("Ana").id, "x")
+    await eventually(lambda: len(site.core.approvals.pending()) == 1)
+    [approval] = site.core.approvals.pending()
+    assert approval.redacted
+    assert "Aprovar sempre" not in (await site.get("/approvals")).text
+    path = f"/approvals/{approval.id}/always"
+    assert (await site.post(path, {"rule": f"Exec({command})"})).status == 422
+    assert site.core.agents.rules("ana") == []
+    # A rule that names no secret is still fine for the same request.
+    assert (await site.post(path, {"rule": "Exec(deploy)"}, hx=True)).status == 200
+
+
+async def test_what_the_organisation_asks_cannot_be_approved_for_good(tmp_path: Path) -> None:
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"permissions": {"ask": ["Exec(docker)"]}}))
+    async with running_site(tmp_path / "home", {"SANTOBOT_ORG_POLICY": str(policy)}) as site:
+
+        async def run(provider: FakeProvider, prompt: str) -> None:
+            await provider.permission("Exec(docker)", prompt)
+
+        site.devin.script = run
+        site.core.send(site.core.create_agent("Ana").id, "docker ps")
+        await eventually(lambda: len(site.core.approvals.pending()) == 1)
+        [approval] = site.core.approvals.pending()
+        assert "Aprovar sempre" not in (await site.get("/approvals")).text
+        reply = await site.post(f"/approvals/{approval.id}/always", {"rule": "Exec(docker ps)"})
+        assert reply.status == 422
+        assert site.core.agents.rules("ana") == []
+        assert len(site.core.approvals.pending()) == 1
+
+
 async def test_organisation_requirements_are_marked(tmp_path: Path) -> None:
     policy = tmp_path / "policy.json"
     policy.write_text(json.dumps({"permissions": {"ask": ["Exec(docker)"]}}))

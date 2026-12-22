@@ -460,10 +460,24 @@ class AgentRuntime:
             self._record("policy.invalid_rule", {"rule": rule})
 
     def _judge(
-        self, actions: Sequence[Action], *, recognised: bool, asked_by_provider: bool
+        self,
+        actions: Sequence[Action],
+        *,
+        recognised: bool,
+        asked_by_provider: bool,
+        supposing: tuple[Rule, OrgPolicy] | None = None,
     ) -> Decision:
-        """The strictest decision over all of ``actions``."""
-        org, agent = self._org_policy(), self._agent_policy()
+        """The strictest decision over all of ``actions``.
+
+        ``supposing`` asks what it would be with one more allow rule, under the given policy of
+        the organisation: a question from the UI, which must not disturb the running turn.
+        """
+        agent = self._agent_policy()
+        if supposing is None:
+            org = self._org_policy()
+        else:
+            org = supposing[1]
+            agent = replace(agent, allow=(*agent.allow, supposing[0]))
         decisions = [decide(a, agent, org, asked_by_provider=asked_by_provider) for a in actions]
         worst = max(decisions, key=lambda d: (_SEVERITY[d.effect], d.org), default=None)
         if worst is not None and (recognised or worst.effect is Effect.DENY):
@@ -483,13 +497,23 @@ class AgentRuntime:
     ) -> Decision:
         """ALLOW or DENY, asking the human when needed."""
 
-        def judge() -> Decision:
+        def judge(supposing: tuple[Rule, OrgPolicy] | None = None) -> Decision:
             decision = self._judge(
-                actions, recognised=recognised, asked_by_provider=asked_by_provider
+                actions,
+                recognised=recognised,
+                asked_by_provider=asked_by_provider,
+                supposing=supposing,
             )
             if asks_by_itself(tool, decision):
                 return Decision(Effect.ALLOW, "A própria ferramenta pede aprovação.")
             return decision
+
+        def covered_by(rule: Rule) -> bool:
+            try:
+                org = self._deps.org_policy()
+            except Exception:  # unreadable policy: nothing is released
+                return False
+            return judge((rule, org)).effect is Effect.ALLOW
 
         task = self._task
         try:
@@ -508,6 +532,8 @@ class AgentRuntime:
                 detail={**detail, "org": decision.org, "policy_rule": decision.rule},
                 reason=decision.reason,
                 task_id=task.id,
+                actions=actions,
+                covered_by=covered_by,
             )
             if not approved or self._cancelling or self._task is not task:
                 return Decision(Effect.DENY, "Não aprovado pelo usuário.")
