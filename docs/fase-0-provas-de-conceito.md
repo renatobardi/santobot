@@ -64,9 +64,15 @@ O que o SantoBot faz:
    (Linux), ou o caminho em `SANTOBOT_ORG_POLICY`. Formato igual ao config do
    Devin, mais `{"modes": {"full": false}}` para vetar o modo full.
 2. Observa o Devin: se `bypass` não vem em `availableModes`, o modo full não é
-   oferecido; e se o Devin pede aprovação **mesmo em bypass**, isso só acontece
-   por exigência da política da org — o pedido vai para o humano, nunca é
-   respondido automaticamente.
+   oferecido; e se o Devin pede aprovação **mesmo em bypass** por algo que não
+   seja um comando (Write, Fetch, MCP), isso só acontece por exigência da
+   política da org — o pedido vai para o humano, nunca é respondido
+   automaticamente. Para comandos é diferente: o SantoBot põe `Exec(*)` em `ask`
+   nos modos smart/full/full em sandbox para que o motor de permissões seja
+   consultado (o Devin então informa `Exec(<programa>)` ou
+   `Exec(<programa> <1º argumento>)`, sem dizer qual regra o fez perguntar), e
+   quem decide é o motor. Um `ask` de comando que exista só na política do
+   Devin é, por isso, indistinguível do nosso.
 3. Arquivo de política ilegível ou inválido é erro, nunca "sem restrições".
 
 ## #5 — Sandbox

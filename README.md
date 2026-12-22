@@ -36,7 +36,10 @@ santobot serve --open
 ```
 
 Sobe o servidor em `127.0.0.1` numa porta aleatória e imprime um link de uso único. O painel só
-aceita a sessão criada por esse link.
+aceita a sessão criada por esse link (precisa de JavaScript; se o navegador perder o armazenamento
+local, reinicie o `serve` para obter outro link). Depois que um agente usa mouse ou teclado, o
+painel recusa por 5 s tudo que amplia poderes (aprovar, subir modo, criar regra allow); pausar,
+cancelar e rejeitar funcionam sempre.
 
 No painel: agentes (chat ao vivo, fila, permissões, memória), aprovações, routines, canais e
 tarefas delegadas, auditoria e o doctor.
@@ -71,7 +74,7 @@ Modos por agente:
 |---|---|
 | `ask` | só as categorias marcadas (padrão: ler o workspace e ferramentas `santo_*` de leitura) |
 | `accept_edits` | + editar arquivos do workspace |
-| `smart` | + o que o Devin julgar seguro |
+| `smart` | + comandos de leitura e de build/test; o resto pergunta |
 | `full_sandbox` | tudo **dentro** do sandbox do Devin (Exec, MCP e arquivos do workspace); App, Browser e caminhos de fora continuam pedindo aprovação |
 | `full` | tudo, exceto o que a organização ou o agente negam ou mandam perguntar |
 
@@ -81,6 +84,15 @@ categorias > allow da org > perguntar.
 Regras usam a sintaxe do Devin (`Exec(git status)`, `Read(docs/**)`, `Write(**)`,
 `Fetch(domain:example.com)`, `Mcp(...)`) mais duas do SantoBot: `Browser(domain:…)` e
 `App(<bundle id no macOS | nome do .exe no Windows>)`.
+
+Em `smart`, `full` e `full_sandbox` o SantoBot manda o Devin consultar o app a cada comando de
+shell, para que os deny e a proteção de `~/.santobot` valham de verdade; quem decide é o motor de
+permissões, sem interromper você quando nada proíbe. Apertar permissões (novo deny/ask, tirar
+allow, baixar o modo) cancela o turno em andamento.
+
+Entre agentes: um agente só acorda outro que não tenha mais poder que ele — modo igual ou menor,
+as mesmas regras deny/ask, nada liberado sobre uma pasta de projeto que o remetente não alcança.
+`full_sandbox` só acorda `full_sandbox`. Mensagens enviadas por você no painel não têm essa trava.
 
 Política da organização: arquivo JSON no formato da config do Devin, mais `{"modes": {"full": false}}`
 para proibir modos. Lido de `SANTOBOT_ORG_POLICY`, `/Library/Application Support/SantoBot/policy.json`,
@@ -114,7 +126,10 @@ Não verificado:
 - **Eventos reais de mouse/teclado** e a leitura da janela sob o ponteiro no macOS: testados só com
   backends falsos. Exigem permissão de Acessibilidade e Gravação de Tela.
 - A **tabela de política da organização do Devin** não é exposta pelo CLI; o SantoBot aplica só o
-  arquivo de política próprio e o que o Devin recusar em tempo de execução.
+  arquivo de política próprio e o que o Devin recusar em tempo de execução. Consequência: uma regra
+  **ask de comando** que exista só na política do Devin (nuvem) é respondida automaticamente em modo
+  `full` — espelhe essas regras no arquivo de política do SantoBot. Deny do Devin continua valendo.
+- Navegadores além do Chrome (Safari, Firefox, Edge) não foram testados com o painel.
 
 Segurança — riscos residuais aceitos nesta versão:
 
@@ -131,5 +146,12 @@ Segurança — riscos residuais aceitos nesta versão:
   `full_sandbox` ou não dar `Exec` amplo.
 - **Redação** é heurística: cobre os formatos comuns de chave/token, não todos.
 - Corrida de symlink (TOCTOU) entre a decisão e a escrita não é fechada.
-- Em modo `full` com deny de `Read(**/…)` da organização, comandos como `cd src && pytest` passam a
-  pedir aprovação (conservador de propósito).
+- Em modo `full` com deny de `Read(**/…)`, comandos que leem pastas inteiras (`grep -r x .`,
+  `cd src && pytest`) passam a pedir aprovação (conservador de propósito).
+- Cookie de sessão é enviado a qualquer porta de 127.0.0.1; sozinho ele não lê nem escreve nada (o
+  segundo segredo fica no armazenamento do navegador, isolado por porta), mas um processo que leia o
+  perfil do navegador obtém os dois.
+- Um agente com controle de tela sobre o **seu** navegador ainda pode agir por vias indiretas
+  (devtools, agendar um clique). Não dê `App(<navegador>)` a agentes em quem não confia.
+- Mudança no arquivo de política da organização só vale a partir do próximo turno.
+- Prompts de routines ficam gravados sem redação; dependências sem lockfile.
