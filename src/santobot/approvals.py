@@ -34,17 +34,17 @@ class Approval:
     decided_by: str | None
     created_at: str
     decided_at: str | None
+    redacted: bool  # the stored text hides something: see ``ApprovalBroker.raw_detail``
 
 
 def _approval(row: sqlite3.Row) -> Approval:
-    return Approval(**{**dict(row), "detail": json.loads(row["detail"])})
-
-
-def _clean(fields: Mapping[str, Any]) -> dict[str, Any]:
-    """Plain JSON types, storable as UTF-8 and without secrets."""
-    text = json.dumps(fields, ensure_ascii=False, default=str)
-    clean: dict[str, Any] = redact_obj(json.loads(text.encode("utf-8", "replace")))
-    return clean
+    return Approval(
+        **{
+            **dict(row),
+            "detail": json.loads(row["detail"]),
+            "redacted": bool(row["redacted"]),
+        }
+    )
 
 
 class ApprovalBroker:
@@ -53,6 +53,7 @@ class ApprovalBroker:
         self._audit = audit
         self._now = now
         self._waiters: dict[int, asyncio.Future[bool]] = {}
+        self._raw: dict[int, str] = {}  # unredacted requests, never written anywhere
 
     async def request(
         self,
@@ -66,12 +67,17 @@ class ApprovalBroker:
         task_id: int | None = None,
     ) -> bool:
         """Suspend until a human approves (True) or the request is rejected or expires (False)."""
-        clean = _clean({"rule": rule, "title": title, "detail": detail or {}, "reason": reason})
+        fields = {"rule": rule, "title": title, "detail": detail or {}, "reason": reason}
+        # Plain JSON types, storable as UTF-8.
+        text = json.dumps(fields, ensure_ascii=False, default=str)
+        raw = text.encode("utf-8", "replace").decode("utf-8")
+        plain = json.loads(raw)
+        clean = redact_obj(plain)
         with self._db.transaction():
             approval_id = self._db.execute(
                 "INSERT INTO approvals"
-                "(agent_id, task_id, origin, rule, title, detail, reason, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "(agent_id, task_id, origin, rule, title, detail, reason, created_at, redacted) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     agent_id,
                     task_id,
@@ -81,12 +87,14 @@ class ApprovalBroker:
                     json.dumps(clean["detail"], ensure_ascii=False),
                     clean["reason"],
                     to_iso(self._now()),
+                    int(clean != plain),
                 ),
             ).lastrowid
             assert approval_id is not None  # an INSERT always sets it
             self._record("approval.requested", self._get(approval_id))
         waiter: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
         self._waiters[approval_id] = waiter
+        self._raw[approval_id] = raw
         try:
             return await waiter
         except asyncio.CancelledError:
@@ -94,6 +102,7 @@ class ApprovalBroker:
             raise
         finally:
             self._waiters.pop(approval_id, None)
+            self._raw.pop(approval_id, None)
 
     def decide(
         self, approval_ids: Iterable[int], *, approve: bool, decided_by: str = "human"
@@ -125,8 +134,12 @@ class ApprovalBroker:
         rows = self._db.query("SELECT * FROM approvals ORDER BY id DESC LIMIT ?", (limit,))
         return [_approval(row) for row in rows]
 
-    def expire_for_task(self, task_id: int) -> int:
-        return self._expire("task_id = ?", task_id)
+    def raw_detail(self, approval_id: int) -> str | None:
+        """The request exactly as it will run, for the human to judge; ``None`` once resolved.
+
+        A JSON object with the keys ``rule``, ``title``, ``detail`` and ``reason``.
+        """
+        return self._raw.get(approval_id)
 
     def expire_for_agent(self, agent_id: str) -> int:
         return self._expire("agent_id = ?", agent_id)
@@ -167,6 +180,7 @@ class ApprovalBroker:
         return _approval(self._db.query_one("SELECT * FROM approvals WHERE id = ?", (approval_id,)))
 
     def _wake(self, approval_id: int, approved: bool) -> None:
+        self._raw.pop(approval_id, None)
         waiter = self._waiters.get(approval_id)
         if waiter is not None and not waiter.done():
             waiter.set_result(approved)

@@ -33,6 +33,7 @@ class PermissionRequest:
     tool_kind: str | None
     raw_input: dict[str, Any]
     options: tuple[PermissionOption, ...]
+    paths: tuple[str, ...] = ()  # every file the tool call says it touches
 
 
 class PermissionDecision(Enum):
@@ -90,6 +91,22 @@ class ClientHandlers(Protocol):
     async def on_permission(self, request: PermissionRequest) -> PermissionDecision: ...
     async def read_text_file(self, path: str, line: int | None, limit: int | None) -> str: ...
     async def write_text_file(self, path: str, content: str) -> None: ...
+
+
+class NoHandlers:
+    """For a session with nobody to answer: every request is refused, events are ignored."""
+
+    async def on_event(self, event: ProviderEvent) -> None:
+        pass
+
+    async def on_permission(self, request: PermissionRequest) -> PermissionDecision:
+        return PermissionDecision.REJECT
+
+    async def read_text_file(self, path: str, line: int | None, limit: int | None) -> str:
+        raise FsDenied("no handlers")
+
+    async def write_text_file(self, path: str, content: str) -> None:
+        raise FsDenied("no handlers")
 
 
 class AgentProvider(Protocol):

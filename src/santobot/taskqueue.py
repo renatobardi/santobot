@@ -141,6 +141,16 @@ class TaskQueue:
         )
         return cursor.rowcount == 1
 
+    def cancel_queued_for_work_item(self, work_item_id: int, agent_id: str) -> builtins.list[Task]:
+        """Cancel what the agent has not started yet for that work item, oldest first."""
+        with self._db.transaction():
+            rows = self._db.query(
+                "SELECT id FROM tasks WHERE work_item_id = ? AND agent_id = ? "
+                "AND status = 'queued' ORDER BY id",
+                (work_item_id, agent_id),
+            )
+            return [self.get(row["id"]) for row in rows if self.cancel_queued(row["id"])]
+
     def recover_interrupted(self) -> builtins.list[Task]:
         """At startup: whatever is still 'running' was cut off when the process died."""
         with self._db.transaction():

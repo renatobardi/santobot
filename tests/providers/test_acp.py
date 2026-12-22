@@ -190,6 +190,7 @@ async def test_tool_call_and_update_translation(rig: Rig) -> None:
                 "title": "Read file",
                 "kind": "read",
                 "rawInput": {"file_path": "/w/a.txt"},
+                "locations": [{"path": "/w/a.txt", "line": 3}, {"path": "/w/b.txt"}],
             }
         },
         {
@@ -220,6 +221,7 @@ async def test_tool_call_and_update_translation(rig: Rig) -> None:
                 "tool_kind": "execute",
                 "command": "echo done",
                 "path": None,
+                "paths": [],
                 "raw_input": {"command": "echo done"},
             },
         ),
@@ -231,6 +233,7 @@ async def test_tool_call_and_update_translation(rig: Rig) -> None:
                 "tool_kind": "read",
                 "command": None,
                 "path": "/w/a.txt",
+                "paths": ["/w/a.txt", "/w/b.txt"],
                 "raw_input": {"file_path": "/w/a.txt"},
             },
         ),
@@ -286,12 +289,16 @@ async def test_permission_request_is_translated(rig: Rig) -> None:
 
 
 async def test_permission_command_falls_back_to_raw_input(rig: Rig) -> None:
-    step = permission(_meta={}, rawInput={"command": "ls"}, title="Run", kind="execute")
+    where = [{"path": "/a"}, {"path": "/b"}]
+    step = permission(
+        _meta={}, rawInput={"command": "ls"}, title="Run", kind="execute", locations=where
+    )
     provider = await rig.ready({"turns": [[step]]})
     await provider.prompt("go")
     request = rig.handlers.permissions[0]
     assert (request.rule, request.command, request.title) == ("", "ls", "Run")
     assert request.tool_kind == "execute"
+    assert request.paths == ("/a", "/b")
 
 
 @pytest.mark.parametrize(
@@ -386,7 +393,7 @@ async def test_load_failure_falls_back_to_new_session(rig: Rig) -> None:
     await provider.start()
     session = await provider.open_session(cwd=rig.tmp, resume_session_id="gone")
     assert (session.session_id, session.resumed) == ("steady-chips", False)
-    assert [e.replay for e in rig.handlers.events] == [False]
+    assert rig.handlers.events == []  # what the failed load or an unknown session sent
 
 
 async def test_resume_without_capability_uses_new_session(rig: Rig) -> None:
@@ -470,6 +477,28 @@ async def test_close_is_idempotent_and_kills_stubborn_agent(rig: Rig) -> None:
     assert not provider.alive
     grandchild = rig.entries("grandchild")[0]["grandchild"]
     assert await wait_gone(pid, grandchild)
+
+
+async def test_cancelled_close_still_kills_the_agent(rig: Rig) -> None:
+    provider = rig.provider({"ignore_eof": True})
+    await provider.start()
+    pid = rig.entries("argv")[0]["pid"]
+    closing = asyncio.create_task(provider.close())
+    await rig.until(lambda: bool(rig.entries("grandchild")))
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert await wait_gone(pid, rig.entries("grandchild")[0]["grandchild"])
+
+
+async def test_updates_of_another_session_are_ignored(rig: Rig) -> None:
+    turn = [{**chunk("de outra sessão"), "session": "old-id"}, chunk("desta")]
+    provider = rig.provider({"load_error": True, "turns": [turn]})
+    await provider.start()
+    await provider.open_session(cwd=rig.tmp, resume_session_id="old-id")
+    rig.handlers.events.clear()
+    assert (await provider.prompt("go")).text == "desta"
+    assert [e.data for e in rig.handlers.events] == [{"text": "desta"}]
 
 
 async def test_agent_dying_during_initialize(rig: Rig) -> None:

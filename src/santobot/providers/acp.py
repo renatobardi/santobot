@@ -146,7 +146,8 @@ class AcpProvider:
             except ProviderCrashed:
                 raise
             except ProviderError:
-                pass  # unknown or unreadable session: start a new one
+                # Unknown or unreadable session: start a new one. The replay may still come.
+                self._session_id = None
             else:
                 return self._session_info(resume_session_id, True, result or {})
             finally:
@@ -194,10 +195,12 @@ class AcpProvider:
         self._proc = None
         assert proc.stdin is not None
         proc.stdin.close()
-        with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(_EXIT_GRACE_S):
-                await wait_exit(proc)
-        kill_tree(proc.pid)  # even after a clean exit: descendants may linger
+        try:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(_EXIT_GRACE_S):
+                    await wait_exit(proc)
+        finally:  # even if cancelled, or after a clean exit: descendants may linger
+            kill_tree(proc.pid)
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(_EXIT_GRACE_S):
                 await proc.wait()
@@ -242,6 +245,8 @@ class AcpProvider:
         )
 
     async def _on_update(self, params: dict[str, Any]) -> None:
+        if params["sessionId"] != self._session_id:
+            return
         event = _to_event(params["update"], self._replaying)
         if event.kind == "message" and not event.replay:
             self._chunks.append(event.data["text"])
@@ -286,13 +291,14 @@ def _to_event(update: dict[str, Any], replay: bool) -> ProviderEvent:
             return ProviderEvent(name, {"text": content["text"]}, replay)
     elif kind == "tool_call":
         raw = update.get("rawInput") or {}
-        locations = update.get("locations") or [{}]
+        paths = _paths(update)
         data = {
             "tool_call_id": update["toolCallId"],
             "title": update.get("title", ""),
             "tool_kind": update.get("kind"),
             "command": raw.get("command"),
-            "path": raw.get("file_path") or locations[0].get("path"),
+            "path": paths[0] if paths else None,
+            "paths": paths,
             "raw_input": raw,
         }
         return ProviderEvent("tool_call", data, replay)
@@ -315,6 +321,13 @@ def _to_event(update: dict[str, Any], replay: bool) -> ProviderEvent:
     return ProviderEvent("other", {"type": kind, "raw": update}, replay)
 
 
+def _paths(call: dict[str, Any]) -> list[str]:
+    """Every file a tool call names, each once."""
+    raw = call.get("rawInput") or {}
+    found = [raw.get("file_path"), *(place.get("path") for place in call.get("locations") or [])]
+    return list(dict.fromkeys(path for path in found if path))
+
+
 def _to_permission(params: dict[str, Any]) -> PermissionRequest:
     call = params["toolCall"]
     meta = call.get("_meta") or {}
@@ -329,4 +342,5 @@ def _to_permission(params: dict[str, Any]) -> PermissionRequest:
         options=tuple(
             PermissionOption(o["optionId"], o.get("name", ""), o["kind"]) for o in params["options"]
         ),
+        paths=tuple(_paths(call)),
     )

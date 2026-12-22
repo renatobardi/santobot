@@ -176,3 +176,21 @@ def test_recover_after_a_kill(queue: TaskQueue, tmp_path: Path) -> None:
     again = recovered.claim_next("ana")
     assert again is not None and (again.id, again.attempts) == (ana.id, 2)
     reopened.close()
+
+
+def test_cancel_queued_for_work_item(queue: TaskQueue) -> None:
+    running = queue.enqueue("ana", "a", work_item_id=7)
+    queue.claim_next("ana")
+    hit = [queue.enqueue("ana", prompt, work_item_id=7) for prompt in ("b", "c")]
+    queue.enqueue("ana", "other item", work_item_id=8)
+    queue.enqueue("ana", "no item")
+    queue.enqueue("bob", "other agent", work_item_id=7)
+
+    cancelled = queue.cancel_queued_for_work_item(7, "ana")
+
+    assert [(t.id, t.status, t.finished_at) for t in cancelled] == [
+        (t.id, "cancelled", NOW_ISO) for t in hit
+    ]
+    assert queue.get(running.id).status == "running"
+    assert len(queue.list(statuses=("queued",))) == 3
+    assert queue.cancel_queued_for_work_item(7, "ana") == []

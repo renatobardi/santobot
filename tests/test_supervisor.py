@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -18,9 +19,12 @@ from santobot.permissions.modes import PermissionMode
 from santobot.permissions.policy import OrgPolicy
 from santobot.providers.acp import AcpProvider
 from santobot.providers.base import ClientHandlers
+from santobot.redact import REDACTED
 from santobot.runtime import AgentRuntime, ProviderFactory, RuntimeDeps
-from santobot.supervisor import Supervisor
+from santobot.supervisor import FINAL_WRITE_TRIES, Supervisor
 from santobot.taskqueue import MAX_ATTEMPTS, Task, TaskQueue
+
+GH = "ghp_" + "a1B2c3D4" * 5
 
 
 class App:
@@ -277,6 +281,146 @@ async def test_worker_survives_a_database_error(
     app.supervisor.enqueue("ana", "x")
     await app.supervisor.wait_idle("ana", 1)
     assert app.statuses() == ["done"]
+
+
+async def test_a_result_that_cannot_be_stored_at_first_is_not_lost(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    finish, failures = app.queue.finish, iter(range(2))
+
+    def flaky(task_id: int, **kwargs: Any) -> Task:
+        if next(failures, None) is not None:
+            raise sqlite3.OperationalError("disk I/O error")
+        return finish(task_id, **kwargs)
+
+    monkeypatch.setattr(app.queue, "finish", flaky)
+    monkeypatch.setattr("santobot.supervisor.RETRY_S", 0.001)
+    await app.supervisor.start()
+    task = app.supervisor.enqueue("ana", "x")
+    await app.supervisor.wait_idle("ana", 1)
+    done = app.queue.get(task.id)
+    assert (done.status, done.result, done.attempts) == ("done", "ok", 1)
+
+
+@pytest.mark.parametrize("operation", ["finish", "release"])
+async def test_a_task_that_could_not_be_closed_does_not_wedge_the_agent(
+    app: App, devin: FakeDevin, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    async def crash_once(provider: FakeProvider, prompt: str) -> None:
+        devin.script = say_ok
+        await provider.crash()
+
+    if operation == "release":
+        devin.script = crash_once
+    real, failures = getattr(app.queue, operation), iter(range(FINAL_WRITE_TRIES))
+
+    def broken(task_id: int, **kwargs: Any) -> Task:
+        if next(failures, None) is not None:
+            raise sqlite3.OperationalError("disk I/O error")
+        task: Task = real(task_id, **kwargs)
+        return task
+
+    finished: list[Task] = []
+    app.supervisor.on_task_finished(finished.append)
+    monkeypatch.setattr(app.queue, operation, broken)
+    monkeypatch.setattr("santobot.supervisor.RETRY_S", 0.001)
+    await app.supervisor.start()
+    app.supervisor.enqueue("ana", "um")
+    app.supervisor.enqueue("ana", "dois")
+    await app.supervisor.wait_idle("ana", 1)
+    assert app.statuses() == ["failed", "done"]
+    assert [task.status for task in finished] == ["failed", "done"]
+    assert finished[0].error
+
+
+async def test_an_unwritable_audit_does_not_swallow_the_end_of_a_task(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = app.audit.record
+
+    def broken(kind: str, **kwargs: Any) -> Any:
+        if kind == "task.finished":
+            raise OSError("disk")
+        return record(kind, **kwargs)
+
+    finished: list[Task] = []
+    app.supervisor.on_task_finished(finished.append)
+    monkeypatch.setattr(app.audit, "record", broken)
+    await app.supervisor.start()
+    app.supervisor.enqueue("ana", "x")
+    await app.supervisor.wait_idle("ana", 1)
+    assert [task.status for task in finished] == ["done"]
+
+
+async def test_a_stray_cancellation_does_not_kill_the_worker(app: App, devin: FakeDevin) -> None:
+    async def cancelled_inside(provider: FakeProvider, prompt: str) -> None:
+        devin.script = say_ok
+        raise asyncio.CancelledError
+
+    devin.script = cancelled_inside
+    await app.supervisor.start()
+    app.supervisor.enqueue("ana", "um")
+    app.supervisor.enqueue("ana", "dois")
+    await app.supervisor.wait_idle("ana", 1)
+    assert app.statuses() == ["failed", "done"]
+
+
+async def test_the_stored_result_is_redacted(app: App, devin: FakeDevin) -> None:
+    devin.script = lambda provider, prompt: provider.say(f"o token é {GH}.")
+    await app.supervisor.start()
+    task = app.supervisor.enqueue("ana", "x")
+    await app.supervisor.wait_idle("ana", 1)
+    assert app.queue.get(task.id).result == f"o token é {REDACTED}."
+
+
+async def test_a_refused_claim_never_runs(app: App, devin: FakeDevin) -> None:
+    finished: list[Task] = []
+    app.supervisor.on_task_finished(finished.append)
+
+    def broken(task: Task) -> str | None:
+        if task.prompt == "quebra":
+            raise RuntimeError("boom")
+        return None
+
+    app.supervisor.on_task_claimed(lambda task: "não pode" if task.prompt == "ruim" else None)
+    app.supervisor.on_task_claimed(broken)
+    await app.supervisor.start()
+    for prompt in ("ruim", "quebra", "boa"):
+        app.supervisor.enqueue("ana", prompt)
+    await app.supervisor.wait_idle("ana", 1)
+    assert [(t.status, t.error) for t in finished] == [
+        ("failed", "não pode"),
+        ("failed", "boom"),
+        ("done", None),
+    ]
+    assert devin.last.prompts == ["boa"]
+
+
+async def test_cancel_work_item(app: App, devin: FakeDevin) -> None:
+    gate = Gate()
+    devin.script = gate
+    finished: list[Task] = []
+    app.supervisor.on_task_finished(finished.append)
+    await app.supervisor.start()
+    app.supervisor.enqueue("bob", "dele", work_item_id=7)
+    running = app.supervisor.enqueue("ana", "a", work_item_id=7)
+    queued = app.supervisor.enqueue("ana", "b", work_item_id=7)
+    other = app.supervisor.enqueue("ana", "c", work_item_id=8)
+    await gate.wait_turn()
+    await gate.wait_turn()
+
+    await app.supervisor.cancel_work_item(7, "ana")
+
+    assert app.queue.get(running.id).status == "cancelled"
+    assert app.queue.get(queued.id).status == "cancelled"
+    assert {t.id for t in finished} == {running.id, queued.id}
+    assert app.statuses("bob") == ["running"]
+    await gate.wait_turn()  # the next task of the agent has started
+    await app.supervisor.cancel_work_item(7, "ana")
+    assert app.queue.get(other.id).status == "running"
+    gate.go.set()
+    await app.supervisor.wait_idle("ana", 1)
+    assert app.queue.get(other.id).status == "done"
 
 
 async def test_a_killed_process_is_recovered(tmp_path: Path, app: App, devin: FakeDevin) -> None:

@@ -33,6 +33,10 @@ class Gate(Protocol):
         """
         ...
 
+    def denies(self, agent_id: str, action: Action) -> bool:
+        """Whether policy refuses the action right now. Never asks anybody."""
+        ...
+
 
 def build_agent_policy(
     agents: AgentStore,
@@ -56,6 +60,7 @@ def build_agent_policy(
         allow=tuple(rules["allow"]),
         ask=tuple(rules["ask"]),
         deny=tuple(rules["deny"]),
+        santobot_home=agents.home,
     )
 
 
@@ -110,6 +115,21 @@ class PolicyGate:
                 raise ToolError("Ação não aprovada pelo usuário.")
             # The answer may have taken hours: a denial added meanwhile still wins.
             decision = self._decide(agent_id, action)
+        self._settle(agent_id, action, title, decision)
+
+    def denies(self, agent_id: str, action: Action) -> bool:
+        try:
+            return self._decide(agent_id, action).effect is Effect.DENY
+        except ToolError:  # unreadable policy
+            return True
+
+    def refuse_denied(self, agent_id: str, action: Action, *, title: str) -> None:
+        """Raise ``ToolError`` when policy denies the action. Never asks anybody."""
+        decision = self._decide(agent_id, action)
+        if decision.effect is Effect.DENY:
+            self._settle(agent_id, action, title, decision)
+
+    def _settle(self, agent_id: str, action: Action, title: str, decision: Decision) -> None:
         effect = "denied" if decision.effect is Effect.DENY else "allowed"
         self._audit.record(
             f"gate.{effect}",

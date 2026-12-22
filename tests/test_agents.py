@@ -72,6 +72,30 @@ def test_bad_workspace_or_mode(store: AgentStore, tmp_path: Path) -> None:
     assert store.list() == []
 
 
+def test_workspace_may_not_contain_the_home(store: AgentStore, home: Path) -> None:
+    (home / "agents").mkdir(parents=True)
+    link = home.parent / "link"
+    link.symlink_to(home)
+    for workspace in (home, home.parent, Path("/"), link):
+        with pytest.raises(ValueError, match="dados do SantoBot"):
+            store.create("p", workspace=workspace)
+    assert store.list() == []
+    (home.parent / "home-2").mkdir()
+    store.create("p", workspace=home.parent / "home-2")
+    (home / "agents" / "q").mkdir()
+    store.create("q", workspace=home / "agents" / "q")
+
+
+@pytest.mark.skipif(not Path("/System/Volumes/Data").exists(), reason="macOS firmlinks")
+def test_workspace_may_not_contain_the_home_under_another_name(
+    store: AgentStore, home: Path
+) -> None:
+    home.mkdir()
+    alias = Path("/System/Volumes/Data") / home.parent.relative_to("/")
+    with pytest.raises(ValueError, match="dados do SantoBot"):
+        store.create("p", workspace=alias)
+
+
 def test_missing_agent(store: AgentStore) -> None:
     assert store.find("nope") is None
     with pytest.raises(LookupError):

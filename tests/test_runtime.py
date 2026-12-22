@@ -339,6 +339,85 @@ async def test_new_ask_rules_restart_the_provider(world: World) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("before", "after", "stopped"),
+    [
+        ("full", "ask", True),
+        ("full", "full_sandbox", True),
+        ("accept_edits", "ask", True),
+        ("ask", "full", False),
+        ("smart", "smart", False),
+    ],
+)
+async def test_lowering_the_mode_stops_the_turn(
+    world: World, before: str, after: str, stopped: bool
+) -> None:
+    world.agents.set_permission_mode("ana", before)
+    entered, go = asyncio.Event(), asyncio.Event()
+
+    async def action(provider: FakeProvider) -> None:
+        entered.set()
+        await go.wait()
+
+    turn = world.begin(action)
+    await asyncio.wait_for(entered.wait(), 1)
+    world.agents.set_permission_mode("ana", after)
+    world.runtime.mode_requested(PermissionMode(after))
+    # At once: nothing Devin still asks is granted by the old mode.
+    assert world.runtime.effective_mode == PermissionMode("ask" if stopped else before)
+    if not stopped:
+        go.set()
+    await asyncio.wait_for(turn, 1)
+    [finished] = world.payloads("turn.finished")
+    assert finished["stop_reason"] == ("cancelled" if stopped else "end_turn")
+    assert world.payloads("mode.lowered") == (
+        [{"from": before, "to": after, "turn_cancelled": True}] if stopped else []
+    )
+    await world.during(lambda p: p.say("x"))
+    assert world.runtime.effective_mode == PermissionMode(after)
+
+
+async def test_lowering_the_mode_between_turns(world: World) -> None:
+    world.runtime.mode_requested(PermissionMode.ASK)  # nothing is open yet
+    world.agents.set_permission_mode("ana", "full")
+    await world.turn()
+    world.runtime.mode_requested(PermissionMode.ASK)
+    assert world.runtime.effective_mode is PermissionMode.ASK
+    # The Devin process is still in bypass, so it must not be used again as it is.
+    await world.turn()
+    assert len(world.devin.spawned) == 2
+    assert world.runtime.effective_mode is PermissionMode.FULL
+    assert world.payloads("mode.lowered")[0]["turn_cancelled"] is False
+
+
+async def test_mode_changed_while_starting_is_applied_before_the_prompt(world: World) -> None:
+    world.agents.set_permission_mode("ana", "full")
+
+    async def on_open() -> None:
+        world.devin.on_open = None
+        world.agents.set_permission_mode("ana", "ask")
+        world.runtime.mode_requested(PermissionMode.ASK)
+
+    world.devin.on_open = on_open
+    await world.turn()
+    assert world.runtime.effective_mode is PermissionMode.ASK
+    assert [p.prompts for p in world.devin.spawned] == [[], ["faça"]]
+    assert world.devin.last.mode == "accept-edits"
+
+
+async def test_mode_changed_by_devin_itself_stops_the_turn(world: World) -> None:
+    async def action(provider: FakeProvider) -> None:
+        await provider.handlers.on_event(ProviderEvent("mode", {"mode_id": "bypass"}))
+        await asyncio.Event().wait()
+
+    await world.during(action)
+    assert world.payloads("turn.finished")[0]["stop_reason"] == "cancelled"
+    assert world.payloads("mode.unexpected") == [{"expected": "accept-edits", "mode_id": "bypass"}]
+    await world.turn()  # in a new process, back in the mode SantoBot wants
+    assert len(world.devin.spawned) == 2
+    assert world.devin.last.mode == "accept-edits"
+
+
 # --- permission requests -----------------------------------------------------------------
 
 
@@ -481,6 +560,71 @@ async def test_target_comes_from_the_tool_call(
 
     assert await world.during(action) is ALLOW
     assert await world.during(lambda p: p.permission(rule, None, "t1", **raw_input)) is ALLOW
+
+
+async def test_every_location_of_a_tool_call_counts(world: World) -> None:
+    world.agents.add_rule("ana", "allow", "Read(/data)")
+
+    def action(*paths: str) -> Callable[[FakeProvider], Awaitable[PermissionDecision]]:
+        async def run(provider: FakeProvider) -> PermissionDecision:
+            data = {"tool_call_id": "t1", "title": "x", "raw_input": {}, "paths": list(paths)}
+            await provider.handlers.on_event(ProviderEvent("tool_call", data))
+            return await provider.permission("Read(/data)", None, "t1")
+
+        return run
+
+    assert await world.during(action("/data/a", "/data/b")) is ALLOW
+    turn = world.begin(action("/data/a", "/etc/passwd"))
+    [row] = await world.pending()
+    assert row.detail["paths"] == ["/data/a", "/etc/passwd"]
+    world.approvals.decide([row.id], approve=False)
+    assert await turn is REJECT
+    world.agents.add_rule("ana", "deny", "Read(/data/b)")
+    assert await world.during(action("/data/a", "/data/b")) is REJECT
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+@pytest.mark.parametrize("tool", ["santo_browser_open", "santo_screen_click"])
+async def test_tools_that_ask_by_themselves_are_not_asked_twice(
+    world: World, tool: str, wrapped: bool
+) -> None:
+    name = f"mcp__santobot__{tool}"
+    rule = f"Mcp({name})" if wrapped else name
+    assert await world.during(lambda p: p.permission(rule)) is ALLOW
+    assert world.approvals.recent() == []
+
+
+@pytest.mark.parametrize("effect", ["ask", "deny"])
+@pytest.mark.parametrize("by_org", [True, False])
+async def test_rules_for_a_tool_that_asks_by_itself_still_hold(
+    world: World, effect: str, by_org: bool
+) -> None:
+    if by_org:
+        world.org = org(**{effect: "mcp__santobot__santo_browser_*"})
+    else:
+        world.agents.add_rule("ana", effect, "mcp__santobot__santo_browser_*")
+    turn = world.begin(lambda p: p.permission("mcp__santobot__santo_browser_open"))
+    if effect == "ask":
+        [row] = await world.pending()
+        world.approvals.decide([row.id], approve=False)
+    assert await turn is REJECT
+
+
+@pytest.mark.parametrize(
+    ("rule", "command"),
+    [
+        ("mcp__santobot__santo_send_message", None),
+        ("mcp__other__santo_browser_open", None),
+        ("mcp__santobot__santo_browser_*", None),
+        ("santo_browser_open", None),
+        ("mcp__santobot__santo_browser_open", "rm -rf x"),
+    ],
+)
+async def test_anything_else_is_still_asked(world: World, rule: str, command: str | None) -> None:
+    turn = world.begin(lambda p: p.permission(rule, command))
+    [row] = await world.pending()
+    world.approvals.decide([row.id], approve=False)
+    assert await turn is REJECT
 
 
 async def test_tool_calls_are_forgotten_between_turns(world: World) -> None:
@@ -658,7 +802,7 @@ async def test_events(world: World) -> None:
         await provider.tool_update("completed", f"token {GH}")
         await provider.handlers.on_event(ProviderEvent("usage", {"n": 1}))
         await provider.handlers.on_event(ProviderEvent("other", {"n": 1}))
-        await provider.handlers.on_event(ProviderEvent("mode", {"mode_id": "plan"}))
+        await provider.handlers.on_event(ProviderEvent("mode", {"mode_id": "accept-edits"}))
         await provider.say("dois")
 
     async with world.bus.subscribe() as sub:
@@ -677,10 +821,84 @@ async def test_events(world: World) -> None:
     [result] = world.payloads("tool.result")
     assert (result["status"], result["tool_call_id"]) == ("completed", "t1")
     assert result["output"].startswith("token ")
-    assert world.payloads("mode.changed") == [{"mode_id": "plan"}]
+    assert world.payloads("mode.changed") == [{"mode_id": "accept-edits"}]
     stored = str([tuple(row) for row in world.db.query("SELECT * FROM events")])
     assert GH not in stored
     assert "hmm" not in stored
+
+
+async def live_text(world: World, *steps: str | None) -> list[str]:
+    """Say the pieces of text in one turn; ``None`` stands for a tool call between them."""
+
+    async def action(provider: FakeProvider) -> None:
+        for step in steps:
+            await (provider.tool_call() if step is None else provider.say(step))
+
+    async with world.bus.subscribe() as sub:
+        await world.during(action)
+        live = []
+        while not sub._queue.empty():
+            event = await anext(sub)
+            if event["kind"] == "stream.message":
+                live.append(event["payload"]["text"])
+            elif event["kind"] == "tool.call":
+                live.append("<tool>")
+        return live
+
+
+PEM = "-----BEGIN RSA PRIVATE KEY-----\n" + "MIIEabcd1234\n" * 3 + "-----END RSA PRIVATE KEY-----"
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        (f"o token é {GH} e pronto", GH),
+        ("use password=hunter2-hunter2 aqui", "hunter2"),
+        ("chave: sk-" + "aB3" * 8, "aB3aB3"),
+        (f"veja\n{PEM}\nfim", "MIIE"),
+        ("Authorization: Bearer abcDEF123456789 ok", "abcDEF"),
+    ],
+)
+@pytest.mark.parametrize("size", [1, 3, 7])
+async def test_a_secret_split_over_chunks_is_never_streamed(
+    world: World, text: str, secret: str, size: int
+) -> None:
+    chunks = [text[i : i + size] for i in range(0, len(text), size)]
+    shown = "".join(await live_text(world, *chunks))
+    assert "[REDACTED]" in shown
+    for start in range(len(secret) - 4):
+        assert secret[start : start + 5] not in shown
+
+
+async def test_plain_text_is_streamed_in_full_and_as_it_comes(world: World) -> None:
+    pieces = await live_text(world, "um do", "is três", " quatro")
+    assert pieces == ["um ", "dois ", "três ", "quatro"]
+
+
+async def test_text_held_back_is_shown_before_what_follows(world: World) -> None:
+    assert await live_text(world, "Vou listar.", None, "Feito.") == [
+        "Vou ",
+        "listar.",
+        "<tool>",
+        "Feito.",
+    ]
+
+
+async def test_long_streams_stay_cheap_and_complete(world: World) -> None:
+    lines = [" ".join(f"palavra{n}" for n in range(i, i + 20)) + "\n" for i in range(500)]
+    lines[300] = f"{GH}\n"
+    redacted: list[int] = []
+    real = runtime_module.redact
+
+    def counting(text: str) -> str:
+        redacted.append(len(text))
+        return real(text)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(runtime_module, "redact", counting)
+        shown = "".join(await live_text(world, *lines))
+    assert shown == "".join(lines).replace(GH, "[REDACTED]")
+    assert max(redacted) < 20_000
 
 
 # --- cancelling and failing --------------------------------------------------------------

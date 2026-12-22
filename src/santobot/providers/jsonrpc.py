@@ -65,8 +65,8 @@ class JsonRpcPeer:
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = (future, on_response)
         try:
-            await self._send({"id": request_id, "method": method, "params": params})
             async with asyncio.timeout(timeout):
+                await self._send({"id": request_id, "method": method, "params": params})
                 return await future
         except TimeoutError:
             raise ProviderTimeout(f"no answer to {method} within {timeout}s") from None

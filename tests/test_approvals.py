@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -112,14 +113,12 @@ async def test_cancelled_request_expires(broker: ApprovalBroker, audit: Audit) -
     assert kinds(audit) == ["approval.requested", "approval.expired"]
 
 
-async def test_expire_by_task_and_by_agent(broker: ApprovalBroker, audit: Audit) -> None:
+async def test_expire_by_agent(broker: ApprovalBroker, audit: Audit) -> None:
     one = await ask(broker, task_id=1)
     two = await ask(broker, task_id=2)
     bob = await ask(broker, "bob", task_id=3)
-    assert broker.expire_for_task(1) == 1
+    assert broker.expire_for_agent("ana") == 2
     assert await answer(one) is False
-    assert not two.done()
-    assert broker.expire_for_agent("ana") == 1
     assert await answer(two) is False
     assert not bob.done()
     assert broker.expire_for_agent("ana") == 0
@@ -156,6 +155,34 @@ async def test_detail_is_redacted_everywhere(
     task.cancel()
 
 
+async def test_the_human_can_see_what_was_redacted(
+    broker: ApprovalBroker, db: Database, audit: Audit
+) -> None:
+    task = await ask(broker, title=f"echo {GH}", detail={"command": f"echo {GH}"})
+    plain = await ask(broker, "bob", detail={"command": "ls"})
+    secret_row, plain_row = broker.pending()
+    assert (secret_row.redacted, plain_row.redacted) == (True, False)
+
+    raw = broker.raw_detail(secret_row.id)
+    assert raw is not None
+    assert json.loads(raw) == {
+        "rule": "Exec(touch)",
+        "title": f"echo {GH}",
+        "detail": {"command": f"echo {GH}"},
+        "reason": "",
+    }
+    # Only in memory: neither the database nor a restarted app has it.
+    assert GH not in str([tuple(r) for r in db.query("SELECT * FROM approvals")])
+    assert ApprovalBroker(db, audit).raw_detail(secret_row.id) is None
+
+    [decided] = broker.decide([secret_row.id], approve=False)
+    assert decided.redacted is True
+    assert broker.raw_detail(secret_row.id) is None
+    broker.expire_for_agent("bob")
+    assert broker.raw_detail(plain_row.id) is None
+    assert (await answer(task), await answer(plain)) == (False, False)
+
+
 async def test_recent_is_newest_first(broker: ApprovalBroker) -> None:
     tasks = [await ask(broker) for _ in range(3)]
     ids = [row.id for row in broker.pending()]
@@ -179,6 +206,7 @@ async def test_no_approval_without_an_audit_trail(
     with pytest.raises(OSError):
         broker.decide([approval_id], approve=True)
     assert [row.id for row in broker.pending()] == [approval_id]
+    assert broker.raw_detail(approval_id) is not None  # still pending: still shown
     await asyncio.sleep(0)
     assert not task.done()
     with pytest.raises(OSError):  # expiring still releases the waiter, as a refusal

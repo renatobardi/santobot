@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 
 from santobot.agents import AgentStore
 from santobot.approvals import ApprovalBroker
@@ -17,8 +18,13 @@ from santobot.runtime import AgentRuntime
 from santobot.taskqueue import Task, TaskQueue
 
 RETRY_S = 1.0  # after an unexpected error outside a turn, e.g. a full disk
+FINAL_WRITE_TRIES = 3  # to store how a task ended, before giving its outcome up
 
 _log = logging.getLogger(__name__)
+
+
+class _Refused(Exception):
+    """A claimed task that may not run; the message is the reason."""
 
 
 @dataclass
@@ -51,6 +57,7 @@ class Supervisor:
         self._runtime_factory = runtime_factory
         self._workers: dict[str, _Worker] = {}
         self._callbacks: list[Callable[[Task], None]] = []
+        self._claim_checks: list[Callable[[Task], str | None]] = []
 
     async def start(self) -> None:
         self._approvals.expire_orphans()
@@ -114,6 +121,14 @@ class Supervisor:
             await worker.runtime.cancel()  # the worker has finished the row when this returns
         return self._queue.get(task_id)
 
+    async def cancel_work_item(self, work_item_id: int, agent_id: str) -> None:
+        """Cancel whatever the agent still has to do, or is doing, for that work item."""
+        for task in self._queue.cancel_queued_for_work_item(work_item_id, agent_id):
+            self._finished(task)
+        for task in self._queue.list(agent_id, statuses=("running",)):
+            if task.work_item_id == work_item_id:
+                await self.cancel(task.id)
+
     async def wait_idle(self, agent_id: str, timeout: float = 5.0) -> None:  # noqa: ASYNC109
         """Return when the agent has nothing running and nothing it could start."""
         async with asyncio.timeout(timeout):
@@ -122,10 +137,19 @@ class Supervisor:
     def on_task_finished(self, callback: Callable[[Task], None]) -> None:
         self._callbacks.append(callback)
 
+    def on_task_claimed(self, check: Callable[[Task], str | None]) -> None:
+        """``check`` may refuse a task that is about to run by returning the reason."""
+        self._claim_checks.append(check)
+
     def effective_mode(self, agent_id: str) -> PermissionMode:
         """What the agent may do right now: ASK while it has no open session."""
         worker = self._workers.get(agent_id)
         return (worker and worker.runtime.effective_mode) or PermissionMode.ASK
+
+    def mode_requested(self, agent_id: str, mode: PermissionMode) -> None:
+        """Call it after changing the agent's mode: less power applies at once, not next turn."""
+        if worker := self._workers.get(agent_id):
+            worker.runtime.mode_requested(mode)
 
     def _nudge(self, agent_id: str) -> None:
         if worker := self._workers.get(agent_id):
@@ -141,6 +165,7 @@ class Supervisor:
         while True:
             worker.wake.clear()  # before looking, so that nothing enqueued later is missed
             try:
+                self._close_leftovers(worker.agent_id)
                 task = self._queue.claim_next(worker.agent_id)
                 if task is not None:
                     await self._run(worker, task)
@@ -152,38 +177,72 @@ class Supervisor:
             worker.idle.set()
             await worker.wake.wait()
 
+    def _close_leftovers(self, agent_id: str) -> None:
+        """Between turns nothing runs: such a row would block the agent's queue for ever."""
+        for task in self._queue.list(agent_id, statuses=("running",)):
+            error = "Não foi possível registrar o fim da tarefa."
+            self._finished(self._queue.finish(task.id, status="failed", error=error))
+
     async def _run(self, worker: _Worker, task: Task) -> None:
         try:
+            for check in self._claim_checks:
+                if reason := check(task):
+                    raise _Refused(reason)
             result = await worker.runtime.run_turn(task)
         except ProviderCrashed as exc:
-            task = self._queue.release(task.id, error=_message(exc))
+            task = await self._write(partial(self._queue.release, task.id, error=_message(exc)))
             requeued = task.status == "queued"
             kind = "task.requeued" if requeued else "task.failed"
-            self._record(kind, task, {"attempts": task.attempts, "error": task.error})
+            self._try_record(kind, task, {"attempts": task.attempts, "error": task.error})
             if requeued:
                 return
-        except Exception as exc:
-            task = self._queue.finish(task.id, status="failed", error=_message(exc))
+        except (Exception, asyncio.CancelledError) as exc:
+            worker_task = asyncio.current_task()
+            if isinstance(exc, asyncio.CancelledError) and worker_task and worker_task.cancelling():
+                raise  # it is this worker that is being stopped
+            task = await self._write(
+                partial(self._queue.finish, task.id, status="failed", error=_message(exc))
+            )
         else:
-            task = self._queue.finish(
-                task.id,
-                status="cancelled" if result.stop_reason == "cancelled" else "done",
-                stop_reason=result.stop_reason,
-                result=result.text,
+            task = await self._write(
+                partial(
+                    self._queue.finish,
+                    task.id,
+                    status="cancelled" if result.stop_reason == "cancelled" else "done",
+                    stop_reason=result.stop_reason,
+                    result=redact(result.text),
+                )
             )
         self._finished(task)
 
+    async def _write(self, end: Callable[[], Task]) -> Task:
+        """Store how a task ended, trying again when the database fails."""
+        for _ in range(FINAL_WRITE_TRIES - 1):
+            try:
+                return end()
+            except Exception:
+                _log.exception("could not store the end of a task")
+                await asyncio.sleep(RETRY_S)
+        return end()
+
     def _finished(self, task: Task) -> None:
-        self._record("task.finished", task, {"status": task.status, "error": task.error})
+        self._try_record("task.finished", task, {"status": task.status, "error": task.error})
         for callback in self._callbacks:
             try:
                 callback(task)
             except Exception:
                 _log.exception("a task-finished callback failed")
 
+    def _try_record(self, kind: str, task: Task, payload: dict[str, object]) -> None:
+        """For what has already happened: whoever waits for the task must still hear of it."""
+        try:
+            self._record(kind, task, payload)
+        except Exception:
+            _log.exception("could not audit %s of task %s", kind, task.id)
+
     def _record(self, kind: str, task: Task, payload: dict[str, object]) -> None:
         self._audit.record(kind, agent_id=task.agent_id, task_id=task.id, payload=payload)
 
 
-def _message(exc: Exception) -> str:
+def _message(exc: BaseException) -> str:
     return redact(str(exc)) or type(exc).__name__

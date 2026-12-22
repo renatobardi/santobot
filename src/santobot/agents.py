@@ -13,15 +13,13 @@ from pathlib import Path
 
 from santobot.db import Database
 from santobot.paths import ensure_private_dir
+from santobot.permissions.categories import DEFAULT_CATEGORIES
 from santobot.timeutil import to_iso, utcnow
 
 _PERMISSION_MODES = ("ask", "accept_edits", "smart", "full", "full_sandbox")
 _EFFECTS = ("allow", "ask", "deny")
 # Ids that would be confused with a message author.
 _RESERVED_IDS = frozenset({"user", "system", "human"})
-# Pre-approval bundles every new agent starts with. Hardcoded on purpose: the store
-# must not depend on the permissions package that interprets these names.
-_DEFAULT_CATEGORIES = ("workspace_read", "santo_read")
 _MAX_ID = 40
 _SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
@@ -74,7 +72,7 @@ def _agent(row: sqlite3.Row) -> Agent:
 class AgentStore:
     def __init__(self, db: Database, home: Path, *, now: Callable[[], datetime] = utcnow) -> None:
         self._db = db
-        self._home = home.resolve()
+        self.home = home.resolve()
         self._now = now
 
     def create(
@@ -94,6 +92,12 @@ class AgentStore:
             workspace = workspace.expanduser().resolve()
             if not workspace.is_dir():
                 raise ValueError(f"workspace is not a directory: {workspace}")
+            # Compared as files: one folder may have several names, even without links.
+            homes = (path for path in (self.home, *self.home.parents) if path.exists())
+            if any(workspace.samefile(path) for path in homes):
+                raise ValueError(
+                    f"o workspace não pode ser nem conter a pasta de dados do SantoBot: {workspace}"
+                )
         with self._db.transaction():
             if self._db.query_opt(
                 "SELECT 1 FROM agents WHERE id = ? OR name = ?", (agent_id, name)
@@ -106,7 +110,7 @@ class AgentStore:
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (agent_id, name, str(workspace), model, permission_mode, to_iso(self._now())),
             )
-            self._insert_categories(agent_id, _DEFAULT_CATEGORIES)
+            self._insert_categories(agent_id, DEFAULT_CATEGORIES)
         return self.get(agent_id)
 
     def get(self, agent_id: str) -> Agent:
@@ -189,7 +193,7 @@ class AgentStore:
     def agent_dir(self, agent_id: str) -> Path:
         if not _SLUG.fullmatch(agent_id):
             raise ValueError(f"invalid agent id: {agent_id!r}")
-        path = self._home
+        path = self.home
         for part in ("", "agents", agent_id):
             path = ensure_private_dir(path / part)
         return path

@@ -89,6 +89,13 @@ async def test_request_timeout(pair: Pair) -> None:
         await peer.request("ping", {}, timeout=0.05)
 
 
+async def test_request_timeout_covers_a_blocked_write(pair: Pair) -> None:
+    peer, _ = pair  # the other end never reads
+    async with asyncio.timeout(2):
+        with pytest.raises(ProviderTimeout):
+            await peer.request("ping", {"a": "x" * 20_000_000}, timeout=0.05)
+
+
 async def test_notify_and_notifications_in_order(pair: Pair) -> None:
     peer, wire = pair
     seen: list[int] = []

@@ -37,8 +37,10 @@ class Tool:
 
 
 class ToolRegistry:
-    def __init__(self) -> None:
+    def __init__(self, *, guard: Callable[[str, str], None] | None = None) -> None:
+        """``guard(agent_id, tool_name)`` raises ``ToolError`` to refuse a call."""
         self._tools: dict[str, Tool] = {}
+        self._guard = guard
 
     def register(self, tool: Tool) -> None:
         if not _NAME.fullmatch(tool.name):
@@ -66,6 +68,8 @@ class ToolRegistry:
         tool = self._tools.get(name)
         if tool is None:
             raise ToolError(f"unknown tool: {name}")
+        if self._guard is not None:
+            self._guard(agent_id, name)
         _validate(tool.input_schema, arguments)
         try:
             return await tool.handler(agent_id, arguments)

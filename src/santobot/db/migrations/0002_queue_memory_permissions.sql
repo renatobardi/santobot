@@ -62,15 +62,6 @@ CREATE TABLE agent_rules (
     UNIQUE (agent_id, effect, rule)
 );
 
--- Organisation policy as last probed. Always wins over agent rules.
-CREATE TABLE org_policy (
-    id     INTEGER PRIMARY KEY AUTOINCREMENT,
-    effect TEXT NOT NULL CHECK (effect IN ('allow', 'ask', 'deny')),
-    rule   TEXT NOT NULL,
-    source TEXT NOT NULL,
-    UNIQUE (effect, rule, source)
-);
-
 CREATE TABLE approvals (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     agent_id     TEXT NOT NULL,

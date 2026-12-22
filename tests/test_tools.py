@@ -157,6 +157,25 @@ async def test_unexpected_error_is_wrapped_without_details() -> None:
     assert info.value.__cause__ is error
 
 
+async def test_guard_refuses_before_the_handler_runs() -> None:
+    ran: list[str] = []
+
+    async def handler(agent_id: str, arguments: dict[str, Any]) -> str:
+        ran.append(agent_id)
+        return "ok"
+
+    def guard(agent_id: str, name: str) -> None:
+        if agent_id == "eve":
+            raise ToolError(f"{name} bloqueada")
+
+    registry = ToolRegistry(guard=guard)
+    registry.register(make_tool(handler=handler))
+    with pytest.raises(ToolError, match="santo_echo bloqueada"):
+        await registry.call("eve", "santo_echo", {"s": "ab"})
+    assert await registry.call("bob", "santo_echo", {"s": "ab"}) == "ok"
+    assert ran == ["bob"]
+
+
 def test_tokens_issue_and_lookup() -> None:
     tokens = BridgeTokens()
     a, b = tokens.issue("a"), tokens.issue("b")

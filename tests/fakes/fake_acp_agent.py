@@ -24,6 +24,7 @@ MODES = {
     "availableModes": [{"id": m, "name": m} for m in ("accept-edits", "ask", "plan")],
 }
 
+current = {"session": SESSION_ID}
 lock = threading.Lock()
 cancelled = threading.Event()
 replies: dict[str, queue.Queue[dict[str, Any]]] = {}
@@ -40,8 +41,9 @@ def send(*messages: dict[str, Any]) -> None:
         sys.stdout.flush()
 
 
-def update(payload: dict[str, Any]) -> None:
-    send({"method": "session/update", "params": {"sessionId": SESSION_ID, "update": payload}})
+def update(payload: dict[str, Any], session_id: str | None = None) -> None:
+    params = {"sessionId": session_id or current["session"], "update": payload}
+    send({"method": "session/update", "params": params})
 
 
 def spawn_grandchild() -> None:
@@ -52,7 +54,7 @@ def spawn_grandchild() -> None:
 def run_turn(request_id: int, steps: list[dict[str, Any]]) -> None:
     for step in steps:
         if "update" in step:
-            update(step["update"])
+            update(step["update"], step.get("session"))
         elif "notify" in step:
             send({"method": step["notify"], "params": {}})
         elif "raw" in step:
@@ -62,7 +64,7 @@ def run_turn(request_id: int, steps: list[dict[str, Any]]) -> None:
         elif "request" in step:
             rid = str(uuid.uuid4())
             replies[rid] = queue.Queue()
-            params = {"sessionId": SESSION_ID, **step.get("params", {})}
+            params = {"sessionId": current["session"], **step.get("params", {})}
             send({"id": rid, "method": step["request"], "params": params})
             if not step.get("nowait"):
                 reply = replies[rid].get(timeout=10)
@@ -88,9 +90,11 @@ def handle(message: dict[str, Any], turns: list[list[dict[str, Any]]]) -> None:
         send({"method": "_cognition.ai/mcp/serversChanged", "params": {}})
         send({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": capabilities}})
     elif method == "session/new":
+        current["session"] = SESSION_ID
         update({"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"})
         send({"id": rid, "result": {"sessionId": SESSION_ID, "modes": MODES}})
     elif method == "session/load":
+        current["session"] = message["params"]["sessionId"]
         for payload in SCENARIO.get("replay", []):
             update(payload)
         if SCENARIO.get("load_error"):
@@ -99,7 +103,7 @@ def handle(message: dict[str, Any], turns: list[list[dict[str, Any]]]) -> None:
             # One write, so the client has the next notification buffered with the response.
             messages: list[dict[str, Any]] = [{"id": rid, "result": {"modes": MODES}}]
             for payload in SCENARIO.get("after_load", []):
-                params = {"sessionId": SESSION_ID, "update": payload}
+                params = {"sessionId": current["session"], "update": payload}
                 messages.append({"method": "session/update", "params": params})
             send(*messages)
     elif method == "session/set_mode":

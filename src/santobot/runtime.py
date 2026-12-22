@@ -15,6 +15,7 @@ import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,7 @@ from santobot.providers.base import (
     SessionInfo,
     TurnResult,
 )
+from santobot.redact import redact
 from santobot.taskqueue import Task
 from santobot.timeutil import now_iso
 
@@ -52,6 +54,17 @@ CANCEL_GRACE_S = 10.0  # for the agent to obey a cancel before its process is ki
 
 _DEVIN_KINDS = (RuleKind.READ, RuleKind.WRITE, RuleKind.EXEC, RuleKind.FETCH, RuleKind.MCP)
 _SEVERITY = {Effect.ALLOW: 0, Effect.ASK: 1, Effect.DENY: 2}
+# What each mode lets an agent do without asking, from the least to the most.
+_POWER = (
+    PermissionMode.ASK,
+    PermissionMode.ACCEPT_EDITS,
+    PermissionMode.SMART,
+    PermissionMode.FULL_SANDBOX,
+    PermissionMode.FULL,
+)
+# These tools ask through the gate, about the very site or app, before doing anything.
+_SELF_GATED = ("mcp__santobot__santo_browser_", "mcp__santobot__santo_screen_")
+_LIVE_WINDOW = 4000  # characters of a streamed text that are looked at again for secrets
 _FS_TITLES = {RuleKind.READ: "Ler arquivo", RuleKind.WRITE: "Gravar arquivo"}
 
 # Called as factory(handlers, config_path=Path, sandbox=bool, model=str | None).
@@ -69,6 +82,7 @@ class RuntimeDeps:
     org_policy: Callable[[], OrgPolicy]
     provider_factory: ProviderFactory
     mcp_servers: Callable[[str], Sequence[McpServerSpec]]
+    revoke_bridge: Callable[[str], None] = lambda agent_id: None  # undoes ``mcp_servers``
     platform: str = sys.platform
 
 
@@ -99,6 +113,55 @@ def _write_private(path: Path, text: str) -> None:
         file.write(text)
 
 
+class _LiveText:
+    """Redacts a text that arrives in pieces, any of which may cut a secret in two."""
+
+    def __init__(self) -> None:
+        self._text = ""  # as received, without what can no longer change
+        self._shown = ""  # what was released of it
+        self._limit = _LIVE_WINDOW
+
+    def add(self, text: str) -> str:
+        """What can be shown now: only whole words, the last one may be half a secret."""
+        self._text += text
+        if not any(char.isspace() for char in text):
+            return ""
+        clean = redact(self._text)
+        end = len(clean)
+        while end and not clean[end - 1].isspace():
+            end -= 1
+        released = self._release(clean[:end])
+        self._forget(clean)
+        return released
+
+    def flush(self) -> str:
+        """The rest, once nothing directly follows."""
+        return self._release(redact(self._text))
+
+    def _release(self, clean: str) -> str:
+        if self._shown.startswith(clean):
+            return ""
+        # They only differ when what came later turned something harmless into a secret.
+        same = takewhile(lambda pair: pair[0] == pair[1], zip(self._shown, clean, strict=False))
+        common = sum(1 for _ in same)
+        self._shown = clean
+        return clean[common:]
+
+    def _forget(self, clean: str) -> None:
+        """Drop the oldest text, so that a long message is not redacted all over every time."""
+        if len(self._text) <= self._limit:
+            return
+        middle = len(self._text) // 2
+        cut = max(self._text.rfind("\n", 0, middle), self._text.rfind(" ", 0, middle)) + 1
+        head = redact(self._text[:cut])
+        # Not in the middle of a secret, such as a private key.
+        if head + redact(self._text[cut:]) == clean and self._shown.startswith(head):
+            self._text, self._shown = self._text[cut:], self._shown[len(head) :]
+            self._limit = _LIVE_WINDOW
+        else:
+            self._limit = 2 * len(self._text)
+
+
 class AgentRuntime:
     """Implements ``providers.base.ClientHandlers`` for its own provider."""
 
@@ -109,10 +172,12 @@ class AgentRuntime:
         self._setup: tuple[object, ...] | None = None  # what the provider was started with
         self._session_id: str | None = None
         self._effective: PermissionMode | None = None
+        self._acp_mode: str | None = None  # the one we left Devin in
         self._invalid_rules: set[str] = set()
         # The turn in flight.
         self._task: Task | None = None
         self._calls: dict[str, dict[str, Any]] = {}  # tool_call events by id
+        self._live = {"message": _LiveText(), "thought": _LiveText()}
         self._turn_over = asyncio.Event()
         self._cancelling = False
         self._policy_error: Exception | None = None
@@ -129,8 +194,12 @@ class AgentRuntime:
         self._task = task
         self._turn_over = asyncio.Event()
         self._cancelling, self._policy_error = False, None
+        self._live = {kind: _LiveText() for kind in self._live}
         try:
-            result = await self._attempt(task)
+            try:
+                result = await self._attempt(task)
+            finally:
+                self._flush_live()
             if self._cancelling:
                 result = replace(result, stop_reason="cancelled")
             if result.text:
@@ -179,10 +248,33 @@ class AgentRuntime:
         if self._task is None:
             return
         self._cancelling = True
-        await self._interrupt()
+        await self._interrupt(self._turn_over)
 
-    async def _interrupt(self) -> None:
-        turn_over = self._turn_over
+    def mode_requested(self, mode: PermissionMode) -> None:
+        """The user chose ``mode``: a session that may do more than that loses it at once."""
+        before = self._effective
+        if before is None or _POWER.index(mode) >= _POWER.index(before):
+            return
+        turn_cancelled = self._task is not None
+        self._record("mode.lowered", {"from": before, "to": mode, "turn_cancelled": turn_cancelled})
+        self._distrust_session()
+
+    def _distrust_session(self) -> None:
+        """Devin is in a mode it should not be in: stop the turn and use a new process next."""
+        self._effective = PermissionMode.ASK
+        self._setup = self._acp_mode = None
+        if self._task is not None:
+            self._cancelling = True
+            self._interrupt_soon()
+
+    def _interrupt_soon(self) -> None:
+        if self._interrupting is None:
+            self._interrupting = asyncio.create_task(self._interrupt(self._turn_over))
+            self._interrupting.add_done_callback(self._interrupted)
+
+    async def _interrupt(self, turn_over: asyncio.Event) -> None:
+        if turn_over.is_set():  # by now another turn may be running
+            return
         self._deps.approvals.expire_for_agent(self._id)
         try:
             async with asyncio.timeout(CANCEL_GRACE_S):
@@ -196,7 +288,8 @@ class AgentRuntime:
 
     async def stop(self) -> None:
         provider, self._provider = self._provider, None
-        self._setup = self._session_id = self._effective = None
+        self._setup = self._session_id = self._effective = self._acp_mode = None
+        self._deps.revoke_bridge(self._id)
         if provider is not None:
             await provider.close()
 
@@ -222,6 +315,8 @@ class AgentRuntime:
             await self.stop()
             raise
         self._setup = setup
+        if self._deps.agents.get(self._id).permission_mode != agent.permission_mode:
+            return await self._ensure_started()  # it was changed while Devin started
         return provider
 
     async def _start(
@@ -248,6 +343,7 @@ class AgentRuntime:
         mode_id = acp_mode_id(resolution.effective)
         if mode_id != session.current_mode:
             await provider.set_mode(mode_id)
+        self._acp_mode = mode_id
         self._effective = resolution.effective
         self._record(
             "mode.applied",
@@ -344,11 +440,18 @@ class AgentRuntime:
         detail: Mapping[str, Any],
         recognised: bool = True,
         asked_by_provider: bool = False,
+        self_gated: bool = False,
     ) -> Decision:
         """ALLOW or DENY, asking the human when needed."""
 
         def judge() -> Decision:
-            return self._judge(actions, recognised=recognised, asked_by_provider=asked_by_provider)
+            decision = self._judge(
+                actions, recognised=recognised, asked_by_provider=asked_by_provider
+            )
+            by_rule = decision.rule is not None or decision.org
+            if self_gated and decision.effect is Effect.ASK and not by_rule:
+                return Decision(Effect.ALLOW, "A própria ferramenta pede aprovação.")
+            return decision
 
         task = self._task
         try:
@@ -377,9 +480,8 @@ class AgentRuntime:
             return Decision(Effect.ALLOW, "Aprovado pelo usuário.")
         except Exception as exc:
             _log.warning("could not judge an action of %s: %s", self._id, type(exc).__name__)
-            if self._policy_error is not None and self._interrupting is None and task is not None:
-                self._interrupting = asyncio.create_task(self._interrupt())
-                self._interrupting.add_done_callback(self._interrupted)
+            if self._policy_error is not None and task is not None:
+                self._interrupt_soon()
             return Decision(Effect.DENY, "Falha ao avaliar as permissões: ação bloqueada.")
 
     def _interrupted(self, task: asyncio.Task[None]) -> None:
@@ -394,9 +496,11 @@ class AgentRuntime:
         if event.replay:
             return
         data = event.data
-        if event.kind in ("message", "thought"):
-            self._publish(f"stream.{event.kind}", data)
+        if event.kind in self._live:
+            self._flush_live(but=event.kind)
+            self._publish_live(event.kind, self._live[event.kind].add(data["text"]))
         elif event.kind == "tool_call":
+            self._flush_live()
             self._calls[data["tool_call_id"]] = data
             self._record("tool.call", data)
         elif event.kind == "tool_update":
@@ -406,6 +510,9 @@ class AgentRuntime:
                 self._publish("stream.tool", data)
         elif event.kind == "mode":
             self._record("mode.changed", data)
+            if self._acp_mode is not None and data["mode_id"] != self._acp_mode:
+                self._record("mode.unexpected", {"expected": self._acp_mode, **data})
+                self._distrust_session()
 
     async def on_permission(self, request: PermissionRequest) -> PermissionDecision:
         # The real request carries little more than an id: the tool call has the rest.
@@ -414,7 +521,9 @@ class AgentRuntime:
         commands = _strings(
             request.command, call.get("command"), *(i.get("command") for i in inputs)
         )
-        paths = _strings(*(i.get("file_path") for i in inputs), call.get("path"))
+        paths = _strings(
+            *(i.get("file_path") for i in inputs), *request.paths, *call.get("paths", ())
+        )
         urls = _strings(*(i.get("url") for i in inputs))
         targets = {
             RuleKind.EXEC: commands,
@@ -423,11 +532,14 @@ class AgentRuntime:
             RuleKind.FETCH: urls,
         }
         kind: RuleKind | None = None
+        tool = ""
         with contextlib.suppress(RuleSyntaxError):
-            kind = parse_rule(request.rule).kind
-        # A wildcard is not the name of a tool: it would slip past a denial of one of them.
-        if kind is RuleKind.MCP and request.rule.startswith("mcp__"):
-            targets[kind] = [] if set(request.rule) & set("*?[") else [request.rule]
+            rule = parse_rule(request.rule)
+            kind = rule.kind
+            # A wildcard is not the name of a tool: it would slip past a denial of one of them.
+            if kind is RuleKind.MCP and rule.pattern.startswith("mcp__"):
+                tool = "" if set(rule.pattern) & set("*?[") else rule.pattern
+                targets[kind] = _strings(tool)
         recognised = kind is not None and bool(targets.get(kind))
         # A command always counts, whatever the rule says; when in doubt everything does.
         judged = {kind, RuleKind.EXEC} if recognised else set(targets)
@@ -439,6 +551,7 @@ class AgentRuntime:
             "tool_kind": request.tool_kind or call.get("tool_kind"),
             "command": commands[0] if commands else None,
             "path": paths[0] if paths else None,
+            "paths": paths,
             "url": urls[0] if urls else None,
             "actions": [f"{a.kind}({a.target})" for a in actions],
         }
@@ -449,6 +562,7 @@ class AgentRuntime:
             detail=detail,
             recognised=recognised,
             asked_by_provider=True,
+            self_gated=tool.startswith(_SELF_GATED) and len(actions) == 1,
         )
         allowed = decision.effect is Effect.ALLOW
         self._record(
@@ -536,6 +650,16 @@ class AgentRuntime:
             task_id=self._task.id if self._task else None,
             payload=payload,
         )
+
+    def _flush_live(self, *, but: str | None = None) -> None:
+        """Show what was held back, before something else is shown after it."""
+        for kind, text in self._live.items():
+            if kind != but:
+                self._publish_live(kind, text.flush())
+
+    def _publish_live(self, kind: str, text: str) -> None:
+        if text:
+            self._publish(f"stream.{kind}", {"text": text})
 
     def _publish(self, kind: str, payload: Mapping[str, Any]) -> None:
         self._deps.audit.publish_transient(

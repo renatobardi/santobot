@@ -62,12 +62,46 @@ def test_policy_comes_from_the_store(world: World) -> None:
     )
     assert policy.mode is PermissionMode.SMART
     assert policy.workspace == world.agents.get("ana").workspace
+    assert policy.santobot_home == world.agents.home
     assert policy.categories == {"workspace_read", "santo_read"}
     assert policy.allow == (parse_rule("Browser(domain:example.com)"),)
     assert policy.ask == (parse_rule("Exec(npm publish)"),)
     assert policy.deny == (parse_rule("Read(**/.env)"),)
     assert invalid == ["not a rule"]
     assert build_agent_policy(world.agents, "ana", PermissionMode.SMART) == policy
+
+
+async def test_other_data_of_santobot_is_never_released_by_a_mode(world: World) -> None:
+    world.mode = PermissionMode.FULL
+    own = Action(RuleKind.WRITE, str(world.agents.get("ana").workspace / "a.txt"))
+    await world.gate.require("ana", own, title="Gravar")
+    for name in ("santobot.db", "agents/ana/devin-config.json"):
+        task = await start(world, Action(RuleKind.WRITE, str(world.agents.home / name)))
+        [row] = world.approvals.pending()
+        world.approvals.decide([row.id], approve=False)
+        with pytest.raises(ToolError):
+            await task
+
+
+def test_denies_never_asks(world: World) -> None:
+    assert world.gate.denies("ana", EXAMPLE) is False  # it would ask
+    world.agents.add_rule("ana", "deny", "Browser(domain:example.com)")
+    assert world.gate.denies("ana", EXAMPLE) is True
+    assert world.approvals.recent() == []
+
+
+def test_denies_everything_without_a_readable_policy(world: World) -> None:
+    def broken() -> OrgPolicy:
+        raise PolicyError("bad file")
+
+    gate = PolicyGate(
+        agents=world.agents,
+        approvals=world.approvals,
+        audit=world.audit,
+        org_policy=broken,
+        mode_of=lambda agent_id: PermissionMode.FULL,
+    )
+    assert gate.denies("ana", EXAMPLE) is True
 
 
 async def test_allowed_by_rule(world: World) -> None:
