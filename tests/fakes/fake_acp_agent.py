@@ -47,7 +47,9 @@ def update(payload: dict[str, Any], session_id: str | None = None) -> None:
 
 
 def spawn_grandchild() -> None:
-    child = subprocess.Popen(["sleep", "30"])  # inherits our stdout
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"]
+    )  # inherits our stdout
     record({"grandchild": child.pid})
 
 

@@ -17,7 +17,9 @@ def main() -> None:
     mode = os.environ.get("FAKE_PRINT_MODE", "ok")
     child = None
     if mode in ("hang", "linger"):
-        child = subprocess.Popen(["sleep", "30"])  # inherits stdout/stderr
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"]
+        )  # inherits stdout/stderr
     record = {
         "argv": args,
         "cwd": os.getcwd(),

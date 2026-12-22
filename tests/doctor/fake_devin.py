@@ -65,7 +65,9 @@ def serve_acp(scenario: dict[str, Any], args: list[str]) -> None:
                 call = {"sessionUpdate": "tool_call", "toolCallId": "c1", "kind": "execute"}
                 fake.update({**call, "rawInput": {"command": command}})
             else:
-                rest.append(json.loads(json.dumps(step).replace("{cwd}", state["cwd"])))
+                # Escaped: a Windows path has backslashes, which raw would break the JSON.
+                cwd = json.dumps(state["cwd"])[1:-1]
+                rest.append(json.loads(json.dumps(step).replace("{cwd}", cwd)))
         run_turn(request_id, rest)
 
     fake.handle, fake.run_turn = capture, turn
