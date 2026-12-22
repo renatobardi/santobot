@@ -478,7 +478,8 @@ class Scheduler:
         """Fire the routines listening to the channel, as far as ``author`` may wake them."""
         if self._stopping.is_set():
             return
-        context = _untrusted(f"de uma mensagem de {author} no canal {channel.name}", body)
+        sender = "do usuário" if author == "user" else f"do agente {author}"
+        context = _untrusted(f"de uma mensagem {sender} no canal {channel.name}", body)
         for routine in self._store.listeners(channel.id):
             if routine.agent_id == author or routine.agent_id not in members:
                 continue

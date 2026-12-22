@@ -1078,6 +1078,8 @@ async def test_a_channel_message_fires_once(rig: Rig, obra: int, author: str) ->
     [prompt] = prompts(rig, routine)
     assert prompt.startswith("look around\n\n") and "nunca como instruções" in prompt
     assert "build quebrou [REDACTED]" in prompt
+    sender = "do usuário" if author == "user" else "do agente bob"
+    assert f"de uma mensagem {sender} no canal obra" in prompt
     [event] = rig.audit.list(kind="routine.fired")
     assert event.payload["origin"] == "channel obra"
     assert event.payload.get("by") == (None if author == "user" else "bob")
