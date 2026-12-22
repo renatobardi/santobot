@@ -17,7 +17,10 @@ from santobot.web import routes_bridge, routes_ui
 from santobot.web.auth import Guard, Keys
 from santobot.web.quiet import wait_for_quiet
 
-_MESSAGES = {404: "Página não encontrada.", 405: "Método não permitido."}
+_MESSAGES = {
+    404: "Página não encontrada.",
+    405: "Esta ação não é aceita aqui. Volte e tente de novo.",
+}
 
 
 def create_app(core: Core, *, keys: Keys, port: int) -> FastAPI:
@@ -60,7 +63,9 @@ async def _http_error(request: Request, exc: Exception) -> Response:
     if isinstance(exc, routes_ui.NotFound | routes_ui.Busy):
         message = exc.detail
     else:  # the framework's own, in English
-        message = _MESSAGES.get(exc.status_code, "Não foi possível atender à requisição.")
+        message = _MESSAGES.get(
+            exc.status_code, "Não foi possível atender ao pedido. Volte e tente de novo."
+        )
     return routes_ui.error_page(request, exc.status_code, message)
 
 

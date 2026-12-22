@@ -19,7 +19,7 @@
     <nav aria-label="Principal">
       <ul>
       {% set here = request.url.path %}
-      {% for url, label, glyph in [("/", "Agentes", "bot"), ("/approvals", "Aprovações", "circle-check"), ("/routines", "Routines", "clock"), ("/channels", "Canais", "hash"), ("/audit", "Auditoria", "list"), ("/doctor", "Diagnóstico", "activity")] %}
+      {% for url, label, glyph in [("/", "Agentes", "bot"), ("/approvals", "Aprovações", "circle-check"), ("/routines", "Rotinas", "clock"), ("/channels", "Canais", "hash"), ("/audit", "Auditoria", "list"), ("/doctor", "Diagnóstico", "activity")] %}
         {% set current = here == url or (url != "/" and here.startswith(url)) or (url == "/" and here.startswith("/agents")) %}
         <li>
           <a href="{{ url }}"{% if current %} aria-current="page"{% endif %}>{{ ui.icon(glyph) }}<span>{{ label }}</span>

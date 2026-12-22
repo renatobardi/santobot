@@ -24,18 +24,18 @@ CATEGORIES: dict[str, Category] = {
     for category in (
         Category(
             "workspace_read",
-            "Ler arquivos do workspace",
+            "Ler arquivos da pasta de trabalho",
             "Leitura de qualquer arquivo dentro da pasta de trabalho do agente.",
         ),
         Category(
             "shell_read",
             "Shell de leitura",
-            "Comandos que só leem (ls, cat, grep, git status...), restritos ao workspace.",
+            "Comandos que só leem (ls, cat, grep, git status...), restritos à pasta de trabalho.",
         ),
         Category(
             "build_test",
             "Build e testes",
-            "Comandos conhecidos de build, teste e lint. Executam código do workspace.",
+            "Comandos conhecidos de build, teste e lint. Executam código da pasta de trabalho.",
         ),
         Category(
             "santo_read",

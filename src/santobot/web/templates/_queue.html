@@ -19,7 +19,7 @@
         {%- if task.error %} · {{ task.error }}{% endif %}</span>
       {% if task.status in ("queued", "running") %}
       <form class="row-side" {{ ui.posts("/tasks/" ~ task.id ~ "/cancel", "fila") }}>
-        <button class="sm" aria-label="Cancelar a tarefa {{ task.id }}">Cancelar</button>
+        <button class="sm" aria-label="Cancelar o pedido {{ task.id }}">Cancelar</button>
       </form>
       {% endif %}
     </li>

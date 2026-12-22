@@ -9,7 +9,7 @@
       <select name="agent"><option value="">Todos</option>{{ ui.options(names, agent) }}
       {%- if agent and agent not in names %}<option value="{{ agent }}" selected>{{ agent }} (excluído)</option>{% endif %}</select>
     </label>
-    <label class="grow">Tipo começa com
+    <label class="grow">Tipo de evento começa com <span class="hint">ex.: approval.</span>
       <input name="kind" value="{{ kind }}" placeholder="approval." autocomplete="off" spellcheck="false">
     </label>
     <button>Filtrar</button>

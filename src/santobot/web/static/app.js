@@ -27,7 +27,7 @@ const request = (url, options = {}) =>
 const isRefusal = (status) => status === 401 || status === 403;
 
 const askForTheLink = () => warn(
-  "Abra o link impresso pelo `santobot serve`. " +
+  "Abra o link impresso pelo santobot serve. " +
     "Se ele já foi usado, encerre o SantoBot no terminal e inicie de novo.",
 );
 

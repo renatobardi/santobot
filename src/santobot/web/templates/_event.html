@@ -9,18 +9,19 @@
   </div>
 {% elif kind == "agent.message" %}
   <div class="message agent">
-    <p class="meta">agente · {{ ui.when(event.ts) }}</p>
+    <p class="meta">{{ agent.name if agent else "agente" }} · {{ ui.when(event.ts) }}</p>
     <div class="bubble"><p class="text">{{ p.text }}</p></div>
   </div>
 {% elif kind == "tool.call" %}
   <details id="detalhe-{{ event.id }}" class="tool">
-    {{ ui.summary("Ferramenta: " ~ (p.title or p.command or p.tool_kind or "sem nome")) }}
+    {% set name = p.title or p.command or p.tool_kind %}
+    {{ ui.summary("Ferramenta: " ~ name if name else "Ferramenta sem nome") }}
     <pre>{{ p.command or p.path or "" }}
 {{ p.raw_input | pretty }}</pre>
   </details>
 {% elif kind == "tool.result" %}
   <details id="detalhe-{{ event.id }}" class="tool">
-    {{ ui.summary("Resultado: " ~ ("falhou" if p.status == "failed" else "concluído")) }}
+    {{ ui.summary("Falhou" if p.status == "failed" else "Concluído") }}
     <pre>{{ p.output or "(sem saída)" }}</pre>
   </details>
 {% elif kind == "approval.requested" %}
@@ -36,6 +37,6 @@
 {% elif kind == "turn.finished" %}
   <p class="note"><span>{{ "Resposta cancelada." if p.stop_reason == "cancelled" else "O agente parou antes do fim: " ~ p.stop_reason }}</span></p>
 {% else %}
-  <p class="note error"><span>{{ {"turn.failed": "A resposta falhou", "provider.crashed": "O Devin caiu", "policy.error": "Política da organização ilegível"}[kind] }}: {{ p.error }}</span></p>
+  <p class="note error"><span>{{ {"turn.failed": "A resposta falhou", "provider.crashed": "O Devin parou de funcionar", "policy.error": "Política da organização ilegível"}[kind] }}: {{ p.error }}</span></p>
 {% endif %}
 </li>

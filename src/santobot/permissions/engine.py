@@ -29,7 +29,7 @@ from santobot.permissions.shell import split_commands
 
 _FULL_MODES = (PermissionMode.FULL, PermissionMode.FULL_SANDBOX)
 _EDIT_MODES = (PermissionMode.ACCEPT_EDITS, PermissionMode.SMART)
-_EDITS = "Editar arquivos no workspace"
+_EDITS = "Editar arquivos na pasta de trabalho"
 # Writing here can turn an edit into code execution or more permissions.
 _PROTECTED_DIRS = frozenset({".git", ".devin"})
 # After one of these, what a later command reaches can no longer be checked in advance.
@@ -251,17 +251,17 @@ def decide(
     if asked_by_provider and agent.mode in _FULL_MODES:
         return Decision(
             Effect.ASK,
-            "O Devin pediu aprovação mesmo em modo full: exigência da política da organização.",
+            "O Devin pediu aprovação mesmo em modo total: exigência da política da organização.",
             org=True,
         )
     if _needs_human(action, agent, words):
         return Decision(Effect.ASK, "Dados do SantoBot ou caminho que não dá para verificar.")
     if org.allows_full and _mode_releases(action, agent):
-        return Decision(Effect.ALLOW, "Modo full.")
+        return Decision(Effect.ALLOW, "Modo total.")
     if allowed := _allowed(action, agent, org):
         return allowed
     if agent.mode in _EDIT_MODES and _is_workspace_edit(action, workspace):
-        return Decision(Effect.ALLOW, "Edição dentro do workspace liberada pelo modo.")
+        return Decision(Effect.ALLOW, "Edição dentro da pasta de trabalho liberada pelo modo.")
     return Decision(Effect.ASK, "Precisa da sua aprovação.")
 
 
@@ -294,11 +294,11 @@ def effective_table(agent: AgentPolicy, org: OrgPolicy) -> list[TableRow]:
     ]
     rows.append(_table_row(_EDITS, [Action(RuleKind.WRITE, "arquivo")], agent, org))
     if not org.allows_full:
-        rows.append(TableRow("Modo full", Effect.DENY, "organização"))
+        rows.append(TableRow("Modo total", Effect.DENY, "organização"))
     else:
         rows.append(
             TableRow(
-                "Modo full", Effect.ALLOW if full else Effect.ASK, "modo" if full else "padrão"
+                "Modo total", Effect.ALLOW if full else Effect.ASK, "modo" if full else "padrão"
             )
         )
     for rules, effect, source in (

@@ -109,7 +109,7 @@ class RoutineStore:
             parse_interval(schedule_expr).total_seconds() < _MIN_INTERVAL_S
         )
         if too_short:
-            raise ScheduleError(f"Intervalo mínimo de uma routine: {_MIN_INTERVAL_S}s.")
+            raise ScheduleError(f"Intervalo mínimo de uma rotina: {_MIN_INTERVAL_S}s.")
         if not name.strip() or not prompt.strip():
             raise ValueError("a routine needs a name and a prompt")
         if runner not in ("queue", "print"):
@@ -456,7 +456,7 @@ def make_print_runner(
         try:
             org = org_policy()
         except PolicyError as exc:
-            raise ProviderError("Política da organização ilegível: routine bloqueada.") from exc
+            raise ProviderError("Política da organização ilegível: rotina bloqueada.") from exc
         config_data = print_config(routine.read_only, org=org, agent_rules=agents.rules(agent.id))
         fd, name = tempfile.mkstemp(  # created 0600
             prefix="routine-", suffix=".json", dir=agents.agent_dir(agent.id)

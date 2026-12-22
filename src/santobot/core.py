@@ -274,7 +274,7 @@ def build_core(
     async def guard_tool(agent_id: str, name: str, arguments: JsonDict) -> None:
         # A process the agent left behind still holds its token between turns.
         if not queue.list(agent_id, statuses=("running",), limit=1):
-            raise ToolError("Nenhuma tarefa em execução para este agente.")
+            raise ToolError("Nenhum pedido em execução para este agente.")
         # Whatever the agent runs can use the token too, so Devin may not have asked us.
         await gate.require_tool(
             agent_id,

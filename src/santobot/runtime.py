@@ -495,11 +495,11 @@ class AgentRuntime:
         try:
             decision = judge()
             if self._cancelling:
-                return Decision(Effect.DENY, "A tarefa foi cancelada.")
+                return Decision(Effect.DENY, "O pedido foi cancelado.")
             if decision.effect is not Effect.ASK:
                 return decision
             if task is None:
-                return Decision(Effect.DENY, "Nenhuma tarefa em execução para aprovar isto.")
+                return Decision(Effect.DENY, "Nenhum pedido em execução para aprovar isto.")
             approved = await self._deps.approvals.request(
                 self._id,
                 origin="acp",

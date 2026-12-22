@@ -30,7 +30,7 @@ def section(html: str, element_id: str) -> str:
 async def test_empty_home_invites_to_create_the_first_agent(site: Site) -> None:
     page = await site.get("/")
     assert "Nenhum agente ainda. Crie o primeiro abaixo." in page.text
-    for entry in ("Agentes", "Aprovações", "Routines", "Canais", "Auditoria", "Diagnóstico"):
+    for entry in ("Agentes", "Aprovações", "Rotinas", "Canais", "Auditoria", "Diagnóstico"):
         assert entry in page.text
 
 
@@ -61,7 +61,7 @@ async def test_create_agent(site: Site, tmp_path: Path) -> None:
     fragment = await site.post("/agents", {"name": "Bia", "mode": "ask"}, hx=True)
     assert fragment.status == 200
     assert "<html" not in fragment.text
-    assert "Bia" in fragment.text and "Editar livre" in fragment.text
+    assert "Bia" in fragment.text and "Edição livre" in fragment.text
 
 
 @pytest.mark.parametrize(
@@ -183,6 +183,45 @@ async def test_event_fragment(site: Site) -> None:
     assert f'id="evento-{shown.id}"' in fragment.text and "<html" not in fragment.text
     assert (await site.get(f"/agents/ana/events/{hidden.id}/fragment")).status == 204
     assert (await site.get(f"/agents/bia/events/{shown.id}/fragment")).status == 404
+    page = (await site.get("/agents/ana")).text
+    for html in (fragment.text, section(page, "historico")):
+        assert '<p class="meta">Ana · ' in html
+
+
+@pytest.mark.parametrize(
+    ("kind", "payload", "summary"),
+    [
+        ("tool.call", {}, "Ferramenta sem nome"),
+        ("tool.call", {"title": "Ler"}, "Ferramenta: Ler"),
+        ("tool.result", {"status": "completed"}, "Concluído"),
+        ("tool.result", {"status": "failed"}, "Falhou"),
+        ("provider.crashed", {"error": "x"}, "O Devin parou de funcionar: x"),
+    ],
+)
+async def test_event_wording(site: Site, kind: str, payload: dict[str, str], summary: str) -> None:
+    site.core.create_agent("Ana")
+    empty = dict.fromkeys(("title", "command", "tool_kind", "path", "raw_input", "output"))
+    event = site.core.audit.record(kind, agent_id="ana", payload=empty | payload)
+    html = (await site.get(f"/agents/ana/events/{event.id}/fragment")).text
+    end = "span" if kind == "provider.crashed" else "summary"
+    assert f"{summary}</{end}>" in html and f": {summary}</summary>" not in html
+
+
+async def test_the_error_page_is_titled_by_its_message(site: Site) -> None:
+    for path, message in (
+        ("/agents/nope", "Este agente não existe."),
+        ("/nope", "Página não encontrada."),
+    ):
+        reply = await site.get(path)
+        assert f"<h1>{message}</h1>" in reply.text and "Erro 404" in reply.text
+        assert f"<title>{message}" in reply.text and reply.text.count(f">{message}<") == 1
+    reply = await site.post("/approvals", {})
+    assert "Esta ação não é aceita aqui. Volte e tente de novo." in reply.text
+
+
+async def test_missing_queue_task_is_called_a_request(site: Site) -> None:
+    reply = await site.post("/tasks/999/cancel")
+    assert reply.status == 404 and "Este pedido não existe." in reply.text
 
 
 async def test_a_new_agent_does_not_inherit_the_history_of_a_deleted_namesake(site: Site) -> None:
@@ -199,10 +238,11 @@ async def test_pause_resume_and_cancel(site: Site) -> None:
     paused = await site.post("/agents/ana/pause", hx=True)
     assert paused.status == 200 and "Retomar" in paused.text and "<html" not in paused.text
     task = site.core.send("ana", "tarefa um")
-    assert "tarefa um" in section((await site.get("/agents/ana")).text, "fila")
+    queue = section((await site.get("/agents/ana")).text, "fila")
+    assert "tarefa um" in queue and f'aria-label="Cancelar o pedido {task.id}"' in queue
 
     cancelled = await site.post(f"/tasks/{task.id}/cancel", hx=True)
-    assert cancelled.status == 200 and "Cancelada" in cancelled.text
+    assert cancelled.status == 200 and "Cancelado" in cancelled.text
     assert site.core.queue.get(task.id).status == "cancelled"
     assert (await site.post("/tasks/999/cancel")).status == 404
 
@@ -219,7 +259,7 @@ async def test_cancel_the_running_task(site: Site) -> None:
     site.core.create_agent("Ana")
     task = site.core.send("ana", "oi")
     await eventually(lambda: bool(site.core.approvals.pending()))
-    assert "Cancelada" in (await site.post(f"/tasks/{task.id}/cancel", hx=True)).text
+    assert "Cancelado" in (await site.post(f"/tasks/{task.id}/cancel", hx=True)).text
     assert site.core.approvals.pending() == []
 
 
@@ -383,12 +423,12 @@ async def test_what_redaction_hides_is_shown_and_reviewed_one_by_one(site: Site)
     assert (
         page.text.count("sekret-9f8e7d6c5b4a") >= 2 and page.headers["Cache-Control"] == "no-store"
     )
-    warning = "Conteúdo ocultado pela redação — revise antes de aprovar"
+    warning = "Este pedido tem segredos ocultados nos registros. Aqui ele aparece inteiro"
     assert page.text.count(warning) == 2
 
     everything = {"ids": list(ids.values()), "decision": "approve"}
     reply = await site.post("/approvals/decide", everything, hx=True)
-    assert reply.status == 200 and "2 pedidos com conteúdo ocultado ficaram de fora" in reply.text
+    assert reply.status == 200 and "2 pedidos com segredos ocultados ficaram de fora" in reply.text
     assert [a.agent_id for a in site.core.approvals.pending()] == ["ana", "caio"]
 
     await site.post("/approvals/decide", {"ids": [ids["ana"]], "decision": "approve"})
@@ -416,9 +456,16 @@ async def test_redacted_requests_can_be_rejected_in_batch(site: Site) -> None:
 async def test_mode_selector(site: Site) -> None:
     site.core.create_agent("Ana")
     panel = section((await site.get("/agents/ana")).text, "permissoes")
-    for label in ("Perguntar", "Editar livre", "Smart", "Full (perigoso)", "Full em sandbox"):
+    for label in (
+        "Perguntar",
+        "Edição livre",
+        "Automático",
+        "Total (perigoso)",
+        "Total em sandbox",
+    ):
         assert label in panel
     assert "sem perguntar" in panel  # the warning about the full modes
+    assert "nos dois modos Total" in panel and "Salvar modo" in panel
 
     reply = await site.post("/agents/ana/mode", {"mode": "smart"}, hx=True)
     assert reply.status == 200 and '<option value="smart" selected>' in reply.text
@@ -436,7 +483,7 @@ async def test_a_downgraded_mode_is_explained(tmp_path: Path) -> None:
         await site.core.supervisor.wait_idle("ana")
         panel = section((await site.get("/agents/ana")).text, "permissoes")
         assert "Em vigor: <strong>Perguntar</strong>" in panel
-        assert "A política da organização não libera o modo full." in panel
+        assert "A política da organização não libera o modo total." in panel
 
 
 async def test_categories(site: Site) -> None:
@@ -516,15 +563,19 @@ async def test_routines(site: Site) -> None:
     assert "Crie um agente" in (await site.get("/routines")).text
     site.core.create_agent("Ana")
     page = (await site.get("/routines")).text
-    assert "Nenhuma routine ainda" in page
-    assert "Routines só rodam com o SantoBot aberto." in page
+    assert "Nenhuma rotina ainda" in page
+    assert "Rotinas só rodam com o SantoBot aberto." in page
     assert re.search(r'name="read_only"[^>]* checked', page)
+    assert "Execução avulsa (devin -p)" in page and "Nova rotina" in page
+    assert "A execução avulsa não tem como pedir aprovação" in page
 
     created = await site.post("/routines", ROUTINE | {"name": XSS}, hx=True)
     assert created.status == 200 and "<html" not in created.text
     assert ESCAPED in created.text and XSS not in created.text
     (routine,) = site.core.routines.list()
     assert (routine.read_only, routine.timeout_s, routine.enabled) == (True, 600, True)
+
+    assert "próxima: <time" in created.text
 
     run_id = site.core.routines.add_run(routine.id, "running")
     site.core.routines.finish_run(run_id, "failed", f"deu ruim {XSS}")
@@ -533,6 +584,7 @@ async def test_routines(site: Site) -> None:
 
     disabled = await site.post(f"/routines/{routine.id}/disable", hx=True)
     assert "Ativar" in disabled.text and not site.core.routines.get(routine.id).enabled
+    assert "sem próxima execução" in disabled.text
     await site.post(f"/routines/{routine.id}/enable")
     assert site.core.routines.get(routine.id).enabled
     await site.post(f"/routines/{routine.id}/delete")
@@ -545,11 +597,11 @@ async def test_routines(site: Site) -> None:
     ("change", "message"),
     [
         ({"schedule_expr": "1x"}, "Intervalo inválido"),
-        ({"schedule_expr": "30s"}, "Intervalo mínimo"),
+        ({"schedule_expr": "30s"}, "Intervalo mínimo de uma rotina"),
         ({"schedule_kind": "cron", "schedule_expr": "* *"}, "5 campos"),
         ({"schedule_kind": "once", "schedule_expr": "2001-01-01T10:00"}, "já passaram"),
         ({"schedule_kind": "nope"}, "Tipo de agendamento desconhecido"),
-        ({"name": " "}, "nome e um prompt"),
+        ({"name": " "}, "A rotina precisa de um nome e um prompt"),
         ({"prompt": ""}, "nome e um prompt"),
         ({"runner": "bash"}, "Executor inválido"),
         ({"timeout_s": "0"}, "tempo limite"),

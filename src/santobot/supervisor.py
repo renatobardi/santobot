@@ -185,7 +185,7 @@ class Supervisor:
     def _close_leftovers(self, agent_id: str) -> None:
         """Between turns nothing runs: such a row would block the agent's queue for ever."""
         for task in self._queue.list(agent_id, statuses=("running",)):
-            error = "Não foi possível registrar o fim da tarefa."
+            error = "Não foi possível registrar o fim do pedido."
             self._finished(self._queue.finish(task.id, status="failed", error=error))
 
     async def _run(self, worker: _Worker, task: Task) -> None:

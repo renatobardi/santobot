@@ -182,7 +182,7 @@ def test_read_only_only_exists_for_print_routines(rig: Rig) -> None:
 
 
 def test_interval_shorter_than_a_minute_is_refused(rig: Rig) -> None:
-    with pytest.raises(ScheduleError, match="mínimo de uma routine: 60s"):
+    with pytest.raises(ScheduleError, match="mínimo de uma rotina: 60s"):
         rig.routine(expr="59s")
     assert rig.store.list() == []
     assert rig.routine(expr="60s").enabled
@@ -696,7 +696,7 @@ async def test_unreadable_org_policy_fails_the_run_without_starting_devin(
     await scheduler.tick()
     await until(lambda: rig.statuses(routine) == ["failed"])
     output = rig.store.runs(routine.id)[0].output
-    assert output == "Política da organização ilegível: routine bloqueada."
+    assert output == "Política da organização ilegível: rotina bloqueada."
     assert not (tmp_path / "record.json").exists()
     assert list(rig.agents.agent_dir("ana").glob("routine-*")) == []
 

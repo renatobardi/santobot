@@ -24,7 +24,7 @@ pytestmark = [
     ),
 ]
 
-LINK_NOTICE = "Abra o link impresso pelo `santobot serve`"
+LINK_NOTICE = "Abra o link impresso pelo santobot serve"
 
 
 @pytest.fixture

@@ -81,3 +81,29 @@ classes escritas à mão em `static/app.css`. Os templates não carregam estilo 
 | Composer sem botão de anexo; dica em 12 px, não 10 px | Não há anexos; 10 px fica abaixo do mínimo legível adotado aqui. |
 | Meta da mensagem fora da bolha | `--muted-foreground` sobre `--muted` dá 4,4:1, abaixo do AA; sobre o card dá 4,8:1. |
 | Tema pelo sistema, sem classe `.dark` nem botão | A CSP proíbe script inline; a classe só entraria depois do `app.js` e a tela piscaria clara a cada navegação. |
+
+## Glossário
+
+PT-BR é só apresentação; identificadores, rotas e tipos de evento ficam em inglês (rótulo "Rotinas"
+→ rota `/routines`).
+
+| Termo | Significado |
+|---|---|
+| Agente | Assistente com pasta, fila, memória e permissões próprias. |
+| Fila | Pedidos de um agente, executados um por vez. |
+| Pedido | Item da fila. |
+| Rotina | Pedido agendado para um agente. |
+| Canal | Mural compartilhado entre agentes. |
+| Tarefa | Item de canal, com um único dono. |
+| Memória | O que o agente guarda entre conversas. |
+| Aprovação | Sua decisão sobre uma ação que o agente quer fazer. |
+| Pasta de trabalho | Pasta em que o agente trabalha. |
+| Modo | O que o agente faz sem perguntar. |
+| Perguntar | Modo: pede aprovação fora das categorias liberadas. |
+| Edição livre | Modo: também edita arquivos da pasta de trabalho. |
+| Automático | Modo: também roda comandos de leitura, build e teste. |
+| Total (perigoso) | Modo: faz tudo o que as regras não negam nem mandam perguntar. |
+| Total em sandbox | Modo: como o total, dentro do sandbox do Devin. |
+| Execução avulsa | Rotina rodada fora da fila, com `devin -p`. |
+
+Os nomes dos modos são proposta da issue #42, pendente de confirmação do dono.

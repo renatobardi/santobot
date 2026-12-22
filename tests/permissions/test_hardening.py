@@ -293,11 +293,11 @@ def test_table_shows_what_the_org_denies(ws: Path, mode: M) -> None:
     org = OrgPolicy(deny=r("Exec(*)", "Read(**)", "mcp__santobot__*", "Write(**)"))
     rows = table(AgentPolicy(mode, ws, ALL), org)
     for label in (
-        "Ler arquivos do workspace",
+        "Ler arquivos da pasta de trabalho",
         "Shell de leitura",
         "Build e testes",
         "Ler dados do SantoBot",
-        "Editar arquivos no workspace",
+        "Editar arquivos na pasta de trabalho",
     ):
         assert rows[label] == (Effect.DENY, "organização"), label
 
@@ -308,15 +308,15 @@ def test_table_shows_agent_and_partial_restrictions(ws: Path) -> None:
         OrgPolicy(ask=r("Write(**)")),
     )
     assert rows["Build e testes"][0] is Effect.ASK  # only part of it is released
-    assert rows["Editar arquivos no workspace"] == (Effect.ASK, "organização")
+    assert rows["Editar arquivos na pasta de trabalho"] == (Effect.ASK, "organização")
     assert rows["Ler dados do SantoBot"] == (Effect.ALLOW, "agente")
     rows = table(AgentPolicy(M.ASK, ws, ALL, deny=r("Read(**)")), OrgPolicy())
-    assert rows["Ler arquivos do workspace"] == (Effect.DENY, "agente")
+    assert rows["Ler arquivos da pasta de trabalho"] == (Effect.DENY, "agente")
 
 
 def test_table_of_unrestricted_categories(ws: Path) -> None:
     rows = table(AgentPolicy(M.ASK, ws, ALL), OrgPolicy())
-    for label in ("Ler arquivos do workspace", "Shell de leitura", "Build e testes"):
+    for label in ("Ler arquivos da pasta de trabalho", "Shell de leitura", "Build e testes"):
         assert rows[label] == (Effect.ALLOW, "agente")
 
 

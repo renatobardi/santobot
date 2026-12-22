@@ -27,7 +27,7 @@
     {% include "_memory.html" %}
     <section id="excluir" class="card" aria-labelledby="titulo-excluir">
       <h2 id="titulo-excluir">Excluir agente</h2>
-      <p class="muted">Apaga o agente, sua fila, sua memória, suas regras e suas routines. A pasta de trabalho não é apagada, e a auditoria permanece.</p>
+      <p class="muted">Apaga o agente, sua fila, sua memória, suas regras e suas rotinas. A pasta de trabalho não é apagada, e a auditoria permanece.</p>
       <form method="post" action="/agents/{{ agent.id }}/delete" hx-post="/agents/{{ agent.id }}/delete">
         <button class="danger">Excluir {{ agent.name }} definitivamente</button>
       </form>

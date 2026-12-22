@@ -1,10 +1,9 @@
 {% extends "base.html" %}
 {% import "_macros.html" as ui %}
-{% block title %}Erro {{ status }}{% endblock %}
+{% block title %}{{ message }}{% endblock %}
 {% block content %}
-{{ ui.page_head("Erro " ~ status) }}
+{% call ui.page_head(message) %}Erro {{ status }}{% endcall %}
 <section class="card">
-  <p>{{ message }}</p>
   <p><a href="/">Voltar para os agentes</a></p>
 </section>
 {% endblock %}

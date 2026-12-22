@@ -7,14 +7,14 @@
     <label>Modo
       <select name="mode">{{ ui.options(MODES, agent.permission_mode) }}</select>
     </label>
-    <button>Aplicar modo</button>
+    <button>Salvar modo</button>
   </form>
   <div id="modo-em-vigor" {{ ui.refreshed(base, "mode.applied task.finished", agent.id) }}>
   {% if mode_note %}
     <p class="notice">Em vigor: <strong>{{ MODES[in_force] }}</strong>. {{ mode_note }}</p>
   {% endif %}
   </div>
-  <p class="hint"><strong>Atenção:</strong> nos dois modos Full o agente age sem perguntar. “Full (perigoso)” alcança tudo o que o seu usuário alcança; “Full em sandbox” só grava dentro da pasta de trabalho. O que a organização exige continua pedindo aprovação.</p>
+  <p class="hint"><strong>Atenção:</strong> nos dois modos Total o agente age sem perguntar. “Total (perigoso)” alcança tudo o que o seu usuário alcança; “Total em sandbox” só grava dentro da pasta de trabalho. O que a organização exige continua pedindo aprovação.</p>
 
   <form {{ ui.posts(base ~ "/categories", "permissoes") }}>
     <fieldset>

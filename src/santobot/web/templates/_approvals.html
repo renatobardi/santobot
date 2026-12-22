@@ -28,7 +28,7 @@
               {% endfor %}
               <p><span class="muted">Regra:</span> <code>{{ shown.rule | reveal }}</code></p>
               {% if approval.redacted %}
-              <p class="notice warn">Conteúdo ocultado pela redação — revise antes de aprovar. Aqui aparece o pedido completo; os registros guardam só a versão ocultada.</p>
+              <p class="notice warn">Este pedido tem segredos ocultados nos registros. Aqui ele aparece inteiro: revise antes de aprovar.</p>
               {% endif %}
               <details id="detalhe-pedido-{{ approval.id }}">
                 {{ ui.summary("Detalhes") }}

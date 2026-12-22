@@ -188,7 +188,7 @@ def test_unanswered_turn_is_reported(box: Box, status: str) -> None:
     box.messaging.send("ana", "bob", "faça")
     box.messaging.handle_task_finished(_finished(box.sent[0], status, None))
     [reply] = box.messaging.inbox("ana")
-    assert reply.body == f"[sem resposta: tarefa {status}]"
+    assert reply.body == f"[sem resposta: pedido {status}]"
     assert len(box.sent) == 1
 
 
@@ -202,7 +202,7 @@ def test_long_reply_is_truncated(box: Box) -> None:
 def test_empty_reply_is_still_reported(box: Box, result: str | None) -> None:
     box.messaging.send("ana", "bob", "um")
     box.messaging.handle_task_finished(_finished(box.sent[0], result=result))
-    assert [m.body for m in box.messaging.inbox("ana")] == ["[tarefa concluída sem texto]"]
+    assert [m.body for m in box.messaging.inbox("ana")] == ["[pedido concluído sem texto]"]
 
 
 def test_finished_handler_ignores_other_tasks_and_never_raises(box: Box) -> None:
@@ -443,7 +443,7 @@ def test_an_agent_cannot_borrow_full_power(box: Box, mode: str, full: str) -> No
         lambda: box.messaging.create_work_item(channel, title="t", owner="bob", created_by="ana"),
         lambda: box.messaging.delegate(item.id, to_agent="bob", by="ana"),
     ):
-        with pytest.raises(MessagingError, match="bob está em modo full"):
+        with pytest.raises(MessagingError, match="bob está em modo total"):
             blocked()
     assert len(box.sent) == 1
     assert box.messaging.inbox("bob") == []
@@ -462,7 +462,7 @@ def test_a_sandboxed_agent_cannot_escape_through_a_full_one(box: Box) -> None:
         lambda: box.messaging.create_work_item(channel, title="t", owner="bob", created_by="ana"),
         lambda: box.messaging.delegate(item.id, to_agent="bob", by="ana"),
     ):
-        with pytest.raises(MessagingError, match="bob está em modo full"):
+        with pytest.raises(MessagingError, match="bob está em modo total"):
             blocked()
     assert len(box.sent) == 1
 
@@ -631,7 +631,7 @@ def test_a_downgraded_sender_is_judged_by_the_mode_in_force(box: Box) -> None:
     box.agents.set_permission_mode("ana", "full")
     box.agents.set_permission_mode("bob", "full")
     _effective(box, ana="ask")
-    _assert_cannot_wake(box, "modo full")
+    _assert_cannot_wake(box, "modo total")
 
 
 def test_a_downgraded_target_is_judged_by_the_mode_in_force(box: Box) -> None:
@@ -647,7 +647,7 @@ def test_may_run_uses_the_mode_in_force(box: Box) -> None:
     box.messaging.send("ana", "bob", "vai")
     _effective(box, ana="ask")
     reason = box.messaging.may_run(box.sent[-1])
-    assert reason is not None and "modo full" in reason
+    assert reason is not None and "modo total" in reason
 
 
 @pytest.mark.parametrize("sender", ["ask", "full_sandbox"])
@@ -657,7 +657,7 @@ def test_a_target_over_an_unreadable_workspace_is_more_privileged(
     box.agents.set_permission_mode("ana", sender)
     box.agents.set_permission_mode("bob", sender)
     _move(box, "bob", tmp_path / "projeto")
-    _assert_cannot_wake(box, "workspace")
+    _assert_cannot_wake(box, "pasta de trabalho")
 
 
 def test_editing_another_workspace_is_more_privileged(box: Box, tmp_path: Path) -> None:
@@ -665,13 +665,13 @@ def test_editing_another_workspace_is_more_privileged(box: Box, tmp_path: Path) 
         box.agents.set_permission_mode(name, "accept_edits")
         box.agents.set_categories(name, [])
     _move(box, "bob", tmp_path / "projeto")
-    _assert_cannot_wake(box, "workspace")
+    _assert_cannot_wake(box, "pasta de trabalho")
 
 
 def test_a_relative_allow_rule_is_not_the_same_elsewhere(box: Box) -> None:
     for name in ("ana", "bob"):
         box.agents.add_rule(name, "allow", "Read(docs/**)")
-    _assert_cannot_wake(box, "workspace")
+    _assert_cannot_wake(box, "pasta de trabalho")
 
 
 def test_a_scratch_folder_replaced_by_a_link_is_not_scratch(box: Box, tmp_path: Path) -> None:
@@ -679,7 +679,7 @@ def test_a_scratch_folder_replaced_by_a_link_is_not_scratch(box: Box, tmp_path: 
     (tmp_path / "projeto").mkdir()
     scratch.rmdir()
     scratch.symlink_to(tmp_path / "projeto")
-    _assert_cannot_wake(box, "workspace")
+    _assert_cannot_wake(box, "pasta de trabalho")
 
 
 def test_a_shared_workspace_grants_are_the_same(box: Box, tmp_path: Path) -> None:
@@ -705,7 +705,7 @@ def test_a_restricted_full_sender_does_not_reach_other_workspaces(box: Box, tmp_
     for name in ("ana", "bob"):
         box.agents.add_rule(name, "deny", "Exec(deploy)")
     _move(box, "bob", tmp_path / "projeto")
-    _assert_cannot_wake(box, "workspace")
+    _assert_cannot_wake(box, "pasta de trabalho")
 
 
 # --- re-check at claim time ----------------------------------------------------------
@@ -728,7 +728,7 @@ def test_may_run_uses_the_current_modes(box: Box, operation: str, kind: str) -> 
     assert box.messaging.may_run(task) is None
     box.agents.set_permission_mode("bob", "full")
     reason = box.messaging.may_run(task)
-    assert reason is not None and "modo full" in reason
+    assert reason is not None and "modo total" in reason
     assert box.kinds(f"{kind}.")[-1] == f"{kind}.blocked"
     box.agents.set_permission_mode("ana", "full")
     assert box.messaging.may_run(task) is None
