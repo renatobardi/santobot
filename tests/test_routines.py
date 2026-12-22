@@ -1266,3 +1266,36 @@ async def test_a_webhook_fires_at_most_once_per_interval(rig: Rig) -> None:
     other, other_token = hook(rig)
     assert rig.scheduler.fire_webhook(other.id, other_token, "") is True
     assert token not in json.dumps([e.payload for e in rig.audit.list(limit=1000)])
+
+
+# --- a paused agent -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("runner", ["queue", "print"])
+@pytest.mark.parametrize("kind", ["interval", "webhook", "after", "channel"])
+async def test_a_paused_agent_fires_no_routine(rig: Rig, obra: int, kind: str, runner: str) -> None:
+    expr = {"interval": "1m", "channel": str(obra)}.get(kind, "")
+    source = rig.routine("interval", "1h") if kind == "after" else None
+    routine = rig.routine(kind, expr, event_filter="any" if kind == "after" else "", runner=runner)
+    ending: Task | None = None
+    if source is not None:  # its turn is already running when the agent is paused
+        rig.clock.advance(hours=1)
+        await rig.scheduler.tick()
+        ending = rig.queue.claim_next("ana")
+    rig.agents.set_queue_paused("ana", True)
+    start_turn(rig, "bob")
+    if kind == "webhook":
+        assert routine.token is not None
+        assert rig.scheduler.fire_webhook(routine.id, routine.token, "x") is False
+    elif kind == "channel":
+        rig.messaging.post(obra, "bob", "x")
+    elif ending is not None:
+        rig.scheduler.handle_task_finished(rig.queue.finish(ending.id, status="done"))
+    else:
+        await fire_timed(rig)
+    assert prompts(rig, routine) == [] and rig.scheduler._prints == {}
+    assert rig.statuses(routine) == ["missed"]
+    [event] = rig.audit.list(kind="routine.skipped")
+    assert event.payload["reason"] == "o agente está pausado"
+    assert rig.store.get(routine.id).last_run_at is None
+    assert rig.audit.list(kind="routine.blocked") == []

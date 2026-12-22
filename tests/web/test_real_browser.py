@@ -200,8 +200,12 @@ async def test_a_refused_send_gives_the_button_back(site: Site, context: Any) ->
 
 async def test_the_routine_form_follows_its_trigger(site: Site, context: Any) -> None:
     """Which fields show is pure CSS, and the token must survive the list refreshing."""
+
+    async def never(provider: FakeProvider, prompt: str) -> None:
+        await asyncio.Event().wait()
+
     site.core.create_agent("Ana")
-    site.core.supervisor.pause("ana")
+    site.devin.script = never  # the fired task stays pending
     page, errors = await launch(site, context)
     await page.click("nav >> text=Rotinas")
     await page.wait_for_selector("h1:text('Rotinas')")
@@ -244,6 +248,6 @@ async def test_the_routine_form_follows_its_trigger(site: Site, context: Any) ->
     # The firing refreshes the list through the event stream; the notice stays.
     await page.wait_for_selector("#lista-routines >> text=Prompt e últimas execuções")
     await page.click("#lista-routines summary")
-    await page.wait_for_selector("#lista-routines >> text=Na fila")
+    await page.wait_for_selector("#lista-routines td >> text=Na fila")
     assert await page.inner_text("#hook-token") == token
     assert errors == []

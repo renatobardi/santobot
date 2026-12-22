@@ -51,7 +51,8 @@ tela e a configuração do Devin de cada agente.
 ## Rotinas
 
 Disparam por relógio (intervalo, cron, uma vez) ou por acontecimento, sempre com o SantoBot aberto.
-Rotina com execução pendente não empilha outra.
+Rotina com execução pendente não empilha outra. Agente pausado não dispara nenhuma (nem por
+horário): o disparo fica marcado como perdido.
 
 - **Webhook local**: `POST /hooks/<id>` em `127.0.0.1`, com o cabeçalho `X-SantoBot-Hook-Token`
   (mostrado uma vez na criação; só o hash é guardado). Corpo de até 16 KiB; pedido com `Origin` é

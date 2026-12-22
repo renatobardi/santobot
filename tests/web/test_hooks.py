@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
+from fakes.fake_provider import FakeProvider
 from santobot.web import quiet
 from web import CSRF, Reply, Site
 
@@ -11,10 +14,14 @@ HEADER = "X-SantoBot-Hook-Token"
 LIMIT = 16 * 1024
 
 
+async def never(provider: FakeProvider, prompt: str) -> None:
+    await asyncio.Event().wait()
+
+
 @pytest.fixture
 async def ana(site: Site) -> None:
     site.core.create_agent("Ana")
-    site.core.supervisor.pause("ana")  # fired tasks stay in the queue
+    site.devin.script = never  # fired tasks stay pending
 
 
 def hook(site: Site) -> tuple[int, str]:

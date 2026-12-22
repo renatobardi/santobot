@@ -785,7 +785,6 @@ async def test_the_form_offers_the_event_triggers(site: Site) -> None:
 @pytest.mark.parametrize("hx", [True, False])
 async def test_a_webhook_routine_shows_its_token_once(site: Site, hx: bool) -> None:
     site.core.create_agent("Ana")
-    site.core.supervisor.pause("ana")
     created = await site.post("/routines", event_form("webhook"), hx=hx)
     assert created.status == 200 and ("<html" in created.text) is not hx
     (routine,) = site.core.routines.list()
@@ -857,7 +856,6 @@ async def test_invalid_event_routines_are_explained(site: Site, form: Form, mess
 
 async def test_a_message_from_the_panel_fires_a_channel_routine(site: Site) -> None:
     site.core.create_agent("Ana")
-    site.core.supervisor.pause("ana")
     channel = site.core.messaging.create_channel("obra", ["ana"]).id
     await site.post("/routines", event_form("channel", channel_id=str(channel)))
     await site.post(f"/channels/{channel}/messages", {"body": "chegou"})

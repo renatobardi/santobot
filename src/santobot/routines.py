@@ -511,7 +511,9 @@ class Scheduler:
             if routine.event_filter.casefold() not in body.casefold():
                 continue
             wake: dict[str, Any] = {}
-            if author != "user" and not self._busy(routine):  # the human is not limited
+            agent = self._agents.find(routine.agent_id)
+            waiting = self._busy(routine) or (agent is not None and agent.queue_paused)
+            if author != "user" and not waiting:  # the human is not limited
                 try:
                     wake = {"by": author, **self._authorize_wake(author, routine.agent_id)}
                 except MessagingError:  # already in the audit
@@ -577,6 +579,8 @@ class Scheduler:
             self._store.set_enabled(routine.id, False)
             self._record("routine.disabled", routine, {"reason": "agent no longer exists"})
             return False
+        if agent.queue_paused:  # a print run would not go through the queue that is paused
+            return self._skip(routine, cause, "o agente está pausado")
         editing = routine.runner == "print" and not routine.read_only
         if editing and routine.schedule_kind in EVENT_KINDS:  # stored before it was refused
             return self._skip(routine, cause, _EVENT_PRINT_EDITS)
