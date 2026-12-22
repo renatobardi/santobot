@@ -18,15 +18,17 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
+from santobot.browser.refs import References, RefError
 from santobot.paths import ensure_private_dir
 
 _MAX_TEXT = 20_000
 _NAVIGATION_TIMEOUT_MS = 30_000
 _ACTION_TIMEOUT_MS = 10_000
 _HOST = re.compile(r"[a-z0-9._-]+|[0-9a-f]*:[0-9a-f:.]+")
+_T = TypeVar("_T")
 
 
 class BrowserUnavailable(Exception):
@@ -95,6 +97,11 @@ def clean_text(text: str) -> str:
     return text if len(text) <= _MAX_TEXT else text[:_MAX_TEXT] + "…[truncated]"
 
 
+async def _bounded(operation: Awaitable[_T]) -> _T:
+    """Raw CDP calls have no timeout of their own."""
+    return await asyncio.wait_for(operation, _ACTION_TIMEOUT_MS / 1000)
+
+
 class BrowserSession:
     """Lazily started browser with a persistent profile of its own."""
 
@@ -118,6 +125,8 @@ class BrowserSession:
         self._browser: Launched | None = None
         self._page: Any = None
         self._blocked: str | None = None
+        self._cdp: Any = None
+        self._refs = References(self._frame_allowed)
 
     async def goto(self, url: str) -> PageSnapshot:
         url_host(url)
@@ -131,6 +140,30 @@ class BrowserSession:
         async with self._lock:
             await self._ensure_page()
             return await self._run(None, selector)
+
+    async def accessibility_tree(self, selector: str | None = None) -> PageSnapshot:
+        """Accessibility tree of the page, or of the first element matching a CSS selector.
+
+        Its references replace those of any earlier snapshot.
+        """
+        async with self._lock:
+            await self._ensure_page()
+            return await self._run(
+                None,
+                read=lambda page: _bounded(
+                    self._refs.snapshot(self._browser_context(), page, self._cdp, selector)
+                ),
+            )
+
+    async def click_ref(self, ref: str) -> PageSnapshot:
+        async with self._lock:
+            await self._ensure_page()
+            return await self._run(lambda page: _bounded(self._refs.click(ref)))
+
+    async def type_ref(self, ref: str, text: str) -> PageSnapshot:
+        async with self._lock:
+            await self._ensure_page()
+            return await self._run(lambda page: _bounded(self._refs.type(ref, text)))
 
     async def click(self, selector: str) -> PageSnapshot:
         async with self._lock:
@@ -149,7 +182,11 @@ class BrowserSession:
     # --- internals -------------------------------------------------------------------------
 
     async def _run(
-        self, act: Callable[[Any], Awaitable[object]] | None, selector: str | None = None
+        self,
+        act: Callable[[Any], Awaitable[object]] | None,
+        selector: str | None = None,
+        *,
+        read: Callable[[Any], Awaitable[str]] | None = None,
     ) -> PageSnapshot:
         """Act on the page, then read it, turning any scope violation into an exception."""
         assert self._browser is not None
@@ -161,14 +198,21 @@ class BrowserSession:
                 await page.wait_for_timeout(self.settle_ms)
                 await page.wait_for_load_state("load")
                 await self._check_scope()
-            text = await page.inner_text(selector or "body")
+            if read is None:
+                text = clean_text(await page.inner_text(selector or "body"))
+            else:
+                text = await read(page)
             title = await page.title()
             await self._check_scope()
         except self._browser.error as error:
             await self._check_scope()  # an aborted navigation surfaces as a Playwright error
             # First line only: the call log that follows can quote page content.
             raise BrowserError(str(error).partition("\n")[0]) from error
-        return PageSnapshot(page.url, title, clean_text(text))
+        except RefError as error:
+            raise BrowserError(str(error)) from error
+        except TimeoutError as error:
+            raise BrowserError("the page did not answer in time") from error
+        return PageSnapshot(page.url, title, text)
 
     async def _check_scope(self) -> None:
         url = self._blocked
@@ -184,6 +228,15 @@ class BrowserSession:
         self._blocked = None
         await self._blank()
         raise NavigationBlocked(url)
+
+    def _browser_context(self) -> Any:
+        assert self._browser is not None
+        return self._browser.context
+
+    def _frame_allowed(self, url: str) -> bool:
+        """Whether a frame's content may be read: same scope as a top-level navigation."""
+        scoped = route_decision(url, True, True, self.is_allowed) == "continue"
+        return scoped and not self.is_forbidden(url)
 
     async def _blank(self) -> None:
         assert self._browser is not None
@@ -203,6 +256,12 @@ class BrowserSession:
             page.set_default_timeout(_ACTION_TIMEOUT_MS)
             page.set_default_navigation_timeout(_NAVIGATION_TIMEOUT_MS)
             await self._guard(context, page)
+
+            def on_navigated(frame: Any) -> None:
+                if frame is page.main_frame:
+                    self._refs.clear()  # also same-document navigations (history, hash)
+
+            page.on("framenavigated", on_navigated)
             self._page = page  # only a fully guarded page is ever reused
         except browser.error as error:
             await self._shutdown()
@@ -274,7 +333,7 @@ class BrowserSession:
                 with contextlib.suppress(errors):
                     await other.close()
 
-        cdp = await context.new_cdp_session(page)
+        cdp = self._cdp = await context.new_cdp_session(page)
         tree = await cdp.send("Page.getFrameTree")
         main_frame_id = tree["frameTree"]["frame"]["id"]
 
@@ -299,7 +358,8 @@ class BrowserSession:
 
     async def _shutdown(self) -> None:
         browser, self._browser = self._browser, None
-        self._page = self._blocked = None
+        self._page = self._blocked = self._cdp = None
+        self._refs.clear()
         if browser is None:
             return
         with contextlib.suppress(browser.error):

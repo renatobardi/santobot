@@ -124,8 +124,9 @@ class FakeCdp(Emitter):
         return self.sent[-1][0]
 
 
-class FakePage:
+class FakePage(Emitter):
     def __init__(self, context: FakeContext) -> None:
+        super().__init__()
         self.context = context
         self.main_frame = Frame(self)
         self.url = "about:blank"
@@ -379,6 +380,13 @@ async def test_snapshot_selector_click_and_type(session: FakeSession) -> None:
     assert (await session.click("button")).url == OK
     await session.type("input", "abc")
     assert session.page.filled == [("input", "abc")]
+
+
+async def test_unknown_reference_asks_for_a_new_snapshot(session: FakeSession) -> None:
+    await session.goto(OK)
+    for act in (session.click_ref("e1"), session.type_ref("e1", "x")):
+        with pytest.raises(BrowserError, match="take a new santo_browser_snapshot"):
+            await act
 
 
 async def test_playwright_errors_are_mapped(session: FakeSession) -> None:

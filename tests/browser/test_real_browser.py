@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
@@ -12,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from santobot.browser.channels import detect_channel
-from santobot.browser.driver import BrowserSession, NavigationBlocked, url_host
+from santobot.browser.driver import BrowserError, BrowserSession, NavigationBlocked, url_host
 
 pytestmark = [
     pytest.mark.browser,
@@ -68,6 +69,31 @@ def site() -> Iterator[Site]:
                 "<input id=q oninput='echo.textContent=this.value'><p id=echo></p>",
                 "/meta": f"<meta http-equiv=refresh content='0;url={state.other('/landing')}'>meta",
             }
+            pages["/form"] = (
+                "<title>Form</title><h1>Sign up</h1><form id=f onsubmit='return false'>"
+                "<label>Name <input id=name required></label>"
+                "<label>Secret <input type=password value=hunter2></label>"
+                "<label><input type=checkbox checked> News</label>"
+                "<button disabled>Off</button>"
+                "<button type=button onclick=\"out.textContent='sent '+name_.value\">Send</button>"
+                "</form><div style=height:3000px></div>"
+                "<div contenteditable role=textbox aria-label=Notes>old</div>"
+                "<div id=host></div><p id=out></p>"
+                "<script>const name_=document.getElementById('name');"
+                "host.attachShadow({mode:'open'}).innerHTML="
+                "'<button onclick=\"this.textContent=1+1\">Shadow</button>'</script>"
+            )
+            pages["/frames"] = (
+                "<title>Frames</title><iframe src='/inner'></iframe>"
+                f"<iframe src='{state.other('/inner?away')}'></iframe>"
+                "<iframe src='/private'></iframe><iframe sandbox src='/private?box'></iframe>"
+                "<iframe srcdoc='<button>Inline</button>'></iframe>"
+            )
+            pages["/inner"] = pages["/inner?away"] = (
+                "<input aria-label=Inner oninput='echo.textContent=this.value'><p id=echo></p>"
+                "<button onclick=\"this.textContent='pressed'\">Press</button>"
+            )
+            pages["/private"] = pages["/private?box"] = "<button>TOPSECRET</button>"
             body = pages.get(self.path, "<title>Other</title>other page").encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -143,3 +169,171 @@ async def test_popups_load_nothing_and_are_closed(
     assert not [hit for hit in site.hits if "/popup" in hit]
     assert session._browser is not None
     assert len(session._browser.context.pages) == 1
+
+
+# --- accessibility snapshot and references ----------------------------------------------
+
+
+def _ref(tree: str, role: str, name: str) -> str:
+    found = re.search(rf'- {role} "{name}" \[(e\d+)\]', tree)
+    assert found, tree
+    return found[1]
+
+
+async def test_snapshot_of_a_form_and_acting_by_reference(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/form"))
+    page = await session.accessibility_tree()
+    assert (page.url, page.title) == (site.ok("/form"), "Form")
+    tree = page.text
+    assert '- heading "Sign up" (level=1)' in tree
+    assert re.search(r'- textbox "Name" \[e\d+\] \(.*required', tree)
+    assert re.search(r'- checkbox "News" \[e\d+\] \(.*checked=true', tree)
+    assert re.search(r'- button "Off" \[e\d+\] \(.*disabled', tree)
+    assert "hunter2" not in tree
+
+    await session.type_ref(_ref(tree, "textbox", "Name"), "Ada")
+    sent = await session.click_ref(_ref(tree, "button", "Send"))  # same snapshot still valid
+    assert "sent Ada" in sent.text
+    await session.type_ref(_ref(tree, "textbox", "Notes"), "new notes")  # below the fold
+    shadowed = await session.click_ref(_ref(tree, "button", "Shadow"))
+    assert "new notes" in shadowed.text and "old" not in shadowed.text
+    after = (await session.accessibility_tree()).text
+    assert 'value="Ada"' in after and '- button "2"' in after
+
+    await session.type_ref(_ref(after, "textbox", "Name"), "")
+    assert 'value="Ada"' not in (await session.accessibility_tree()).text
+
+
+async def test_snapshot_part_of_the_page_and_truncation(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/form"))
+    part = (await session.accessibility_tree("#f")).text
+    assert '"Send"' in part and "Sign up" not in part and "Notes" not in part
+    with pytest.raises(BrowserError, match="no element matches"):
+        await session.accessibility_tree("#nope")
+
+    assert session._page is not None
+    await session._page.evaluate("document.body.innerHTML = '<button>item</button>'.repeat(3000)")
+    text = (await session.accessibility_tree()).text
+    assert len(text) < 20_200
+    assert text.splitlines()[-1].startswith("…[truncated")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "location.reload()",
+        "history.pushState(null, '', '/elsewhere')",
+        "location.hash = 'x'",
+        "document.querySelector('button[type=button]').remove()",
+        "document.querySelector('button[type=button]').textContent = 'Delete all'",
+    ],
+)
+async def test_reference_is_refused_after_the_page_changes(
+    site: Site, session: BrowserSession, change: str
+) -> None:
+    await session.goto(site.ok("/form"))
+    send = _ref((await session.accessibility_tree()).text, "button", "Send")
+    assert session._page is not None
+    await session._page.evaluate(change)
+    await session._page.wait_for_timeout(300)
+    with pytest.raises(BrowserError, match="take a new santo_browser_snapshot"):
+        await session.click_ref(send)
+    assert "sent" not in (await session.snapshot()).text
+
+
+async def test_reference_used_after_navigation_is_refused(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/form"))
+    old = (await session.accessibility_tree()).text
+    name = _ref(old, "textbox", "Name")
+    await session.goto(site.ok("/form"))  # the same page, a new document
+    with pytest.raises(BrowserError, match="take a new santo_browser_snapshot"):
+        await session.type_ref(name, "x")
+    new = (await session.accessibility_tree()).text
+    assert _ref(new, "textbox", "Name") != name  # numbers are never reused
+    with pytest.raises(BrowserError, match="take a new santo_browser_snapshot"):
+        await session.type_ref(name, "x")
+
+
+async def test_covered_element_is_not_clicked(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/form"))
+    send = _ref((await session.accessibility_tree()).text, "button", "Send")
+    assert session._page is not None
+    await session._page.evaluate(
+        "document.body.insertAdjacentHTML('beforeend',"
+        "'<div style=position:fixed;inset:0 onclick=\"out.textContent=123\"></div>')"
+    )
+    with pytest.raises(BrowserError, match="covered"):
+        await session.click_ref(send)
+    assert "123" not in (await session.snapshot()).text
+
+
+async def test_frames_outside_the_scope_leak_nothing(site: Site, session: BrowserSession) -> None:
+    session.is_allowed = lambda url: url_host(url) == "127.0.0.1" and "/private" not in url
+    await session.goto(site.ok("/frames"))
+    tree = (await session.accessibility_tree()).text
+    assert "TOPSECRET" not in tree
+    assert tree.count("- iframe [out of scope]") == 3  # other host, denied URL, sandboxed
+    assert tree.count('"Press"') == 1  # only the in-scope /inner
+    assert '- button "Inline"' in tree
+
+    await session.type_ref(_ref(tree, "textbox", "Inner"), "in frame")
+    await session.click_ref(_ref(tree, "button", "Press"))
+    after = (await session.accessibility_tree()).text
+    assert "in frame" in after and '"pressed"' in after
+
+
+async def test_cross_site_frame_inside_the_scope_is_included_and_usable(
+    site: Site, session: BrowserSession
+) -> None:
+    session.is_allowed = lambda url: "/private" not in url
+    await session.goto(site.ok("/frames"))
+    tree = (await session.accessibility_tree()).text
+    assert tree.count('"Press"') == 2
+    away = tree.split("- iframe")[2]  # the second frame is on localhost
+    await session.type_ref(_ref(away, "textbox", "Inner"), "across")
+    await session.click_ref(_ref(away, "button", "Press"))
+    after = (await session.accessibility_tree()).text
+    assert "across" in after and '"pressed"' in after
+
+
+@pytest.mark.parametrize("position", [1, 2])  # same-process frame, cross-site frame
+async def test_frame_reference_is_refused_once_the_frame_changes_or_loses_scope(
+    site: Site, session: BrowserSession, position: int
+) -> None:
+    session.is_allowed = lambda url: "/private" not in url
+    await session.goto(site.ok("/frames"))
+    tree = (await session.accessibility_tree()).text
+    press = _ref(tree.split("- iframe")[position], "button", "Press")
+
+    session.is_allowed = lambda url: url == site.ok("/frames")  # e.g. a new deny rule
+    with pytest.raises(BrowserError, match="take a new santo_browser_snapshot"):
+        await session.click_ref(press)
+
+    session.is_allowed = lambda url: "/private" not in url
+    assert session._page is not None
+    await session._page.frames[position].evaluate("location.reload()")
+    await session._page.wait_for_timeout(500)
+    with pytest.raises(BrowserError, match="take a new santo_browser_snapshot"):
+        await session.click_ref(press)
+    assert '"pressed"' not in (await session.accessibility_tree()).text
+
+
+async def test_disabled_and_hidden_elements_are_not_acted_on(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/form"))
+    tree = (await session.accessibility_tree()).text
+    with pytest.raises(BrowserError, match="disabled"):
+        await session.click_ref(_ref(tree, "button", "Off"))
+    with pytest.raises(BrowserError, match="does not take text"):
+        await session.type_ref(_ref(tree, "button", "Send"), "x")
+    assert session._page is not None
+    await session._page.evaluate("document.querySelector('#name').style.visibility = 'hidden'")
+    with pytest.raises(BrowserError, match=r"covered|not visible|take a new"):
+        await session.type_ref(_ref(tree, "textbox", "Name"), "x")
