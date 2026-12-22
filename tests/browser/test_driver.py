@@ -1,0 +1,449 @@
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from santobot.browser.driver import (
+    BrowserError,
+    BrowserSession,
+    BrowserUnavailable,
+    Launched,
+    NavigationBlocked,
+    clean_text,
+    route_decision,
+    url_host,
+)
+
+OK = "https://ok.example/"
+BAD = "https://evil.example/x"
+
+
+def _allowed(url: str) -> bool:
+    return url_host(url) == "ok.example"
+
+
+# --- pure functions --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        ("https://Example.COM./a?b#c", "example.com"),
+        ("http://127.0.0.1:8000/", "127.0.0.1"),
+        ("http://[::1]:8000/", "::1"),
+        ("https://user@ok.example@evil.example/", "evil.example"),
+    ],
+)
+def test_url_host(url: str, host: str) -> None:
+    assert url_host(url) == host
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "chrome://settings",
+        "about:blank",
+        "view-source:https://ok.example/",
+        "ftp://ok.example/",
+        "ok.example",
+        "http:ok.example",
+        "http:///ok.example",
+        "http://evil.example\\@ok.example/",
+        "http://ok.example /",
+        "http://ok.exa\tmple/",
+        "http://%65vil.example/",
+        "http://exämple.com/",
+        "http://ok.example:abc/",
+        "",
+    ],
+)
+def test_url_host_rejects(url: str) -> None:
+    with pytest.raises(ValueError):
+        url_host(url)
+
+
+@pytest.mark.parametrize(
+    ("url", "navigation", "main", "decision"),
+    [
+        (OK, True, True, "continue"),
+        (BAD, True, True, "abort"),
+        (BAD, False, True, "continue"),
+        (BAD, True, False, "continue"),
+        ("file:///etc/passwd", True, True, "abort"),
+    ],
+)
+def test_route_decision(url: str, navigation: bool, main: bool, decision: str) -> None:
+    assert route_decision(url, navigation, main, _allowed) == decision
+
+
+def test_clean_text_collapses_whitespace() -> None:
+    assert clean_text("  a \t  b\u00a0c \n\n\n   d  \n") == "a b c\nd"
+
+
+def test_clean_text_truncates() -> None:
+    assert clean_text("x" * 20_000) == "x" * 20_000
+    assert clean_text("x" * 20_001) == "x" * 20_000 + "…[truncated]"
+
+
+# --- session against a fake Playwright -------------------------------------------------
+
+
+class FakeError(Exception):
+    pass
+
+
+class Emitter:
+    def __init__(self) -> None:
+        self.handlers: dict[str, Callable[..., Any]] = {}
+
+    def on(self, event: str, handler: Callable[..., Any]) -> None:
+        self.handlers[event] = handler
+
+
+class FakeCdp(Emitter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.sent: list[tuple[str, Any]] = []
+
+    async def send(self, method: str, params: Any = None) -> Any:
+        self.sent.append((method, params))
+        return {"frameTree": {"frame": {"id": "main"}}}
+
+    async def pause(self, url: str, frame: str = "main") -> str:
+        """Fire a paused document request; return how the driver answered it."""
+        event = {"requestId": "r1", "frameId": frame, "request": {"url": url}}
+        await self.handlers["Fetch.requestPaused"](event)
+        return self.sent[-1][0]
+
+
+class FakePage:
+    def __init__(self, context: FakeContext) -> None:
+        self.context = context
+        self.main_frame = Frame(self)
+        self.url = "about:blank"
+        self.text = "hello   world"
+        self.closed = False
+        self.redirects: dict[str, str] = {}  # requested URL -> server redirect target
+        self.on_click: str | None = None
+        self.visited: list[str] = []
+        self.filled: list[tuple[str, str]] = []
+        self.fail: str | None = None
+
+    async def _navigate(self, url: str) -> None:
+        self.visited.append(url)
+        cdp = self.context.cdp
+        while True:
+            if await cdp.pause(url) == "Fetch.failRequest":
+                self.url = "chrome-error://chromewebdata/"
+                raise FakeError("net::ERR_BLOCKED_BY_CLIENT")
+            if url not in self.redirects:
+                self.url = url
+                return
+            url = self.redirects[url]
+
+    async def goto(self, url: str) -> None:
+        if url == "about:blank":
+            self.url = url
+            return
+        if self.fail:
+            raise FakeError(self.fail)
+        await self._navigate(url)
+
+    async def click(self, selector: str) -> None:
+        if self.fail:
+            raise FakeError(self.fail)
+        if self.on_click:
+            with contextlib.suppress(FakeError):  # a click does not report a failed navigation
+                await self._navigate(self.on_click)
+
+    async def fill(self, selector: str, text: str) -> None:
+        self.filled.append((selector, text))
+
+    async def inner_text(self, selector: str) -> str:
+        return self.text if selector == "body" else f"inside {selector}"
+
+    async def title(self) -> str:
+        return "Title"
+
+    async def wait_for_timeout(self, ms: float) -> None:
+        pass
+
+    async def wait_for_load_state(self, state: str) -> None:
+        pass
+
+    def set_default_timeout(self, ms: float) -> None:
+        pass
+
+    def set_default_navigation_timeout(self, ms: float) -> None:
+        self.navigation_timeout = ms
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class Frame:
+    def __init__(self, page: FakePage) -> None:
+        self.page = page
+
+
+class FakeContext(Emitter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.cdp = FakeCdp()
+        self.pages: list[FakePage] = [FakePage(self)]
+        self.route_handler: Callable[..., Any] | None = None
+        self.closed = False
+
+    async def new_page(self) -> FakePage:
+        self.pages.append(FakePage(self))
+        return self.pages[-1]
+
+    async def new_cdp_session(self, page: FakePage) -> FakeCdp:
+        return self.cdp
+
+    async def route(self, pattern: str, handler: Callable[..., Any]) -> None:
+        self.route_handler = handler
+
+    async def close(self) -> None:
+        self.closed = True
+        for page in self.pages:
+            page.closed = True
+
+
+class FakeRoute:
+    def __init__(self, url: str, frame: Frame | None, navigation: bool = True) -> None:
+        self.url = url
+        self._frame = frame
+        self._navigation = navigation
+        self.request = self
+        self.result = ""
+
+    @property
+    def frame(self) -> Frame:
+        if self._frame is None:
+            raise FakeError("frame is not available yet")
+        return self._frame
+
+    def is_navigation_request(self) -> bool:
+        return self._navigation
+
+    async def abort(self, code: str) -> None:
+        self.result = "abort"
+
+    async def continue_(self) -> None:
+        self.result = "continue"
+
+
+class FakeSession(BrowserSession):
+    def __init__(self, profile_dir: Path) -> None:
+        super().__init__(profile_dir, channel="chrome", headless=True, is_allowed=_allowed)
+        self.contexts: list[FakeContext] = []
+        self.stopped = 0
+
+    async def _launch(self) -> Launched:
+        context = FakeContext()
+        self.contexts.append(context)
+
+        async def stop() -> None:
+            self.stopped += 1
+
+        return Launched(context, stop, FakeError)
+
+    @property
+    def context(self) -> FakeContext:
+        return self.contexts[-1]
+
+    @property
+    def page(self) -> FakePage:
+        return self.context.pages[0]
+
+
+@pytest.fixture
+def session(tmp_path: Path) -> FakeSession:
+    return FakeSession(tmp_path / "profile")
+
+
+async def test_start_is_lazy_and_intercepts_documents(session: FakeSession) -> None:
+    assert session.contexts == []
+    snapshot = await session.goto(OK)
+    assert (snapshot.url, snapshot.title, snapshot.text) == (OK, "Title", "hello world")
+    assert session.profile_dir.is_dir()
+    assert session.page.navigation_timeout == 30_000
+    assert session.context.route_handler is not None
+    enable = dict(session.context.cdp.sent)["Fetch.enable"]
+    assert enable["patterns"][0]["resourceType"] == "Document"
+    await session.goto(OK)
+    assert len(session.contexts) == 1
+
+
+@pytest.mark.parametrize("url", ["file:///etc/passwd", "javascript:alert(1)"])
+async def test_goto_rejects_other_schemes_without_launching(session: FakeSession, url: str) -> None:
+    with pytest.raises(ValueError):
+        await session.goto(url)
+    assert session.contexts == []
+
+
+async def test_redirect_off_scope_is_blocked_and_page_blanked(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.page.redirects[OK + "go"] = BAD
+    with pytest.raises(NavigationBlocked) as blocked:
+        await session.goto(OK + "go")
+    assert blocked.value.url == BAD
+    assert session.page.url == "about:blank"
+    assert (await session.goto(OK)).url == OK  # the block does not linger
+
+
+async def test_click_off_scope_is_blocked(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.page.on_click = BAD
+    with pytest.raises(NavigationBlocked) as blocked:
+        await session.click("a")
+    assert blocked.value.url == BAD
+    assert session.page.url == "about:blank"
+
+
+async def test_late_navigation_is_reported_by_the_next_operation_once(
+    session: FakeSession,
+) -> None:
+    await session.goto(OK)
+    assert await session.context.cdp.pause(BAD) == "Fetch.failRequest"
+    with pytest.raises(NavigationBlocked):
+        await session.snapshot()
+    assert (await session.snapshot()).url == "about:blank"
+
+
+async def test_landing_off_scope_by_other_means_is_blocked(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.page.url = BAD  # e.g. restored from history without a request
+    with pytest.raises(NavigationBlocked):
+        await session.snapshot()
+
+
+async def test_network_error_page_is_an_error(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.page.url = "chrome-error://chromewebdata/"
+    with pytest.raises(BrowserError):
+        await session.snapshot()
+
+
+async def test_iframe_documents_are_let_through(session: FakeSession) -> None:
+    await session.goto(OK)
+    assert await session.context.cdp.pause(BAD, frame="child") == "Fetch.continueRequest"
+
+
+async def test_route_handler(session: FakeSession) -> None:
+    await session.goto(OK)
+    handler = session.context.route_handler
+    assert handler is not None
+    main = session.page.main_frame
+    popup = FakePage(session.context)
+
+    async def decide(route: FakeRoute) -> str:
+        await handler(route)
+        return route.result
+
+    assert await decide(FakeRoute(OK, main)) == "continue"
+    assert await decide(FakeRoute(BAD, Frame(session.page))) == "continue"  # iframe
+    assert await decide(FakeRoute(BAD, main, navigation=False)) == "continue"
+    # Popups never navigate anywhere, allowed host or not.
+    assert await decide(FakeRoute(OK, popup.main_frame)) == "abort"
+    assert await decide(FakeRoute(OK, None)) == "abort"
+    await session.snapshot()  # none of the above counts as a blocked navigation
+    assert await decide(FakeRoute(BAD, main)) == "abort"
+    with pytest.raises(NavigationBlocked):
+        await session.snapshot()
+
+
+async def test_popups_are_closed(session: FakeSession) -> None:
+    await session.goto(OK)
+    popup = await session.context.new_page()
+    await session.context.handlers["page"](popup)
+    assert popup.closed
+    assert not session.page.closed
+
+
+async def test_snapshot_selector_click_and_type(session: FakeSession) -> None:
+    await session.goto(OK)
+    assert (await session.snapshot("#main")).text == "inside #main"
+    assert (await session.click("button")).url == OK
+    await session.type("input", "abc")
+    assert session.page.filled == [("input", "abc")]
+
+
+async def test_playwright_errors_are_mapped(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.page.fail = "Timeout 30000ms exceeded.\nCall log:\n  - secret detail"
+    with pytest.raises(BrowserError) as error:
+        await session.click("#nope")
+    assert str(error.value) == "Timeout 30000ms exceeded."
+
+
+async def test_close_and_relaunch(session: FakeSession) -> None:
+    await session.close()  # never started: nothing to do
+    await session.goto(OK)
+    await session.close()
+    assert session.context.closed
+    assert session.stopped == 1
+    await session.goto(OK)
+    assert len(session.contexts) == 2
+
+
+async def test_window_closed_by_the_user_is_relaunched(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.page.closed = True
+    await session.goto(OK)
+    assert len(session.contexts) == 2
+
+
+async def test_missing_playwright_is_explained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(__import__("sys").modules, "playwright.async_api", None)
+    real = BrowserSession(tmp_path / "p", channel="chrome", is_allowed=_allowed)
+    with pytest.raises(BrowserUnavailable, match=r"santobot\[browser\]"):
+        await real.goto(OK)
+
+
+async def test_launch_failure_is_explained(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    api = pytest.importorskip("playwright.async_api")
+    seen: dict[str, Any] = {}
+
+    class Chromium:
+        async def launch_persistent_context(self, **kwargs: Any) -> None:
+            seen.update(kwargs)
+            raise api.Error("Chromium distribution 'chrome' is not found")
+
+    class Driver:
+        chromium = Chromium()
+        stopped = False
+
+        async def stop(self) -> None:
+            Driver.stopped = True
+
+    class Starter:
+        async def start(self) -> Driver:
+            return Driver()
+
+    monkeypatch.setattr(api, "async_playwright", Starter)
+    real = BrowserSession(tmp_path / "p", channel="chrome", headless=True, is_allowed=_allowed)
+    with pytest.raises(BrowserUnavailable, match="not found"):
+        await real.goto(OK)
+    assert Driver.stopped
+    assert seen == {
+        "user_data_dir": tmp_path / "p",
+        "channel": "chrome",
+        "headless": True,
+        "accept_downloads": False,
+        "service_workers": "block",
+        "chromium_sandbox": True,
+    }

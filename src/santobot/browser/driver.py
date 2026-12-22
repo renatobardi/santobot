@@ -1,0 +1,295 @@
+"""One Chromium window per agent, confined to the hosts its owner approved.
+
+Playwright drives the installed Edge/Chrome. Only **top-level documents** of the single page are
+scoped; sub-resources and iframes are let through.
+
+Playwright's ``route`` does not see server redirects, so every document request of the page is
+also paused through CDP ``Fetch``, which does see each hop before it is sent. ``route`` stays
+to stop popups from loading anything.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from santobot.paths import ensure_private_dir
+
+_MAX_TEXT = 20_000
+_NAVIGATION_TIMEOUT_MS = 30_000
+_ACTION_TIMEOUT_MS = 10_000
+_HOST = re.compile(r"[a-z0-9._-]+|[0-9a-f]*:[0-9a-f:.]+")
+
+
+class BrowserUnavailable(Exception):
+    """No browser can be driven; the message (PT-BR) says how to fix it."""
+
+
+class BrowserError(Exception):
+    """A browser operation failed (timeout, selector, network...)."""
+
+
+class NavigationBlocked(Exception):
+    """A redirect or click tried to take the page to a host that was not approved."""
+
+    def __init__(self, url: str) -> None:
+        super().__init__(f"navigation blocked: {url}")
+        self.url = url
+
+
+@dataclass(frozen=True)
+class PageSnapshot:
+    url: str
+    title: str
+    text: str
+
+
+@dataclass
+class Launched:
+    """What a started browser gives the session: the seam that tests replace."""
+
+    context: Any
+    stop: Callable[[], Awaitable[None]]
+    error: type[Exception]
+
+
+def url_host(url: str) -> str:
+    """Host of a navigable URL; ``ValueError`` for anything a browser might read differently."""
+    if any(c.isspace() or not c.isprintable() or c == "\\" for c in url):
+        raise ValueError(f"URL com espaços ou caracteres inválidos: {url!r}")
+    parts = urlsplit(url)
+    _ = parts.port  # raises ValueError on a malformed port
+    host = (parts.hostname or "").rstrip(".")
+    if parts.scheme not in ("http", "https") or not parts.netloc.isascii():
+        raise ValueError(f"URL não permitida (só http/https, host em ASCII/punycode): {url!r}")
+    if not _HOST.fullmatch(host):
+        raise ValueError(f"URL sem host válido: {url!r}")
+    return host
+
+
+def route_decision(
+    url: str, is_navigation: bool, is_main_frame: bool, is_allowed: Callable[[str], bool]
+) -> str:
+    """``"abort"`` for a top-level navigation out of scope, ``"continue"`` otherwise."""
+    if not (is_navigation and is_main_frame):
+        return "continue"
+    try:
+        url_host(url)
+    except ValueError:
+        return "abort"
+    return "continue" if is_allowed(url) else "abort"
+
+
+def clean_text(text: str) -> str:
+    """Collapse runs of whitespace (keeping line breaks) and cap the size."""
+    lines = (" ".join(line.split()) for line in text.splitlines())
+    text = "\n".join(line for line in lines if line)
+    return text if len(text) <= _MAX_TEXT else text[:_MAX_TEXT] + "…[truncated]"
+
+
+class BrowserSession:
+    """Lazily started browser with a persistent profile of its own."""
+
+    settle_ms = 500  # time for a click or script to start a navigation
+
+    def __init__(
+        self,
+        profile_dir: Path,
+        *,
+        channel: str,
+        headless: bool = False,
+        is_allowed: Callable[[str], bool],
+    ) -> None:
+        self.profile_dir = profile_dir
+        self.channel = channel
+        self.headless = headless
+        self.is_allowed = is_allowed
+        self._lock = asyncio.Lock()
+        self._browser: Launched | None = None
+        self._page: Any = None
+        self._blocked: str | None = None
+
+    async def goto(self, url: str) -> PageSnapshot:
+        url_host(url)
+        async with self._lock:
+            await self._ensure_page()
+            self._blocked = None
+            return await self._run(lambda page: page.goto(url))
+
+    async def snapshot(self, selector: str | None = None) -> PageSnapshot:
+        """Visible text of the page, or of the first element matching ``selector``."""
+        async with self._lock:
+            await self._ensure_page()
+            return await self._run(None, selector)
+
+    async def click(self, selector: str) -> PageSnapshot:
+        async with self._lock:
+            await self._ensure_page()
+            return await self._run(lambda page: page.click(selector))
+
+    async def type(self, selector: str, text: str) -> PageSnapshot:
+        async with self._lock:
+            await self._ensure_page()
+            return await self._run(lambda page: page.fill(selector, text))
+
+    async def close(self) -> None:
+        async with self._lock:
+            await self._shutdown()
+
+    # --- internals -------------------------------------------------------------------------
+
+    async def _run(
+        self, act: Callable[[Any], Awaitable[object]] | None, selector: str | None = None
+    ) -> PageSnapshot:
+        """Act on the page, then read it, turning any scope violation into an exception."""
+        assert self._browser is not None
+        page = self._page
+        try:
+            await self._check_scope()  # something may have navigated since the last call
+            if act is not None:
+                await act(page)
+                await page.wait_for_timeout(self.settle_ms)
+                await page.wait_for_load_state("load")
+                await self._check_scope()
+            text = await page.inner_text(selector or "body")
+            title = await page.title()
+            await self._check_scope()
+        except self._browser.error as error:
+            await self._check_scope()  # an aborted navigation surfaces as a Playwright error
+            # First line only: the call log that follows can quote page content.
+            raise BrowserError(str(error).partition("\n")[0]) from error
+        return PageSnapshot(page.url, title, clean_text(text))
+
+    async def _check_scope(self) -> None:
+        url = self._blocked
+        if url is None:
+            url = str(self._page.url)
+            if url == "about:blank":
+                return
+            if url.startswith("chrome-error:"):
+                await self._blank()
+                raise BrowserError("a página não pôde ser carregada")
+            if route_decision(url, True, True, self.is_allowed) == "continue":
+                return
+        self._blocked = None
+        await self._blank()
+        raise NavigationBlocked(url)
+
+    async def _blank(self) -> None:
+        assert self._browser is not None
+        with contextlib.suppress(self._browser.error):
+            await self._page.goto("about:blank")
+
+    async def _ensure_page(self) -> None:
+        if self._page is not None and not self._page.is_closed():
+            return
+        await self._shutdown()  # the user may have closed the window
+        ensure_private_dir(self.profile_dir)
+        browser = await self._launch()
+        self._browser = browser
+        try:
+            context = browser.context
+            page = context.pages[0] if context.pages else await context.new_page()
+            self._page = page
+            page.set_default_timeout(_ACTION_TIMEOUT_MS)
+            page.set_default_navigation_timeout(_NAVIGATION_TIMEOUT_MS)
+            await self._guard(context, page)
+        except browser.error as error:
+            await self._shutdown()
+            raise BrowserError(str(error).partition("\n")[0]) from error
+
+    async def _launch(self) -> Launched:
+        try:
+            from playwright.async_api import Error, async_playwright
+        except ImportError as error:
+            raise BrowserUnavailable(
+                "Navegador indisponível: instale o extra com `pip install santobot[browser]`."
+            ) from error
+        playwright = await async_playwright().start()
+        try:
+            context = await playwright.chromium.launch_persistent_context(
+                user_data_dir=self.profile_dir,
+                channel=self.channel,
+                headless=self.headless,
+                accept_downloads=False,
+                service_workers="block",  # they would answer requests behind our back
+                chromium_sandbox=True,  # Playwright turns it off by default
+            )
+        except Error as error:
+            await playwright.stop()
+            reason = str(error).partition("\n")[0]
+            raise BrowserUnavailable(
+                f"Não foi possível abrir o navegador ({self.channel}). Verifique se o Microsoft "
+                f"Edge ou o Google Chrome está instalado e sem outra instância usando o perfil "
+                f"do agente. Detalhe: {reason}"
+            ) from error
+        return Launched(context, playwright.stop, Error)
+
+    async def _guard(self, context: Any, page: Any) -> None:
+        """Install the scope checks: popups are inert, off-scope documents are never requested."""
+        assert self._browser is not None
+        errors = self._browser.error
+
+        async def on_route(route: Any) -> None:
+            request = route.request
+            decision = "continue"
+            if request.is_navigation_request():
+                try:
+                    frame = request.frame
+                except errors:  # a popup that has no page yet
+                    decision = "abort"
+                else:
+                    if frame.page is not page:
+                        decision = "abort"
+                    else:
+                        main = frame is page.main_frame
+                        decision = route_decision(request.url, True, main, self.is_allowed)
+                        if decision == "abort":
+                            self._blocked = request.url
+            with contextlib.suppress(errors):  # the page may be gone already
+                if decision == "abort":
+                    await route.abort("blockedbyclient")
+                else:
+                    await route.continue_()
+
+        async def on_page(other: Any) -> None:
+            if other is not page:
+                with contextlib.suppress(errors):
+                    await other.close()
+
+        cdp = await context.new_cdp_session(page)
+        tree = await cdp.send("Page.getFrameTree")
+        main_frame_id = tree["frameTree"]["frame"]["id"]
+
+        async def on_paused(event: Any) -> None:
+            url = event["request"]["url"]
+            main = event.get("frameId") == main_frame_id
+            answer: dict[str, str] = {"requestId": event["requestId"]}
+            method = "Fetch.continueRequest"
+            if route_decision(url, True, main, self.is_allowed) == "abort":
+                self._blocked = url
+                method, answer["errorReason"] = "Fetch.failRequest", "BlockedByClient"
+            with contextlib.suppress(errors):
+                await cdp.send(method, answer)
+
+        cdp.on("Fetch.requestPaused", on_paused)
+        document = {"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}
+        await cdp.send("Fetch.enable", {"patterns": [document]})
+        await context.route("**/*", on_route)
+        context.on("page", on_page)
+
+    async def _shutdown(self) -> None:
+        browser, self._browser = self._browser, None
+        self._page = self._blocked = None
+        if browser is None:
+            return
+        with contextlib.suppress(browser.error):
+            await browser.context.close()
+        with contextlib.suppress(browser.error):
+            await browser.stop()
