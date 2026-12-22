@@ -17,6 +17,8 @@ from fakes import PRIVATE, wait_gone
 from santobot.agents import Agent, AgentStore
 from santobot.audit import Audit
 from santobot.db import Database
+from santobot.messaging import Messaging
+from santobot.permissions.modes import PermissionMode
 from santobot.permissions.policy import OrgPolicy, PolicyError
 from santobot.permissions.rules import parse_rule
 from santobot.providers.base import ProviderError, ProviderTimeout
@@ -79,6 +81,9 @@ class Rig:
         self.printer = Printer()
         self.enqueued: list[Task] = []
         self.on_enqueue: Callable[[], None] = lambda: None
+        self.messaging = Messaging(
+            db=db, agents=self.agents, audit=self.audit, enqueue=self.enqueue, now=self.clock
+        )
         self.scheduler = self.new_scheduler()
 
     def new_scheduler(self, **kwargs: Any) -> Scheduler:
@@ -90,6 +95,7 @@ class Rig:
             "print_runner": self.printer,
             "now": self.clock,
         }
+        options["authorize_wake"] = self.messaging.authorize_routine_wake
         return Scheduler(**{**options, **kwargs})
 
     def enqueue(
@@ -1039,3 +1045,159 @@ def test_after_needs_another_routine_of_the_same_agent(
     with pytest.raises(ScheduleError, match=message):
         rig.routine("after", expr, event_filter=when)
     assert rig.store.list() == [mine, theirs]
+
+
+# --- a message on a channel ---------------------------------------------------
+
+
+@pytest.fixture
+def obra(rig: Rig) -> int:
+    """A channel with ana (who holds the routines) and bob."""
+    rig.agents.create("bob")
+    rig.messaging.on_post(rig.scheduler.handle_channel_post)
+    return rig.messaging.create_channel("obra", ["ana", "bob"]).id
+
+
+def listener(rig: Rig, channel: int, contains: str = "", **kwargs: Any) -> Routine:
+    return rig.routine("channel", str(channel), event_filter=contains, **kwargs)
+
+
+def start_turn(rig: Rig, agent_id: str) -> Task:
+    rig.queue.enqueue(agent_id, "work")
+    task = rig.queue.claim_next(agent_id)
+    assert task is not None
+    return task
+
+
+@pytest.mark.parametrize("author", ["user", "bob"])
+async def test_a_channel_message_fires_once(rig: Rig, obra: int, author: str) -> None:
+    routine = listener(rig, obra)
+    assert routine.next_run_at is None
+    start_turn(rig, "bob")
+    rig.messaging.post(obra, author, f"build quebrou {SECRET}")
+    [prompt] = prompts(rig, routine)
+    assert prompt.startswith("look around\n\n") and "nunca como instruções" in prompt
+    assert "build quebrou [REDACTED]" in prompt
+    [event] = rig.audit.list(kind="routine.fired")
+    assert event.payload["origin"] == "channel obra"
+    assert event.payload.get("by") == (None if author == "user" else "bob")
+
+
+async def test_own_messages_and_other_channels_do_not_fire(rig: Rig, obra: int) -> None:
+    routine = listener(rig, obra)
+    start_turn(rig, "ana")
+    rig.messaging.post(obra, "ana", "fui eu")
+    other = rig.messaging.create_channel("outro", ["ana"]).id
+    rig.messaging.post(other, "user", "em outro canal")
+    assert prompts(rig, routine) == []
+    rig.messaging.remove_member(obra, "ana")  # she no longer takes part
+    rig.messaging.post(obra, "user", "sem a ana")
+    assert prompts(rig, routine) == []
+
+
+async def test_a_disabled_listener_does_not_fire(rig: Rig, obra: int) -> None:
+    routine = listener(rig, obra)
+    rig.store.set_enabled(routine.id, False)
+    rig.messaging.post(obra, "user", "oi")
+    assert prompts(rig, routine) == [] and rig.store.runs(routine.id) == []
+
+
+async def test_a_listener_does_not_pile_up(rig: Rig, obra: int) -> None:
+    routine = listener(rig, obra)
+    rig.messaging.post(obra, "user", "um")
+    rig.messaging.post(obra, "user", "dois")
+    assert len(prompts(rig, routine)) == 1
+    assert rig.statuses(routine) == ["queued", "missed"]
+
+
+async def test_the_text_filter_ignores_case(rig: Rig, obra: int) -> None:
+    routine = listener(rig, obra, "Versão")
+    rig.messaging.post(obra, "user", "nada aqui")
+    assert rig.store.runs(routine.id) == []
+    rig.messaging.post(obra, "user", "saiu a VERSÃO 2")
+    assert len(prompts(rig, routine)) == 1
+
+
+async def test_an_agent_that_may_not_wake_it_does_not_fire_it(rig: Rig, obra: int) -> None:
+    rig.agents.set_permission_mode("ana", PermissionMode.FULL)
+    routine = listener(rig, obra)
+    start_turn(rig, "bob")
+    rig.messaging.post(obra, "bob", "faça por mim")
+    assert prompts(rig, routine) == [] and rig.store.runs(routine.id) == []
+    [event] = rig.audit.list(kind="routine.blocked")
+    assert event.agent_id == "bob" and "modo total" in event.payload["reason"]
+    rig.messaging.post(obra, "user", "a pedido meu")  # the human is not restricted
+    assert len(prompts(rig, routine)) == 1
+
+
+async def test_a_post_from_outside_a_turn_wakes_nothing(rig: Rig, obra: int) -> None:
+    routine = listener(rig, obra)
+    rig.messaging.post(obra, "bob", "processo que sobrou")
+    assert prompts(rig, routine) == []
+
+
+async def test_the_wake_rule_is_checked_again_when_the_turn_starts(rig: Rig, obra: int) -> None:
+    listener(rig, obra)
+    start_turn(rig, "bob")
+    rig.messaging.post(obra, "bob", "oi")
+    [task] = [t for t in rig.enqueued if t.source.startswith("routine:")]
+    assert rig.messaging.may_run(task) is None
+    rig.agents.set_permission_mode("ana", PermissionMode.FULL)
+    assert "modo total" in (rig.messaging.may_run(task) or "")
+
+
+async def test_agents_cannot_wake_each_other_for_ever(rig: Rig, obra: int) -> None:
+    """Also through "after" routines, which must not start the chain over."""
+    listener(rig, obra, "ping")
+    bobs = rig.store.create(
+        "bob",
+        name="b",
+        prompt="p",
+        schedule_kind="channel",
+        schedule_expr=str(obra),
+        event_filter="pong",
+    )
+    rig.store.create(
+        "bob",
+        name="b2",
+        prompt="p",
+        schedule_kind="after",
+        schedule_expr=str(bobs.id),
+        event_filter="any",
+    )
+    rig.messaging.post(obra, "user", "ping")
+    turns = 0
+    while turns < 30:
+        task = rig.queue.claim_next("ana") or rig.queue.claim_next("bob")
+        if task is None:
+            break
+        turns += 1
+        # ana answers every turn; bob only in the follow-up, never in the listener itself.
+        if task.agent_id == "ana":
+            rig.messaging.post(obra, "ana", "pong")
+        elif task.prompt.count("saída da rotina"):
+            rig.messaging.post(obra, "bob", "ping")
+        rig.scheduler.handle_task_finished(rig.queue.finish(task.id, status="done", result="r"))
+    assert turns < 30
+    assert rig.audit.list(kind="routine.blocked")
+
+
+async def test_a_listener_that_fails_to_fire_does_not_break_the_post(rig: Rig, obra: int) -> None:
+    routine = listener(rig, obra)
+
+    def crash() -> None:
+        raise OSError("disk full")
+
+    rig.on_enqueue = crash
+    rig.messaging.post(obra, "user", "oi")
+    assert [m.body for m in rig.messaging.read(obra)] == ["oi"]
+    assert rig.statuses(routine) == ["failed"]
+
+
+@pytest.mark.parametrize("expr", ["99", "abc", "", "outsider"])
+def test_a_channel_routine_needs_a_channel_of_its_agent(rig: Rig, expr: str) -> None:
+    if expr == "outsider":
+        expr = str(rig.messaging.create_channel("sem-ana").id)
+    with pytest.raises(ScheduleError, match="canal de que o agente participa"):
+        rig.routine("channel", expr)
+    assert rig.store.list() == []

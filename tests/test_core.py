@@ -521,3 +521,24 @@ async def test_messaging_judges_by_the_mode_policy_leaves(
         assert given["effective_mode"] == core.effective_mode_of
     finally:
         await core.stop()
+
+
+async def test_routines_hear_the_channels_and_each_other(core: Core) -> None:
+    """The wiring: a post fires a routine, whose end fires the one after it."""
+    ana = core.create_agent("Ana")
+    channel = core.messaging.create_channel("obra", [ana.id])
+    first = core.routines.create(
+        ana.id, name="a", prompt="p", schedule_kind="channel", schedule_expr=str(channel.id)
+    )
+    second = core.routines.create(
+        ana.id,
+        name="b",
+        prompt="q",
+        schedule_kind="after",
+        schedule_expr=str(first.id),
+        event_filter="done",
+    )
+    core.messaging.post(channel.id, "user", "oi")
+    async with asyncio.timeout(5):
+        while [r.status for r in core.routines.runs(second.id)] != ["done"]:  # noqa: ASYNC110
+            await asyncio.sleep(0.01)

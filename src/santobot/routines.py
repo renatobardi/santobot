@@ -28,6 +28,7 @@ from typing import Any
 from santobot.agents import Agent, AgentRule, AgentStore
 from santobot.audit import Audit
 from santobot.db import Database
+from santobot.messaging import Channel, MessagingError
 from santobot.permissions.policy import OrgPolicy, PolicyError
 from santobot.permissions.rules import RuleKind, parse_rule
 from santobot.providers.base import NoHandlers, ProviderError, ProviderTimeout
@@ -43,11 +44,14 @@ _AGENT_DELETED = "interrompida: agente excluído"
 _MIN_INTERVAL_S = 60
 # Browser and App rules are SantoBot's own: Devin does not know them.
 # Triggered by something that happens, so they never have a next run.
-EVENT_KINDS = frozenset({"webhook", "after"})
+EVENT_KINDS = frozenset({"webhook", "after", "channel"})
 # How many times in a row routines may fire "after" one another: the next one is refused.
 MAX_CHAIN = 3
 # How much of the previous routine's output goes into the next one's prompt.
 _MAX_CONTEXT = 4000
+_MAX_FILTER = 200
+# What a fired routine inherits from whoever woke it, for the wake rule and its limits.
+_WAKE_FIELDS = ("by", "depth", "root")
 # Compared when there is no token to compare with, so that every refusal does the same work.
 _NO_TOKEN = "0" * 64
 _DEVIN_KINDS = frozenset(
@@ -140,6 +144,9 @@ class RoutineStore:
             schedule_expr = ""
         elif schedule_kind == "after":
             self._check_after(agent_id, schedule_expr, event_filter)
+        elif schedule_kind == "channel":
+            event_filter = event_filter.strip()
+            self._check_channel(agent_id, schedule_expr, event_filter)
         else:
             validate(schedule_kind, schedule_expr)
         too_short = schedule_kind == "interval" and (
@@ -202,6 +209,18 @@ class RoutineStore:
             (source.agent_id, source.id, str(source.id), result),
         )
         return [_routine(row) for row in rows]
+
+    def listeners(self, channel_id: int) -> builtins.list[Routine]:
+        """Enabled routines that fire on a message of this channel."""
+        rows = self._db.query(
+            "SELECT * FROM routines WHERE enabled = 1 AND schedule_kind = 'channel' "
+            "AND schedule_expr = ? ORDER BY id",
+            (str(channel_id),),
+        )
+        return [_routine(row) for row in rows]
+
+    def transaction(self) -> contextlib.AbstractContextManager[None]:
+        return self._db.transaction()
 
     def get(self, routine_id: int) -> Routine:
         row = self._db.query_opt("SELECT * FROM routines WHERE id = ?", (routine_id,))
@@ -275,15 +294,21 @@ class RoutineStore:
         return None if row is None else RoutineRun(**dict(row))
 
     def add_run(
-        self, routine_id: int, status: str, *, task_id: int | None = None, chain: int = 0
+        self,
+        routine_id: int,
+        status: str,
+        *,
+        task_id: int | None = None,
+        chain: int = 0,
+        origin: str | None = None,
     ) -> int:
         """`running` and `queued` runs stay open; any other status is already final."""
         now = to_iso(self._now())
         finished_at = None if status in ("running", "queued") else now
         run_id = self._db.execute(
             "INSERT INTO routine_runs(routine_id, status, task_id, started_at, finished_at, "
-            "chain) VALUES (?, ?, ?, ?, ?, ?)",
-            (routine_id, status, task_id, now, finished_at, chain),
+            "chain, origin) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (routine_id, status, task_id, now, finished_at, chain, origin),
         ).lastrowid
         assert run_id is not None  # an INSERT always sets it
         return run_id
@@ -328,6 +353,16 @@ class RoutineStore:
         if source and not any(str(r.id) == source for r in self.list(agent_id)):
             raise ScheduleError("Escolha outra rotina deste agente para disparar depois dela.")
 
+    def _check_channel(self, agent_id: str, channel: str, contains: str) -> None:
+        member = self._db.query_opt(
+            "SELECT 1 FROM channel_members WHERE CAST(channel_id AS TEXT) = ? AND agent_id = ?",
+            (channel, agent_id),
+        )
+        if member is None:
+            raise ScheduleError("Escolha um canal de que o agente participa.")
+        if len(contains) > _MAX_FILTER:
+            raise ScheduleError(f"O filtro de texto passa de {_MAX_FILTER} caracteres.")
+
     def _first_run(self, kind: str, expr: str) -> str | None:
         if kind in EVENT_KINDS:
             return None
@@ -346,6 +381,7 @@ class Scheduler:
         audit: Audit,
         enqueue: Callable[..., Task],
         print_runner: PrintRunner,
+        authorize_wake: Callable[[str, str], dict[str, int]],
         now: Callable[[], datetime] = utcnow,
         tick_s: float = 15.0,
     ) -> None:
@@ -354,6 +390,7 @@ class Scheduler:
         self._audit = audit
         self._enqueue = enqueue
         self._print_runner = print_runner
+        self._authorize_wake = authorize_wake
         self._now = now
         self._tick_s = tick_s
         self._stopping = asyncio.Event()
@@ -435,6 +472,26 @@ class Scheduler:
             return None
         return self._fire_on_event(routine, "webhook", _untrusted("de um webhook", body))
 
+    def handle_channel_post(
+        self, channel: Channel, members: builtins.list[str], author: str, body: str
+    ) -> None:
+        """Fire the routines listening to the channel, as far as ``author`` may wake them."""
+        if self._stopping.is_set():
+            return
+        context = _untrusted(f"de uma mensagem de {author} no canal {channel.name}", body)
+        for routine in self._store.listeners(channel.id):
+            if routine.agent_id == author or routine.agent_id not in members:
+                continue
+            if routine.event_filter.casefold() not in body.casefold():
+                continue
+            wake: dict[str, Any] = {}
+            if author != "user" and not self._busy(routine):  # the human is not limited
+                try:
+                    wake = {"by": author, **self._authorize_wake(author, routine.agent_id)}
+                except MessagingError:  # already in the audit
+                    continue
+            self._fire_on_event(routine, f"channel {channel.name}", context, wake=wake)
+
     def handle_task_finished(self, task: Task) -> None:
         if found := self._store.open_run(task.id):
             run_id, routine_id = found
@@ -454,17 +511,27 @@ class Scheduler:
             f"com a saída da rotina nº {source.id}, que {ended}",
             (run.output or "")[:_MAX_CONTEXT],
         )
+        wake = json.loads(run.origin) if run.origin else {}
         for routine in self._store.followers(source, "done" if done else "failed"):
             if run.chain >= MAX_CHAIN:
                 reason = f"limite de {MAX_CHAIN} disparos seguidos entre rotinas atingido"
                 self._record("routine.chain_limit", routine, {"after": source.id, "reason": reason})
                 continue
-            self._fire_on_event(routine, f"after routine {source.id}", context, run.chain + 1)
+            label = f"after routine {source.id}"
+            self._fire_on_event(routine, label, context, chain=run.chain + 1, wake=wake)
 
-    def _fire_on_event(self, routine: Routine, origin: str, context: str, chain: int = 0) -> bool:
+    def _fire_on_event(
+        self,
+        routine: Routine,
+        origin: str,
+        context: str,
+        *,
+        chain: int = 0,
+        wake: dict[str, Any] | None = None,
+    ) -> bool:
         """``context`` is what happened, appended to the prompt; a failure is recorded."""
         try:
-            return self._fire(routine, {"origin": origin}, context, chain)
+            return self._fire(routine, {"origin": origin, **(wake or {})}, context, chain)
         except Exception as exc:
             _log.exception("routine %s failed to fire", routine.id)
             run_id = self._store.add_run(routine.id, "running", chain=chain)
@@ -484,20 +551,25 @@ class Scheduler:
             self._store.set_enabled(routine.id, False)
             self._record("routine.disabled", routine, {"reason": "agent no longer exists"})
             return False
-        busy = routine.id in self._prints or self._store.has_pending_task(routine.id)
-        if busy:
+        if self._busy(routine):
             self._store.add_run(routine.id, "missed")
             self._record("routine.skipped", routine, cause)
             return False
         self._store.mark_fired(routine.id)
         if context:
             routine = replace(routine, prompt=f"{routine.prompt}\n\n{context}")
+        inherited = {key: cause[key] for key in _WAKE_FIELDS if key in cause} if cause else {}
+        woken = json.dumps(inherited) if inherited else None
         if routine.runner == "queue":
-            queued = self._enqueue(agent.id, routine.prompt, source=f"routine:{routine.id}")
-            self._store.add_run(routine.id, "queued", task_id=queued.id, chain=chain)
-            self._record("routine.fired", routine, cause, task_id=queued.id)
+            # Together: the wake rule is read from this event when the turn starts.
+            with self._store.transaction():
+                queued = self._enqueue(agent.id, routine.prompt, source=f"routine:{routine.id}")
+                self._store.add_run(
+                    routine.id, "queued", task_id=queued.id, chain=chain, origin=woken
+                )
+                self._record("routine.fired", routine, cause, task_id=queued.id)
             return True
-        run_id = self._store.add_run(routine.id, "running", chain=chain)
+        run_id = self._store.add_run(routine.id, "running", chain=chain, origin=woken)
         self._record("routine.fired", routine, cause)
         task = asyncio.create_task(self._run_print(routine, agent, run_id))
         self._prints[routine.id] = (task, routine, run_id)
@@ -508,6 +580,9 @@ class Scheduler:
         self._prints.pop(routine.id, None)  # first, so that a follower finds it free
         if not task.cancelled():
             self._follow(routine, run_id)
+
+    def _busy(self, routine: Routine) -> bool:
+        return routine.id in self._prints or self._store.has_pending_task(routine.id)
 
     async def _run_print(self, routine: Routine, agent: Agent, run_id: int) -> None:
         try:

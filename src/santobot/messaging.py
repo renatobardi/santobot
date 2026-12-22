@@ -3,7 +3,7 @@
 An agent waking another is limited in depth, in number per turn and in total per request, so
 that agents cannot keep each other busy forever while the human is away. It never wakes an agent
 allowed to do more than itself or held back by less, and a sandboxed agent wakes only sandboxed
-ones.
+ones. A channel message that fires another agent's routine counts as waking it.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ _TOO_DEEP = "limite de encadeamento entre agentes atingido"
 _TOO_MANY = "limite de mensagens/tarefas por turn atingido"
 _TOO_MANY_PER_ROOT = "limite total de turns entre agentes para este pedido atingido"
 # Audit events that record the turn an agent message or work item created.
-_WAKE_KINDS = "('message.sent', 'work_item.created', 'work_item.delegated')"
+_WAKE_KINDS = "('message.sent', 'work_item.created', 'work_item.delegated', 'routine.fired')"
 
 _log = logging.getLogger(__name__)
 
@@ -154,6 +154,7 @@ class Messaging:
         self._cancelling: set[asyncio.Future[None]] = set()
         self._now = now
         self._effective_mode = effective_mode
+        self._post_listeners: list[Callable[[Channel, list[str], str, str], None]] = []
 
     # --- direct messages -----------------------------------------------------------------
 
@@ -251,6 +252,8 @@ class Messaging:
         if reason is None:
             if task.source.startswith("agent:"):
                 sender = task.source.removeprefix("agent:")
+            elif task.source.startswith("routine:"):  # fired by the clock, or by someone
+                sender = (self._wake_event(task.id) or {}).get("by")
             elif task.source.startswith("channel:"):
                 wake = self._wake_event(task.id)
                 if wake is None:
@@ -269,6 +272,14 @@ class Messaging:
         return reason
 
     # --- channels ------------------------------------------------------------------------
+
+    def on_post(self, listener: Callable[[Channel, list[str], str, str], None]) -> None:
+        """Called with the channel, its members, the author and the body of every message."""
+        self._post_listeners.append(listener)
+
+    def authorize_routine_wake(self, author: str, agent_id: str) -> dict[str, int]:
+        """May ``author`` fire a routine of ``agent_id``? The rule and limits of a message."""
+        return self._authorize_wake(author, agent_id, "routine.blocked")
 
     def create_channel(self, name: str, members: Iterable[str] = ()) -> Channel:
         if not _CHANNEL_NAME.fullmatch(name):
@@ -311,8 +322,8 @@ class Messaging:
         )
 
     def post(self, channel_id: int, author: str, body: str) -> ChannelMessage:
-        """A shared board: posting wakes nobody."""
-        self._channel(channel_id)
+        """A shared board: posting wakes nobody, but routines may be listening."""
+        channel = self._channel(channel_id)
         self._check_member(channel_id, author)
         body = redact(_text(body, "mensagem"))
         created_at = self._timestamp()
@@ -321,6 +332,12 @@ class Messaging:
             "VALUES (?, ?, ?, ?)",
             (channel_id, author, body, created_at),
         )
+        members = self.members(channel_id)
+        for listener in self._post_listeners:
+            try:
+                listener(channel, members, author, body)
+            except Exception:  # the message is posted whatever becomes of who listens
+                _log.exception("a channel listener failed")
         return ChannelMessage(row_id, channel_id, author, body, created_at)
 
     def read(self, channel_id: int, *, limit: int = 30) -> list[ChannelMessage]:
