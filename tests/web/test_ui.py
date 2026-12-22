@@ -192,7 +192,7 @@ async def test_event_fragment(site: Site) -> None:
     ("kind", "payload", "summary"),
     [
         ("tool.call", {}, "Ferramenta sem nome"),
-        ("tool.call", {"title": "Ler"}, "Ferramenta: Ler"),
+        ("tool.call", {"title": "Ler"}, "Ler"),
         ("tool.result", {"status": "completed"}, "Concluído"),
         ("tool.result", {"status": "failed"}, "Falhou"),
         ("provider.crashed", {"error": "x"}, "O Devin parou de funcionar: x"),

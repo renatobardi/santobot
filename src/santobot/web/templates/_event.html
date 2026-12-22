@@ -15,7 +15,7 @@
 {% elif kind == "tool.call" %}
   <details id="detalhe-{{ event.id }}" class="tool">
     {% set name = p.title or p.command or p.tool_kind %}
-    {{ ui.summary("Ferramenta: " ~ name if name else "Ferramenta sem nome") }}
+    {{ ui.summary(name or "Ferramenta sem nome") }}
     <pre>{{ p.command or p.path or "" }}
 {{ p.raw_input | pretty }}</pre>
   </details>
