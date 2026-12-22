@@ -173,3 +173,13 @@ def test_the_sakura_colours_stay_in_the_logo() -> None:
     ]
     rules = re.findall(r"([^{}]+){[^{}]*var\(--sakura[^{}]*}", _BARE)
     assert uses and all(rule.strip().startswith(".sakura") for rule in rules)
+
+
+def test_a_list_that_scrolls_says_so() -> None:
+    """A capped list hints at the rows beyond its edge, instead of just cutting one in half."""
+    [rule] = re.findall(r"\.rows\.compact\s*\{([^}]*)\}", _BARE)
+    assert "max-height" in rule and "overflow" in rule
+    layers = re.search(r"background\s*:([^;]+);", rule)
+    assert layers is not None
+    # Covers that move with the content hide the edge shadows once there is nothing more.
+    assert layers.group(1).count(" local") == 2 and layers.group(1).count(" scroll") == 2

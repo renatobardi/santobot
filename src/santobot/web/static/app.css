@@ -342,7 +342,17 @@ form:has(option[value="queue"]:checked) .print-only { display: none; }
 .rows > li:first-child { border-top: 0; padding-top: 0; }
 .rows > li:last-child { padding-bottom: 0; }
 .rows.compact > li { padding: 0.5rem 0; }
-.rows.compact { max-height: 22rem; overflow: auto; }
+/* A capped list: a soft edge where rows continue, covered once the scroll reaches that end. */
+.rows.compact {
+  --edge: color-mix(in oklab, var(--foreground) 12%, transparent);
+  max-height: 22rem;
+  overflow: auto;
+  background:
+    linear-gradient(var(--card) 40%, transparent) top / 100% 2rem no-repeat local,
+    linear-gradient(transparent, var(--card) 60%) bottom / 100% 2rem no-repeat local,
+    linear-gradient(var(--edge), transparent) top / 100% 0.5rem no-repeat scroll,
+    linear-gradient(transparent, var(--edge)) bottom / 100% 0.5rem no-repeat scroll;
+}
 .row-main { flex: 1 1 10rem; min-width: 0; }
 .row-side { display: flex; align-items: center; gap: 0.5rem; }
 .row-foot { flex: 1 1 100%; min-width: 0; font-size: var(--text-xs); overflow-wrap: anywhere; }
