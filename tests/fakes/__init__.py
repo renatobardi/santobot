@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
+import sys
 
 from santobot.providers.base import (
     FsDenied,
@@ -12,9 +14,21 @@ from santobot.providers.base import (
     ProviderEvent,
 )
 
+# Mode of a file only its owner may use. Windows has no such mode bits: there a file is
+# private by where it is kept (the user's profile).
+PRIVATE = 0o600 if os.name == "posix" else 0o666
+
 
 def is_running(pid: int) -> bool:
     """True while the pid exists and is not a zombie."""
+    if sys.platform == "win32":
+        listing = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        return f'"{pid}"' in listing
     state = subprocess.run(
         ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
     ).stdout.strip()

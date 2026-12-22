@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import subprocess
+import sys
 from typing import Any
 
 from fakes import is_running, wait_gone
-from santobot.providers.proctree import kill_tree, spawn_kwargs
+from santobot.providers.proctree import adopt, kill_tree, spawn_kwargs
 
 
 def test_spawn_kwargs_posix_starts_new_session() -> None:
@@ -17,24 +17,48 @@ def test_spawn_kwargs_windows_creates_process_group() -> None:
     assert spawn_kwargs("win32") == {"creationflags": 0x00000200}
 
 
-async def test_kill_tree_kills_child_and_grandchild() -> None:
+SLEEPER = "import time; time.sleep(30)"
+# A child that starts a grandchild, tells its pid and then stays ({0}) or leaves.
+PARENT = (
+    "import subprocess, sys, time\n"
+    f"child = subprocess.Popen([sys.executable, '-c', {SLEEPER!r}])\n"
+    "print(child.pid, flush=True)\n"
+    "{0}"
+)
+
+
+async def family(then: str) -> tuple[asyncio.subprocess.Process, int]:
     proc = await asyncio.create_subprocess_exec(
-        "sh", "-c", "sleep 30 & echo $!; wait", stdout=subprocess.PIPE, **spawn_kwargs()
+        sys.executable, "-c", PARENT.format(then), stdout=subprocess.PIPE, **spawn_kwargs()
     )
+    adopt(proc.pid)
     assert proc.stdout is not None
-    grandchild = int(await proc.stdout.readline())
+    return proc, int(await proc.stdout.readline())
+
+
+async def test_kill_tree_kills_child_and_grandchild() -> None:
+    proc, grandchild = await family("time.sleep(30)")
     try:
-        assert os.getpgid(proc.pid) == proc.pid
+        assert is_running(proc.pid) and is_running(grandchild)
         kill_tree(proc.pid)
         assert await wait_gone(proc.pid, grandchild)
     finally:
-        for pid in (proc.pid, grandchild):
-            if is_running(pid):
-                os.kill(pid, 9)
+        kill_tree(proc.pid)
+
+
+async def test_kill_tree_reaches_a_grandchild_whose_parent_is_gone() -> None:
+    proc, grandchild = await family("")
+    try:
+        assert await wait_gone(proc.pid)
+        assert is_running(grandchild)
+        kill_tree(proc.pid)
+        assert await wait_gone(grandchild)
+    finally:
+        kill_tree(proc.pid)
 
 
 async def test_kill_tree_tolerates_dead_process() -> None:
-    proc = await asyncio.create_subprocess_exec("true", **spawn_kwargs())
+    proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "", **spawn_kwargs())
     await proc.wait()
     kill_tree(proc.pid)
 
