@@ -107,3 +107,9 @@ PT-BR é só apresentação; identificadores, rotas e tipos de evento ficam em i
 | Execução avulsa | Rotina rodada fora da fila, com `devin -p`. |
 
 Os nomes dos modos são proposta da issue #42, pendente de confirmação do dono.
+
+## Capturas
+
+`docs/design/capturas/ds-kubo/`: `antes/` (a interface anterior, 1280 px) e `depois/` (todas as
+páginas, claro e escuro, em 1280 e 390 px), com dados de exemplo. Nome do arquivo:
+`<página>-<tema>-<largura>.png`.
