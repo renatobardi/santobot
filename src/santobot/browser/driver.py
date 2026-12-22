@@ -1,7 +1,8 @@
 """One Chromium window per agent, confined to the hosts its owner approved.
 
 Playwright drives the installed Edge/Chrome. Only **top-level documents** of the single page are
-scoped; sub-resources and iframes are let through.
+scoped when loading: sub-resources and iframes are let through. Reading and acting are scoped
+too: a frame outside the approved hosts is loaded, but nothing is read from it or sent to it.
 
 Playwright's ``route`` does not see server redirects, so every document request of the page is
 also paused through CDP ``Fetch``, which does see each hop before it is sent. ``route`` stays
@@ -168,12 +169,12 @@ class BrowserSession:
     async def click(self, selector: str) -> PageSnapshot:
         async with self._lock:
             await self._ensure_page()
-            return await self._run(lambda page: page.click(selector))
+            return await self._run(lambda page: self._on_element(page, selector, "click"))
 
     async def type(self, selector: str, text: str) -> PageSnapshot:
         async with self._lock:
             await self._ensure_page()
-            return await self._run(lambda page: page.fill(selector, text))
+            return await self._run(lambda page: self._on_element(page, selector, "fill", text))
 
     async def close(self) -> None:
         async with self._lock:
@@ -199,7 +200,7 @@ class BrowserSession:
                 await page.wait_for_load_state("load")
                 await self._check_scope()
             if read is None:
-                text = clean_text(await page.inner_text(selector or "body"))
+                text = clean_text(await self._on_element(page, selector or "body", "inner_text"))
             else:
                 text = await read(page)
             title = await page.title()
@@ -228,6 +229,21 @@ class BrowserSession:
         self._blocked = None
         await self._blank()
         raise NavigationBlocked(url)
+
+    async def _on_element(self, page: Any, selector: str, method: str, *arguments: str) -> Any:
+        """Call ``method`` on the first match of ``selector``, unless a selector led it astray.
+
+        A selector can step into an iframe. The element is found first and its frames checked,
+        and then that same element is used: the selector is not resolved a second time.
+        """
+        element = await page.locator(selector).first.element_handle()
+        frame = await element.owner_frame()
+        while frame is not None and frame is not page.main_frame:
+            # about:blank and srcdoc have no address of their own: the parent's counts.
+            if not frame.url.startswith("about:") and not self._frame_allowed(frame.url):
+                raise BrowserError("the selector reaches a frame outside the approved sites")
+            frame = frame.parent_frame
+        return await getattr(element, method)(*arguments)
 
     def _browser_context(self) -> Any:
         assert self._browser is not None

@@ -337,3 +337,38 @@ async def test_disabled_and_hidden_elements_are_not_acted_on(
     await session._page.evaluate("document.querySelector('#name').style.visibility = 'hidden'")
     with pytest.raises(BrowserError, match=r"covered|not visible|take a new"):
         await session.type_ref(_ref(tree, "textbox", "Name"), "x")
+
+
+def _in_frame(position: int, element: str) -> str:
+    return f"iframe >> nth={position} >> internal:control=enter-frame >> {element}"
+
+
+@pytest.mark.parametrize("position", [1, 2, 3])  # other host, denied URL, sandboxed
+async def test_a_selector_cannot_enter_a_frame_outside_the_scope(
+    site: Site, session: BrowserSession, position: int
+) -> None:
+    session.is_allowed = lambda url: url_host(url) == "127.0.0.1" and "/private" not in url
+    await session.goto(site.ok("/frames"))
+    attempts = (
+        lambda: session.snapshot(_in_frame(position, "body")),
+        lambda: session.click(_in_frame(position, "button")),
+        lambda: session.type(_in_frame(position, "body"), "x"),
+    )
+    for attempt in attempts:
+        with pytest.raises(BrowserError, match="frame outside the approved sites") as refused:
+            await attempt()
+        assert "TOPSECRET" not in str(refused.value)
+    assert "TOPSECRET" not in (await session.snapshot()).text
+
+
+async def test_a_selector_still_reaches_frames_inside_the_scope(
+    site: Site, session: BrowserSession
+) -> None:
+    session.is_allowed = lambda url: url_host(url) == "127.0.0.1" and "/private" not in url
+    await session.goto(site.ok("/frames"))
+    assert "Press" in (await session.snapshot(_in_frame(0, "body"))).text
+    await session.type(_in_frame(0, "input"), "typed")
+    await session.click(_in_frame(0, "button"))
+    assert (await session.snapshot(_in_frame(0, "body"))).text.split() == ["typed", "pressed"]
+    # A srcdoc frame has no address of its own: it is part of the page that wrote it.
+    assert (await session.snapshot(_in_frame(4, "body"))).text == "Inline"
