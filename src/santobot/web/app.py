@@ -9,11 +9,11 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
-from starlette.responses import FileResponse, Response
+from starlette.responses import FileResponse, PlainTextResponse, Response
 from starlette.staticfiles import StaticFiles
 
 from santobot.core import Core
-from santobot.web import routes_bridge, routes_ui
+from santobot.web import routes_bridge, routes_hooks, routes_ui
 from santobot.web.auth import Guard, Keys
 from santobot.web.quiet import wait_for_quiet
 
@@ -41,6 +41,7 @@ def create_app(core: Core, *, keys: Keys, port: int) -> FastAPI:
     app.state.closing = asyncio.Event()  # set when the server starts to shut down
     app.include_router(routes_ui.router)
     app.include_router(routes_bridge.router)
+    app.include_router(routes_hooks.router)
     static = Path(__file__).parent / "static"
     app.mount("/static", StaticFiles(directory=static))
     # The plain-text answers of the guard name no icon, so the browser asks for this one.
@@ -68,6 +69,8 @@ async def _http_error(request: Request, exc: Exception) -> Response:
         message = _MESSAGES.get(
             exc.status_code, "Não foi possível atender ao pedido. Volte e tente de novo."
         )
+    if request.url.path.startswith("/hooks/"):  # no session: a page would describe the panel
+        return PlainTextResponse(message, exc.status_code, exc.headers)
     return routes_ui.error_page(request, exc.status_code, message)
 
 

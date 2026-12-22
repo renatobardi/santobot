@@ -334,8 +334,11 @@ def build_core(
         audit=audit,
         enqueue=supervisor.enqueue,
         print_runner=make_print_runner(agents=agents, org_policy=org_policy, command=command),
+        authorize_wake=messaging.authorize_routine_wake,
+        check_wake=messaging.refuse_routine_wake,
     )
     supervisor.on_task_finished(scheduler.handle_task_finished)
+    messaging.on_post(scheduler.handle_channel_post)
 
     return Core(
         home=home,

@@ -106,6 +106,7 @@ async def running_site(home: Path, env: Mapping[str, str] | None = None) -> Asyn
         home,
         bridge_url=f"http://127.0.0.1:{port}",
         provider_factory=devin.factory,
+        command=("devin-is-not-installed-in-tests",),  # what a print routine would start
         env=env or {},
     )
     await core.start()

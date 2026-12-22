@@ -3,7 +3,8 @@
 Other sites open in the user's browser, other programs on the machine and the browser that an
 agent drives can all reach 127.0.0.1. Only the first browser to open the link printed in the
 terminal gets in, and only our own pages may read or change anything. The MCP bridge has its own
-tokens, valid under ``/bridge/`` and nowhere else.
+tokens, valid under ``/bridge/`` and nowhere else. A webhook (``POST /hooks/<id>``) needs no
+session: its route checks the routine's own token, and no web page may call it.
 
 The session cookie proves little: browsers send it to every port of this machine, so a server
 started by an agent may hold it. What it cannot hold is the CSRF token, which leaves here once,
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import re
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -27,6 +29,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 COOKIE = "santobot_session"
 MAX_BODY = 1024 * 1024
+MAX_HOOK_BODY = 16 * 1024
+_HOOK = re.compile("/hooks/[^/]+")
 _SAFE_METHODS = ("GET", "HEAD")
 _HEADERS = {
     "Content-Security-Policy": (
@@ -103,7 +107,8 @@ class Guard:
             refusal = self._refuse(scope)
             if refusal is None:
                 if not static:
-                    receive = await _buffered(Headers(scope=scope), receive)
+                    limit = MAX_HOOK_BODY if _is_hook(scope) else MAX_BODY
+                    receive = await _buffered(Headers(scope=scope), receive, limit)
                 await self._app(scope, receive, send_secured)
             else:
                 await refusal(scope, receive, send_secured)
@@ -123,6 +128,11 @@ class Guard:
         if len(hosts) != 1 or hosts[0].lower() not in self._hosts:
             return _plain("Host inválido.", 400)
         if _is_public_file(path):
+            return None
+        if _is_hook(scope):
+            # A script sends no Origin; a web page cannot POST without one.
+            if "origin" in headers:
+                return _plain("Origem não permitida.", 403)
             return None
         if path.startswith("/bridge/"):
             agent_id = self._agent_for(_bearer(headers))
@@ -170,6 +180,10 @@ class Guard:
         return f"{referer.scheme}://{referer.netloc}" in self._origins
 
 
+def _is_hook(scope: Scope) -> bool:
+    return scope["method"] == "POST" and _HOOK.fullmatch(scope["path"]) is not None
+
+
 def _same(candidate: str, secret: str) -> bool:
     return hmac.compare_digest(candidate.encode("utf-8", "replace"), secret.encode())
 
@@ -183,10 +197,10 @@ def _plain(text: str, status: int) -> Response:
     return PlainTextResponse(text, status)
 
 
-async def _buffered(headers: Headers, receive: Receive) -> Receive:
+async def _buffered(headers: Headers, receive: Receive, limit: int) -> Receive:
     """Read the whole body, up to the limit, and hand it on as a single message."""
     declared = headers.get("content-length", "0")
-    if not declared.isdecimal() or int(declared) > MAX_BODY:
+    if not declared.isdecimal() or int(declared) > limit:
         raise _TooLarge
     body = bytearray()
     more = "content-length" in headers or "transfer-encoding" in headers
@@ -195,7 +209,7 @@ async def _buffered(headers: Headers, receive: Receive) -> Receive:
         if message["type"] == "http.disconnect":
             break
         body += message.get("body", b"")
-        if len(body) > MAX_BODY:
+        if len(body) > limit:
             raise _TooLarge
         more = message.get("more_body", False)
     pending: Message | None = {"type": "http.request", "body": bytes(body), "more_body": False}

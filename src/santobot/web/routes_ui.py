@@ -22,6 +22,7 @@ from santobot.doctor import run_doctor
 from santobot.messaging import MessagingError
 from santobot.permissions.categories import CATEGORIES
 from santobot.permissions.modes import MODE_LABELS_PT
+from santobot.routines import Routine
 from santobot.schedule import ScheduleError
 from santobot.timeutil import from_iso, local_tz
 from santobot.web.sse import event_stream
@@ -42,6 +43,7 @@ class Busy(HTTPException):
             409,
             "Um agente acabou de usar o mouse ou o teclado — "
             f"entrada sintética recente: aguarde {seconds} s e tente de novo.",
+            {"Retry-After": str(seconds)},
         )
 
 
@@ -119,7 +121,15 @@ _templates.env.globals |= {
     "APPROVAL_STATUS": {"approved": "Aprovada", "rejected": "Rejeitada", "expired": "Expirada"},
     "EFFECTS": {"allow": "Permitir", "ask": "Perguntar", "deny": "Bloquear"},
     "CATEGORIES": CATEGORIES,
-    "SCHEDULES": {"interval": "Intervalo", "cron": "Cron", "once": "Uma vez"},
+    "SCHEDULES": {
+        "interval": "Intervalo",
+        "cron": "Cron",
+        "once": "Uma vez",
+        "webhook": "Webhook local",
+        "after": "Depois de outra rotina",
+        "channel": "Mensagem em canal",
+    },
+    "ENDS": {"any": "concluir ou falhar", "done": "concluir", "failed": "falhar"},
     "RUNNERS": _RUNNERS,
     "CHECKS": {"ok": "OK", "fail": "Falhou", "warn": "Aviso", "skip": "Não verificado"},
 }
@@ -625,15 +635,26 @@ def _count(number: int, one: str, many: str) -> str:
 
 
 def _routines_context(core: Core, **extra: Any) -> dict[str, Any]:
+    routines, names = core.routines.list(), _names(core)
     return {
-        "rows": [(r, core.routines.runs(r.id, limit=5)) for r in core.routines.list()],
-        "names": _names(core),
+        "rows": [(r, core.routines.runs(r.id, limit=5)) for r in routines],
+        "names": names,
+        # Keyed by text, which is how a routine stores what it follows or listens to.
+        "routine_names": {str(r.id): r.name for r in routines},
+        "sources": {"": "Qualquer outra rotina do agente"}
+        | {str(r.id): f"{r.name} · {names.get(r.agent_id, r.agent_id)}" for r in routines},
+        "channels": {str(c.id): c.name for c in core.messaging.channels()},
+        "hook": None,  # the address and token of a webhook routine, right after it is created
         "form": {
             "agent_id": "",
             "name": "",
             "prompt": "",
             "schedule_kind": "interval",
             "schedule_expr": "",
+            "after_routine_id": "",
+            "after_status": "any",
+            "channel_id": "",
+            "contains": "",
             "runner": "queue",
             "read_only": True,
             "timeout_s": "600",
@@ -644,13 +665,16 @@ def _routines_context(core: Core, **extra: Any) -> dict[str, Any]:
 
 
 def _routines_changed(request: Request, core: Core, **extra: Any) -> Response:
+    if extra.get("hook") and "hx-request" not in request.headers:
+        # No redirect: the token exists only in this answer.
+        return render(request, "routines.html", _routines_context(core, **extra))
     return changed(
         request,
         page="routines.html",
         part="_routines.html",
         context=_routines_context(core, **extra),
         back_to="/routines",
-        status=422 if extra else 200,
+        status=422 if extra.get("error") else 200,
     )
 
 
@@ -668,6 +692,10 @@ async def create_routine(
     prompt: Text = "",
     schedule_kind: Text = "",
     schedule_expr: Text = "",
+    after_routine_id: Text = "",
+    after_status: Text = "any",
+    channel_id: Text = "",
+    contains: Text = "",
     runner: Text = "",
     read_only: Text = "",
     timeout_s: Text = "",
@@ -678,17 +706,25 @@ async def create_routine(
         "prompt": prompt,
         "schedule_kind": schedule_kind,
         "schedule_expr": schedule_expr.strip(),
+        "after_routine_id": after_routine_id,
+        "after_status": after_status,
+        "channel_id": channel_id,
+        "contains": contains,
         "runner": runner,
         # An unticked box is not sent at all; a hidden one is, so the runner decides.
         "read_only": runner == "print" and bool(read_only),
         "timeout_s": timeout_s,
     }
-    if error := _create_routine(core, form):
-        return _routines_changed(request, core, error=error, form=form)
-    return _routines_changed(request, core)
+    created = _create_routine(core, form)
+    if isinstance(created, str):
+        return _routines_changed(request, core, error=created, form=form)
+    if created.token is None:
+        return _routines_changed(request, core)
+    hook = {"url": f"{request.base_url}hooks/{created.id}", "token": created.token}
+    return _routines_changed(request, core, hook=hook)
 
 
-def _create_routine(core: Core, form: dict[str, Any]) -> str:
+def _create_routine(core: Core, form: dict[str, Any]) -> Routine | str:
     """Create it, or say what is wrong with the form."""
     seconds = form["timeout_s"].strip()
     if core.agents.find(form["agent_id"]) is None:
@@ -699,11 +735,26 @@ def _create_routine(core: Core, form: dict[str, Any]) -> str:
         return "Executor inválido."
     if not re.fullmatch("[0-9]{1,5}", seconds) or not 0 < int(seconds) <= _MAX_TIMEOUT_S:
         return f"O tempo limite vai de 1 a {_MAX_TIMEOUT_S} segundos."
+    kind = form["schedule_kind"]
+    # What names the source of the trigger, and what narrows it.
+    expr, narrowed = {
+        "after": (form["after_routine_id"], form["after_status"]),
+        "channel": (form["channel_id"], form["contains"]),
+    }.get(kind, (form["schedule_expr"], ""))
     try:
-        core.routines.create(**{**form, "timeout_s": int(seconds)})
+        return core.routines.create(
+            form["agent_id"],
+            name=form["name"],
+            prompt=form["prompt"],
+            schedule_kind=kind,
+            schedule_expr=expr,
+            event_filter=narrowed,
+            runner=form["runner"],
+            read_only=form["read_only"],
+            timeout_s=int(seconds),
+        )
     except ScheduleError as exc:
         return str(exc)
-    return ""
 
 
 @router.post("/routines/{routine_id}/enable")
