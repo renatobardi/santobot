@@ -532,8 +532,7 @@ class BrowserSession:
         """Pixels of a frame outside the scope would be read as much as its text."""
         context = self._browser_context()
         for box in await _bounded(self._refs.outside_frames(context, page, self._cdp)):
-            shown = _overlap(box, area)
-            if shown and shown["width"] > 1 and shown["height"] > 1:  # tracking pixels show nothing
+            if _overlap(box, area):  # however thin: slivers side by side add up
                 raise BrowserError(f"the picture would include {OUTSIDE}")
 
     async def _on_element(self, page: Any, selector: str, method: str, *arguments: str) -> Any:

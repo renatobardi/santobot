@@ -168,6 +168,10 @@ def site() -> Iterator[Site]:
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
                 f"'<iframe src=\"{state.other('/inner?away')}\"></iframe>'</script>"
             )
+            pages["/slivers"] = "<body style=margin:0;display:flex>" + 60 * (
+                f"<iframe src='{state.other('/inner?away')}' "
+                "style=border:0;width:1px;height:100px;flex:none></iframe>"
+            )
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
                 f"<iframe src='{state.other('/inner?away')}'></iframe>"
@@ -956,5 +960,13 @@ async def test_a_sandboxed_frame_of_an_approved_page_is_outside_for_pictures_too
 ) -> None:
     await session.goto(site.ok("/sandbox"))
     assert "- iframe [out of scope]" in (await session.accessibility_tree()).text
+    with pytest.raises(BrowserError, match="frame outside the approved sites"):
+        await session.screenshot()
+
+
+async def test_frames_of_any_size_outside_the_scope_stop_the_picture(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/slivers"))  # side by side, they would show a frame's width
     with pytest.raises(BrowserError, match="frame outside the approved sites"):
         await session.screenshot()
