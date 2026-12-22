@@ -155,6 +155,16 @@ class BrowserSession:
                 ),
             )
 
+    async def click_ref(self, ref: str) -> PageSnapshot:
+        async with self._lock:
+            await self._ensure_page()
+            return await self._run(lambda page: _bounded(self._refs.click(ref)))
+
+    async def type_ref(self, ref: str, text: str) -> PageSnapshot:
+        async with self._lock:
+            await self._ensure_page()
+            return await self._run(lambda page: _bounded(self._refs.type(ref, text)))
+
     async def click(self, selector: str) -> PageSnapshot:
         async with self._lock:
             await self._ensure_page()

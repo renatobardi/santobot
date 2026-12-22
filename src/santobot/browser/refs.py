@@ -1,7 +1,7 @@
-"""The page as an accessibility tree, its interactive elements numbered.
+"""The page as an accessibility tree, and acting on the elements it numbers.
 
 Everything goes through CDP: the reference table lives here, where the page's scripts cannot
-reach it.
+reach it, and the little script that touches an element runs in an isolated world.
 """
 
 from __future__ import annotations
@@ -51,9 +51,32 @@ _STATES = (
     "level",
 )
 
+_CONTAINS = """function (node) {
+  for (; node; node = node.parentNode || node.host) if (node === this) return true;
+  return false;
+}"""
+# Focus and select everything, so that the typed text replaces it.
+_PREPARE = """function () {
+  if (this.matches(':disabled') || this.readOnly) return 'the element is disabled or read-only';
+  const types = ['text', 'search', 'email', 'url', 'tel', 'password', 'number'];
+  const field = this instanceof HTMLTextAreaElement
+    || (this instanceof HTMLInputElement && types.includes(this.type));
+  if (!field && !this.isContentEditable) return 'the element does not take text';
+  this.focus();
+  if (this.getRootNode().activeElement !== this) return 'the element did not take the focus';
+  if (field) this.select(); else this.ownerDocument.getSelection().selectAllChildren(this);
+  return '';
+}"""
+
 
 class RefError(Exception):
-    """An element that cannot be found or used; the message is shown to the agent."""
+    """A reference or element that cannot be acted on; the message is shown to the agent."""
+
+
+def _stale(ref: str) -> RefError:
+    return RefError(
+        f"stale or unknown reference {ref}: the page changed; take a new santo_browser_snapshot"
+    )
 
 
 @dataclass(frozen=True)
@@ -245,3 +268,93 @@ class References:
             self._sessions.append(session)
             frames |= await _frames(session)
         return frames
+
+    async def _resolve(self, ref: str) -> tuple[_Target, str, int, dict[str, Any]]:
+        """The element behind ``ref``, only if it is still what the snapshot showed."""
+        target = self._targets.get(ref)
+        if target is None:
+            raise _stale(ref)
+        try:
+            found = (await _frames(target.cdp)).get(target.frame)
+            if found is None or found[1]["loaderId"] != target.loader:
+                raise _stale(ref)
+            # A frame may have lost its scope since; the top page was checked by the caller.
+            if found[1].get("parentId") and not self._in_scope(found[1]):
+                raise _stale(ref)
+            partial = await target.cdp.send(
+                "Accessibility.getPartialAXTree",
+                {"backendNodeId": target.node, "fetchRelatives": False},
+            )
+            node = partial["nodes"][0]
+            if (_value(node, "role"), _value(node, "name")) != (target.role, target.name):
+                raise _stale(ref)
+            world = await target.cdp.send("Page.createIsolatedWorld", {"frameId": target.frame})
+            element = await self._object(target, target.node, world["executionContextId"])
+            if not await self._call(target, element, "function () { return this.isConnected; }"):
+                raise _stale(ref)
+        except RefError:
+            raise
+        except Exception as error:  # the node or its frame no longer exists
+            raise _stale(ref) from error
+        return target, element, world["executionContextId"], node
+
+    async def _object(self, target: _Target, node: int, world: int) -> str:
+        resolved = await target.cdp.send(
+            "DOM.resolveNode", {"backendNodeId": node, "executionContextId": world}
+        )
+        return str(resolved["object"]["objectId"])
+
+    async def _call(self, target: _Target, element: str, script: str, *others: str) -> Any:
+        answer = await target.cdp.send(
+            "Runtime.callFunctionOn",
+            {
+                "objectId": element,
+                "functionDeclaration": script,
+                "arguments": [{"objectId": other} for other in others],
+                "returnByValue": True,
+            },
+        )
+        return answer["result"].get("value")
+
+    async def click(self, ref: str) -> None:
+        """A real mouse click on the middle of the element, if nothing is on top of it."""
+        target, element, world, node = await self._resolve(ref)
+        if _properties(node).get("disabled"):
+            raise RefError(f"element {ref} is disabled")
+        cdp = target.cdp
+        try:
+            await cdp.send("DOM.scrollIntoViewIfNeeded", {"backendNodeId": target.node})
+            quad = (await cdp.send("DOM.getContentQuads", {"backendNodeId": target.node}))["quads"]
+            x, y = sum(quad[0][0::2]) / 4, sum(quad[0][1::2]) / 4
+            view = (await cdp.send("Page.getLayoutMetrics"))["cssVisualViewport"]
+            hit = await cdp.send(
+                "DOM.getNodeForLocation",
+                {"x": int(x + view["pageX"]), "y": int(y + view["pageY"])},
+            )
+            covered = hit["frameId"] != target.frame or not await self._call(
+                target, element, _CONTAINS, await self._object(target, hit["backendNodeId"], world)
+            )
+        except Exception as error:
+            raise RefError(f"element {ref} is not visible on the page") from error
+        if covered:
+            raise RefError(f"element {ref} is covered by another element")
+        for kind in ("mousePressed", "mouseReleased"):
+            await cdp.send(
+                "Input.dispatchMouseEvent",
+                {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1},
+            )
+
+    async def type(self, ref: str, text: str) -> None:
+        """Replace the content of a text field or editable element."""
+        target, element, _, _ = await self._resolve(ref)
+        problem = await self._call(target, element, _PREPARE)
+        if problem:
+            raise RefError(f"cannot type into {ref}: {problem}")
+        if text:
+            await target.cdp.send("Input.insertText", {"text": text})
+            return
+        for kind in ("keyDown", "keyUp"):  # inserting nothing would keep the old content
+            await target.cdp.send(
+                "Input.dispatchKeyEvent",
+                {"type": kind, "key": "Delete", "code": "Delete", "windowsVirtualKeyCode": 46},
+            )

@@ -93,6 +93,14 @@ class FakeSession:
     async def accessibility_tree(self, selector: str | None = None) -> PageSnapshot:
         return PageSnapshot(self.url, "Title", f"- tree {selector}")
 
+    async def click_ref(self, ref: str) -> PageSnapshot:
+        self.world.log.append(f"click_ref {ref}")
+        return self._load(self.world.links.get(ref, self.url))
+
+    async def type_ref(self, ref: str, text: str) -> PageSnapshot:
+        self.world.log.append(f"type_ref {ref} {text}")
+        return PageSnapshot(self.url, "Title", "typed")
+
     async def click(self, selector: str) -> PageSnapshot:
         self.world.log.append(f"click {selector}")
         return self._load(self.world.links.get(selector, self.url))
@@ -285,11 +293,37 @@ async def test_snapshot(registry: ToolRegistry, world: World) -> None:
     assert part.endswith("- tree form")
 
 
+async def test_click_and_type_by_ref(registry: ToolRegistry, world: World) -> None:
+    await _open(registry, A)
+    world.links["e1"] = C
+    clicked = await registry.call("alpha", "santo_browser_click", {"ref": "e1"})
+    assert f"URL: {C}" in clicked
+    assert world.log[-3:] == ["click_ref e1", f"gate {C}", f"goto {C}"]
+    typed = await registry.call("alpha", "santo_browser_type", {"ref": "e2", "text": ""})
+    assert typed.endswith("typed")
+    assert world.log[-1] == "type_ref e2 "
+    with pytest.raises(ToolError, match="at most 2000"):
+        await registry.call("alpha", "santo_browser_type", {"ref": "e2", "text": "x" * 2001})
+
+
+@pytest.mark.parametrize("tool", ["santo_browser_click", "santo_browser_type"])
+@pytest.mark.parametrize("target", [{}, {"selector": "a", "ref": "e1"}])
+async def test_exactly_one_of_ref_or_selector(
+    registry: ToolRegistry, world: World, tool: str, target: dict[str, str]
+) -> None:
+    await _open(registry, A)
+    arguments = target | ({"text": "x"} if tool == "santo_browser_type" else {})
+    with pytest.raises(ToolError, match="exactly one of 'ref' or 'selector'"):
+        await registry.call("alpha", tool, arguments)
+    assert world.log == [f"gate {A}", f"goto {A}"]
+
+
 @pytest.mark.parametrize(
     ("tool", "arguments"),
     [
         ("santo_browser_read", {}),
         ("santo_browser_snapshot", {}),
+        ("santo_browser_click", {"ref": "e1"}),
         ("santo_browser_click", {"selector": "a"}),
         ("santo_browser_type", {"selector": "a", "text": "x"}),
     ],
