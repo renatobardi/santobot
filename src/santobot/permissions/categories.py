@@ -177,10 +177,16 @@ def _git_is_read_only(args: list[str]) -> bool:
     return False
 
 
-def _is_read_command(tokens: list[str]) -> bool:
+def _is_repository(workspace: Path) -> bool:
+    """Whether git stops at the workspace instead of climbing to a repository above it."""
+    git = workspace / ".git"
+    return git.is_file() or all((git / name).exists() for name in ("HEAD", "objects", "refs"))
+
+
+def _is_read_command(tokens: list[str], workspace: Path) -> bool:
     program, args = tokens[0], tokens[1:]
     if program == "git":
-        return _git_is_read_only(args)
+        return _git_is_read_only(args) and _is_repository(workspace)
     if program not in _READ_PROGRAMS:
         return False
     if program == "find":
@@ -218,6 +224,15 @@ _BUILD_COMMANDS = tuple(
         "tsc --noEmit",
     )
 )
+
+
+# What each category typically releases, to show what is left of it under the rules.
+CATEGORY_SAMPLES: dict[str, tuple[Action, ...]] = {
+    "workspace_read": (Action(RuleKind.READ, "arquivo"),),
+    "shell_read": tuple(Action(RuleKind.EXEC, f"{p} arquivo") for p in sorted(_READ_PROGRAMS)),
+    "build_test": tuple(Action(RuleKind.EXEC, " ".join(c)) for c in _BUILD_COMMANDS),
+    "santo_read": tuple(Action(RuleKind.MCP, name) for name in sorted(_SANTO_READ_TOOLS)),
+}
 
 
 def _safe_build_args(program: str, args: list[str]) -> bool:
@@ -282,7 +297,7 @@ def category_allows(key: str, action: Action, workspace: Path) -> bool:
                 and resolve_in_workspace(action.target, workspace) is not None
             )
         case "shell_read":
-            return _every_command(action, workspace, _is_read_command)
+            return _every_command(action, workspace, lambda t: _is_read_command(t, workspace))
         case "build_test":
             return _every_command(action, workspace, _is_build_command)
         case "santo_read":

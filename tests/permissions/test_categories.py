@@ -54,6 +54,7 @@ def test_workspace_read(tmp_path: Path) -> None:
     ],
 )
 def test_shell_read_allows(tmp_path: Path, command: str) -> None:
+    (tmp_path / ".git").write_text("gitdir: /elsewhere\n")  # git only runs in its own repository
     assert run("shell_read", command, tmp_path)
 
 

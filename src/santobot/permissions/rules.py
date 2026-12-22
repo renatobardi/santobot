@@ -10,7 +10,7 @@ import os
 import re
 import shlex
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from fnmatch import fnmatchcase
@@ -108,6 +108,11 @@ def parse_rule(text: str) -> Rule:
 
 # --- paths -------------------------------------------------------------------------------
 
+# macOS shows the data volume twice: /System/Volumes/Data/Users is /Users.
+_DATA_VOLUME = ("system", "volumes", "data")
+# macOS directories that reach any file without naming where it really is.
+_HIDING_DIRS = frozenset({".vol", ".nofollow", ".resolve"})
+
 
 def _absolute(text: str, workspace: Path | None) -> Path | None:
     if not text or "\x00" in text:
@@ -118,21 +123,54 @@ def _absolute(text: str, workspace: Path | None) -> Path | None:
     return None if workspace is None else workspace / path
 
 
+def _without_data_volume(path: Path) -> Path:
+    parts = path.parts
+    while tuple(part.casefold() for part in parts[1:4]) == _DATA_VOLUME:
+        parts = (parts[0], *parts[4:])
+    return Path(*parts)
+
+
 def _resolved(path: Path) -> Path | None:
     try:
-        return path.resolve()
+        return _without_data_volume(path.resolve())
     except (OSError, RuntimeError, ValueError):
         return None
 
 
 def _lexical(path: Path) -> Path:
-    return Path(os.path.normpath(path))
+    return _without_data_volume(Path(os.path.normpath(path)))
+
+
+def _hides_location(path: Path) -> bool:
+    return any(part.casefold() in _HIDING_DIRS for part in path.parts)
+
+
+def real_target(target: str, workspace: Path | None) -> Path | None:
+    """Real location of a file an action names, or ``None`` if it cannot be known."""
+    path = _absolute(target, workspace)
+    if path is None or _hides_location(path):
+        return None
+    real = _resolved(path)
+    return None if real is None or _hides_location(real) else real
+
+
+def _contains(directory: Path, path: Path) -> bool:
+    """Broad containment: ignores case, as macOS and Windows file systems do."""
+    outer, inner = (
+        unicodedata.normalize("NFC", p.as_posix()).casefold().rstrip("/") for p in (directory, path)
+    )
+    return inner == outer or inner.startswith(outer + "/")
+
+
+def is_under(target: str, directory: Path, workspace: Path) -> bool:
+    """Whether ``target`` may be ``directory`` or something in it; doubt counts as yes."""
+    real, root = real_target(target, workspace), _resolved(directory)
+    return real is None or root is None or _contains(root, real)
 
 
 def resolve_in_workspace(target: str, workspace: Path) -> Path | None:
     """Real location of ``target`` relative to the workspace, or ``None`` if it is outside."""
-    path = _absolute(target, workspace)
-    real = None if path is None else _resolved(path)
+    real = real_target(target, workspace)
     root = _resolved(workspace)
     if real is None or root is None or not real.is_relative_to(root):
         return None
@@ -144,8 +182,10 @@ def _segment_regex(segment: str) -> str:
     return "".join(translated.get(t, re.escape(t)) for t in re.findall(r"\*\*|.", segment, re.S))
 
 
-def _pattern_regex(pattern: str, workspace: Path | None, *, real: bool) -> tuple[str, bool] | None:
-    """Regex for a pattern and whether it has wildcards; the workspace part is never a glob."""
+def _pattern_split(
+    pattern: str, workspace: Path | None, *, real: bool
+) -> tuple[Path, tuple[str, ...]] | None:
+    """Literal root of a pattern and its wildcard segments; the workspace is never a glob."""
     expanded = _absolute(pattern, workspace)
     if expanded is None:
         return None
@@ -156,19 +196,33 @@ def _pattern_regex(pattern: str, workspace: Path | None, *, real: bool) -> tuple
     split = next(wildcards, len(parts))
     literal = Path(*parts[:split])
     root = _resolved(literal) if real else _lexical(literal)
-    if root is None:
+    return None if root is None else (root, parts[split:])
+
+
+def _pattern_regex(pattern: str, workspace: Path | None, *, real: bool) -> tuple[str, bool] | None:
+    """Regex for a pattern and whether it has wildcards."""
+    found = _pattern_split(pattern, workspace, real=real)
+    if found is None:
         return None
+    root, segments = found
     regex = re.escape(unicodedata.normalize("NFC", root.as_posix()).rstrip("/"))
-    for segment in parts[split:]:
+    for segment in segments:
         regex += "(?:/[^/]*)*" if segment == "**" else "/" + _segment_regex(segment)
-    return regex, split < len(parts)
+    return regex, bool(segments)
 
 
 def _path_matches(pattern: str, target: str, workspace: Path | None) -> bool:
-    path = _absolute(target, workspace)
-    real = None if path is None else _resolved(path)
+    real = real_target(target, workspace)
     if real is None:
         return False
+    if workspace is not None:
+        named, root = _absolute(pattern, workspace), _resolved(workspace)
+        inside = named is not None and any(
+            base is not None and named.is_relative_to(base) for base in (workspace, root)
+        )
+        # A rule about the workspace must not follow a link the agent can plant there.
+        if inside and (root is None or not real.is_relative_to(root)):
+            return False
     compiled = _pattern_regex(pattern, workspace, real=True)
     if compiled is None:
         return False
@@ -178,14 +232,37 @@ def _path_matches(pattern: str, target: str, workspace: Path | None) -> bool:
     return re.fullmatch(regex, unicodedata.normalize("NFC", real.as_posix()), re.S) is not None
 
 
+def _anywhere(pattern: str) -> list[str]:
+    """A deny rule on ``**/name`` holds outside the workspace too."""
+    return [pattern, "/" + pattern] if pattern.startswith("**/") else [pattern]
+
+
+def _path_may_reach(pattern: str, target: str, workspace: Path | None) -> bool:
+    path, real = _absolute(target, workspace), real_target(target, workspace)
+    if path is None or real is None:
+        return True
+    for candidate in _anywhere(pattern):
+        for use_real in (False, True):
+            found = _pattern_split(candidate, workspace, real=use_real)
+            if found is None:
+                return True
+            root, segments = found
+            for directory in (_lexical(path), real):
+                if _contains(directory, root):
+                    return True
+                depth = len(directory.parts) - len(root.parts)
+                deep = depth < len(segments) or any("**" in segment for segment in segments)
+                if segments and deep and _contains(root, directory) and os.path.isdir(directory):
+                    return True
+    return False
+
+
 def _path_blocks(pattern: str, target: str, workspace: Path | None) -> bool:
-    path = _absolute(target, workspace)
-    real = None if path is None else _resolved(path)
-    patterns = [pattern, "/" + pattern] if pattern.startswith("**/") else [pattern]
+    path, real = _absolute(target, workspace), real_target(target, workspace)
     if path is None or real is None:
         return True
     targets = [unicodedata.normalize("NFC", p.as_posix()) for p in (_lexical(path), real)]
-    for candidate in patterns:
+    for candidate in _anywhere(pattern):
         for use_real in (False, True):
             compiled = _pattern_regex(candidate, workspace, real=use_real)
             if compiled is None:
@@ -240,6 +317,25 @@ def _command_blocks(wanted: list[str], command: str) -> bool:
     )
 
 
+def _names_program(wanted: list[str], line: str) -> bool:
+    """The words of a rule, in order and whole, anywhere in the line, even inside quotes."""
+    words = wanted[assignment_count(wanted) :] or wanted
+    words = [words[0].rsplit("/", 1)[-1], *words[1:]]
+    # Quotes and escapes may join letters ("r''m") or separate them ("-S'rm x'", "a\\nrm").
+    for text in (re.sub(r"['\"\\]", "", line), re.sub(r"['\"]|\\.", " ", line, flags=re.S)):
+        position = 0
+        for word in words:
+            found = re.compile(rf"(?<![\w-]){re.escape(word)}(?![\w-])").search(
+                text.casefold(), position
+            )
+            if found is None:
+                break
+            position = found.end()
+        else:
+            return True
+    return False
+
+
 def _exec_blocks(pattern: str, line: str) -> bool:
     if pattern == "*":
         return True
@@ -254,8 +350,7 @@ def _exec_blocks(pattern: str, line: str) -> bool:
     if parts is not None and not any(p.rsplit("/", 1)[-1] in _WRAPPERS for p in programs):
         return False
     # Unreadable line: the program name appearing as a word is enough.
-    word = rf"(?<![\w-]){re.escape(wanted[0].rsplit('/', 1)[-1])}(?![\w-])"
-    return re.search(word, re.sub(r"['\"\\]", "", line).casefold()) is not None
+    return _names_program(wanted[: assignment_count(wanted) + 1], line)
 
 
 # --- hosts, apps -------------------------------------------------------------------------
@@ -332,3 +427,20 @@ def rule_blocks(rule: Rule, action: Action, *, workspace: Path | None = None) ->
             return pattern == "*" or _app_name(target) == _app_name(pattern)
         case RuleKind.MCP:
             return fnmatchcase(target.casefold(), pattern.casefold())
+
+
+def rule_may_be_bypassed(
+    rule: Rule, line: str, *, workspace: Path, arguments: Iterable[str]
+) -> bool:
+    """Whether a command line that a deny/ask rule does not hit could still do what it covers.
+
+    Another program may run the denied one, or walk down from a directory to the denied file.
+    """
+    match rule.kind:
+        case RuleKind.EXEC:
+            wanted = [t.casefold() for t in _exec_pattern(rule.pattern)]
+            return not wanted or _names_program(wanted, line)
+        case RuleKind.READ | RuleKind.WRITE:
+            return any(_path_may_reach(rule.pattern, word, workspace) for word in arguments)
+        case _:
+            return False

@@ -170,10 +170,11 @@ def test_read_deny_applies_to_shell_arguments(ws: Path, command: str) -> None:
 
 @pytest.mark.parametrize("command", ["grep -r key .", "cat sec*", "git diff"])
 def test_content_readers_not_auto_allowed_with_read_rules(ws: Path, command: str) -> None:
+    (ws / ".git").write_text("gitdir: /elsewhere\n")
     a = agent(ws, categories=("shell_read",))
     action = Action(K.EXEC, command)
     check(decide(action, a, OrgPolicy()), Effect.ALLOW)
-    check(decide(action, a, OrgPolicy(deny=r("Read(**/secret.txt)"))), Effect.ASK)
+    assert decide(action, a, OrgPolicy(deny=r("Read(**/secret.txt)"))).effect is Effect.ASK
 
 
 def test_listing_still_allowed_with_read_rules(ws: Path) -> None:
