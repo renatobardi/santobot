@@ -45,9 +45,14 @@ jobs:
         with:
           python-version: "3.11"
       # Only what is shipped (plus the report tool): no dev dependencies here.
-      - run: pip install ".[browser,computer]" pip-licenses
+      # A fresh venv, because runner images preinstall packages we do not ship.
+      # setuptools is the venv's own seed on Python 3.11 and declares no license field.
       # -s lists packages pip-licenses hides by default, so nothing escapes the check.
       # Redirect instead of --output-file, which exits non-zero on success.
-      - run: pip-licenses -s --from=mixed --format=json > licenses.json
-        shell: bash
-      - run: python scripts/check_licenses.py licenses.json --ignore santobot
+      - shell: bash
+        run: |
+          python -m venv .venv-licenses
+          . .venv-licenses/bin/activate 2>/dev/null || . .venv-licenses/Scripts/activate
+          python -m pip install ".[browser,computer]" pip-licenses
+          pip-licenses -s --from=mixed --format=json > licenses.json
+          python scripts/check_licenses.py licenses.json --ignore santobot --ignore setuptools

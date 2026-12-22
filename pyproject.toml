@@ -30,6 +30,8 @@ dev = [
     "ruff>=0.6",
     "mypy>=1.11",
     "pip-licenses>=5.0",
+    # The capture tests encode real PNGs.
+    "mss>=9.0",
 ]
 
 [project.scripts]

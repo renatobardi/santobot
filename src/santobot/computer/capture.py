@@ -53,7 +53,8 @@ def capture_png(*, max_width: int = 1280, grab: Grab | None = None) -> bytes:
         bgra, width, height = downscale_bgra(bgra, width, height, math.ceil(width / max_width))
     rgb = bytearray(width * height * 3)
     rgb[0::3], rgb[1::3], rgb[2::3] = bgra[2::4], bgra[1::4], bgra[0::4]
-    png = to_png(bytes(rgb), (width, height))
+    # Annotated: without the extra installed the import is untyped.
+    png: bytes | None = to_png(bytes(rgb), (width, height))
     assert png is not None  # only None when writing to a file
     return png
 
