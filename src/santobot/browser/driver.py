@@ -365,9 +365,9 @@ class BrowserSession:
             area = _overlap(box, {"x": 0, "y": 0, **view})
             if area is None:
                 raise BrowserError("the element is not visible on the page")
-            await self._check_picture(page, area)
+            await self._check_picture(area)
             png = await page.screenshot(clip=area, scale="css")
-            await self._check_picture(page, area)  # a frame may have arrived or moved meanwhile
+            await self._check_picture(area)  # a frame may have arrived or moved meanwhile
             return ""
 
         snapshot = await self._locked(read=read)
@@ -484,15 +484,19 @@ class BrowserSession:
         page = self._page
         try:
             await self._check_scope()  # something may have navigated since the last call
+            await self._survey()  # notes the password fields before the agent can change them
             if act is not None:
                 await act(page)
                 await page.wait_for_timeout(self.settle_ms)
                 await page.wait_for_load_state("load")
                 await self._check_scope()
-            if read is None:
-                text = clean_text(await self._on_element(page, selector or "body", "inner_text"))
-            else:
+                await self._survey()
+            if read is not None:
                 text = await read(page)
+            elif selector is not None:
+                text = await self._read_element(page, selector)
+            else:
+                text = clean_text(await self._on_element(page, "body", "inner_text"))
             title = await page.title()
             await self._check_scope()
         except self._browser.error as error:
@@ -526,12 +530,23 @@ class BrowserSession:
         element = await self._element(page, selector)
         return await _bounded(self._refs.type_element(self._cdp, element, text))
 
-    async def _check_picture(self, page: Any, area: dict[str, float]) -> None:
-        """Pixels of a frame outside the scope would be read as much as its text."""
+    async def _survey(self) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
         context = self._browser_context()
-        for box in await _bounded(self._refs.outside_frames(context, page, self._cdp)):
-            if _overlap(box, area):  # however thin: slivers side by side add up
-                raise BrowserError(f"the picture would include {OUTSIDE}")
+        return await _bounded(self._refs.survey(context, self._page, self._cdp))
+
+    async def _read_element(self, page: Any, selector: str) -> str:
+        element = await self._element(page, selector)
+        if await _bounded(self._refs.is_secret(self._cdp, element)):
+            return "[hidden: password field]"
+        return clean_text(await element.inner_text())
+
+    async def _check_picture(self, area: dict[str, float]) -> None:
+        """What is in a picture is read as much as if it were text."""
+        outside, revealed = await self._survey()
+        if any(_overlap(box, area) for box in outside):  # however thin: slivers add up
+            raise BrowserError(f"the picture would include {OUTSIDE}")
+        if any(_overlap(box, area) for box in revealed):
+            raise BrowserError("the picture would show a password field that was revealed")
 
     async def _on_element(self, page: Any, selector: str, method: str, *arguments: str) -> Any:
         """Call ``method`` on the first match of ``selector``."""

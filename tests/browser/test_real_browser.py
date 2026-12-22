@@ -192,6 +192,17 @@ def site() -> Iterator[Site]:
                 "addEventListener(kind, e => log.textContent += kind + ':' + e.target.id + ' ')"
                 "</script>"
             )
+            pages["/eye"] = (
+                "<label>Secret <input id=pw type=password value=hunter2></label>"
+                "<button id=eye onclick=\"pw.type=pw.type=='password'?'text':'password'\">"
+                "Show</button>"
+            )
+            pages["/eyeframe"] = "<iframe src=/eye></iframe>"
+            pages["/autocomplete"] = (
+                "<input id=now aria-label=Current autocomplete=current-password value=hunter2>"
+                "<input id=new aria-label=New autocomplete='section-a NEW-PASSWORD' value=hunter3>"
+                "<input id=user aria-label=User autocomplete=username value=ada>"
+            )
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
                 f"<iframe src='{state.other('/inner?away')}'></iframe>"
@@ -1042,3 +1053,76 @@ async def test_typing_fills_other_kinds_of_field_and_fires_their_events(
     assert await _values(session) == ["2030-01-31", "#ff0000", "7", "abc"]
     log = (await session.snapshot("#log")).text.split()
     assert log == ["input:d", "change:d", "input:c", "change:c", "input:m", "change:m"]
+
+
+# --- a password field stays one -----------------------------------------------------------
+
+_HIDDEN = "[hidden: password field]"
+
+
+async def _assert_kept_from_the_agent(session: BrowserSession, ref: str, selector: str) -> None:
+    tree = (await session.accessibility_tree()).text
+    assert "hunter" not in tree and "textbox" in tree
+    assert (await session.snapshot(selector)).text == _HIDDEN
+    assert "hunter" not in (await session.snapshot()).text
+    new_ref = _ref(tree, "textbox", ref)
+    for attempt in (
+        lambda: session.type_ref(new_ref, "guess"),
+        lambda: session.type(selector, "guess"),
+        lambda: session.fill([{"selector": selector, "text": "guess"}]),
+        lambda: session.fill([{"ref": new_ref, "text": "guess"}]),
+    ):
+        with pytest.raises(BrowserError, match=_PASSWORD) as refused:
+            await attempt()
+        assert "hunter" not in str(refused.value)
+    with pytest.raises(BrowserError, match="revealed") as refused:
+        await session.screenshot()
+    assert "hunter" not in str(refused.value)
+
+
+@pytest.mark.parametrize("first_look", ["snapshot", "click"])
+async def test_a_revealed_password_field_is_still_the_persons(
+    site: Site, session: BrowserSession, first_look: str
+) -> None:
+    await session.goto(site.ok("/eye"))
+    if first_look == "snapshot":
+        tree = (await session.accessibility_tree()).text
+        await session.click_ref(_ref(tree, "button", "Show"))
+    else:
+        await session.click("#eye")
+    await _assert_kept_from_the_agent(session, "Secret", "#pw")
+    assert await _values(session) == ["hunter2"]
+
+
+async def test_a_revealed_password_field_in_a_frame_is_still_the_persons(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/eyeframe"))
+    tree = (await session.accessibility_tree()).text
+    await session.click_ref(_ref(tree, "button", "Show"))
+    tree = (await session.accessibility_tree()).text
+    assert "hunter" not in tree
+    with pytest.raises(BrowserError, match=_PASSWORD):
+        await session.type_ref(_ref(tree, "textbox", "Secret"), "guess")
+    with pytest.raises(BrowserError, match="revealed"):
+        await session.screenshot()
+
+
+@pytest.mark.parametrize(("name", "selector"), [("Current", "#now"), ("New", "#new")])
+async def test_autocomplete_makes_a_password_field_whatever_its_type(
+    site: Site, session: BrowserSession, name: str, selector: str
+) -> None:
+    await session.goto(site.ok("/autocomplete"))
+    assert 'value="ada"' in (await session.accessibility_tree()).text
+    await _assert_kept_from_the_agent(session, name, selector)
+    assert await _values(session) == ["hunter2", "hunter3", "ada"]
+
+
+async def test_a_hidden_password_and_a_new_page_do_not_stop_pictures(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/eye"))
+    assert (await session.screenshot()).png
+    await session.click("#eye")
+    await session.click("#eye")  # hidden again: dots only
+    assert (await session.screenshot()).png

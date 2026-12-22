@@ -270,6 +270,14 @@ class FakeSession(BrowserSession):
         self.contexts: list[FakeContext] = []
         self.stopped = 0
         self._refs.type_element = self._type_element  # type: ignore[method-assign]
+        self._refs.survey = self._nothing_to_note  # type: ignore[method-assign]
+        self._refs.is_secret = self._is_secret  # type: ignore[method-assign]
+
+    async def _nothing_to_note(self, *args: object) -> tuple[list[Any], list[Any]]:
+        return [], []
+
+    async def _is_secret(self, cdp: object, element: Element) -> bool:
+        return element.page.password
 
     async def _type_element(self, cdp: object, element: Element, text: str) -> None:
         if element.page.password:
