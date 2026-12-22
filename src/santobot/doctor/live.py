@@ -12,11 +12,16 @@ import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from santobot.doctor.checks import NOT_INSTALLED, Context, NoHandlers, Outcome, acp_session
+from santobot.doctor.checks import NOT_INSTALLED, Context, Outcome, acp_session
 from santobot.doctor.report import Status
 from santobot.paths import ensure_private_dir
 from santobot.permissions.modes import sandbox_available
-from santobot.providers.base import PermissionDecision, PermissionRequest, ProviderEvent
+from santobot.providers.base import (
+    NoHandlers,
+    PermissionDecision,
+    PermissionRequest,
+    ProviderEvent,
+)
 
 _DISK = "DISK-CONTENT-7f3a"
 _CLIENT = "CLIENT-CONTENT-9c1e"

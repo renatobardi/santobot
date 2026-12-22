@@ -17,10 +17,7 @@ from santobot.permissions.policy import load_org_policy, policy_paths
 from santobot.providers.acp import AcpProvider
 from santobot.providers.base import (
     ClientHandlers,
-    FsDenied,
-    PermissionDecision,
-    PermissionRequest,
-    ProviderEvent,
+    NoHandlers,
     ProviderInfo,
     SessionInfo,
 )
@@ -74,22 +71,6 @@ async def run_check(
         message = " ".join(tilde(str(exc), Path.home()).split())
         status, detail = Status.FAIL, f"{type(exc).__name__}: {message}"[:_DETAIL_LIMIT]
     return CheckResult(key, issue, title, status, detail)
-
-
-class NoHandlers:
-    """Client callbacks for probes that expect the agent to ask for nothing."""
-
-    async def on_event(self, event: ProviderEvent) -> None:
-        pass
-
-    async def on_permission(self, request: PermissionRequest) -> PermissionDecision:
-        return PermissionDecision.REJECT
-
-    async def read_text_file(self, path: str, line: int | None, limit: int | None) -> str:
-        raise FsDenied("not available in this probe")
-
-    async def write_text_file(self, path: str, content: str) -> None:
-        raise FsDenied("not available in this probe")
 
 
 @contextlib.asynccontextmanager
