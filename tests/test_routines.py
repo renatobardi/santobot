@@ -1,0 +1,643 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from fakes import wait_gone
+from santobot.agents import Agent, AgentStore
+from santobot.audit import Audit
+from santobot.db import Database
+from santobot.providers.base import ProviderError, ProviderTimeout
+from santobot.routines import (
+    Routine,
+    RoutineStore,
+    Scheduler,
+    make_print_runner,
+    print_config,
+)
+from santobot.schedule import ScheduleError
+from santobot.taskqueue import Task, TaskQueue
+
+START = datetime(2026, 3, 10, 12, 0, 0, tzinfo=UTC)  # a Tuesday
+FAKE = Path(__file__).parent / "fakes" / "fake_devin_print.py"
+SECRET = "ghp_" + "a1B2" * 8
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.at = START
+
+    def __call__(self) -> datetime:
+        return self.at
+
+    def advance(self, **delta: float) -> None:
+        self.at += timedelta(**delta)
+
+
+class Printer:
+    """A print runner whose runs end only when the test says so."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Routine, Agent]] = []
+        self.pending: list[asyncio.Future[str]] = []
+        self.cancelled = 0
+
+    async def __call__(self, routine: Routine, agent: Agent) -> str:
+        self.calls.append((routine, agent))
+        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self.pending.append(future)
+        try:
+            return await future
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+
+
+class Rig:
+    def __init__(self, db: Database, tmp_path: Path) -> None:
+        self.db = db
+        self.clock = Clock()
+        self.agents = AgentStore(db, tmp_path / "home", now=self.clock)
+        self.agents.create("ana")
+        self.logs = tmp_path / "logs"
+        self.audit = Audit(db, self.logs, now=self.clock)
+        self.queue = TaskQueue(db, now=self.clock)
+        self.store = RoutineStore(db, tz=UTC, now=self.clock)
+        self.printer = Printer()
+        self.enqueued: list[Task] = []
+        self.on_enqueue: Callable[[], None] = lambda: None
+        self.scheduler = self.new_scheduler()
+
+    def new_scheduler(self, **kwargs: Any) -> Scheduler:
+        options: dict[str, Any] = {
+            "store": self.store,
+            "agents": self.agents,
+            "audit": self.audit,
+            "enqueue": self.enqueue,
+            "print_runner": self.printer,
+            "now": self.clock,
+        }
+        return Scheduler(**{**options, **kwargs})
+
+    def enqueue(
+        self, agent_id: str, prompt: str, *, source: str = "user", work_item_id: int | None = None
+    ) -> Task:
+        self.on_enqueue()
+        task = self.queue.enqueue(agent_id, prompt, source=source, work_item_id=work_item_id)
+        self.enqueued.append(task)
+        return task
+
+    def routine(self, kind: str = "interval", expr: str = "1m", **kwargs: Any) -> Routine:
+        kwargs.setdefault("name", "check")
+        kwargs.setdefault("prompt", "look around")
+        return self.store.create("ana", schedule_kind=kind, schedule_expr=expr, **kwargs)
+
+    def finish(self, status: str = "done", result: str | None = "ok") -> None:
+        task = self.queue.claim_next("ana")
+        assert task is not None
+        finished = self.queue.finish(task.id, status=status, result=result)
+        self.scheduler.handle_task_finished(finished)
+
+    def kinds(self) -> list[str]:
+        return [e.kind for e in self.audit.list() if e.kind.startswith("routine.")]
+
+    def statuses(self, routine: Routine) -> list[str]:
+        """Oldest first."""
+        return [run.status for run in self.store.runs(routine.id)][::-1]
+
+
+def removed(path: str) -> bool:
+    return not Path(path).exists()
+
+
+async def until(condition: Callable[[], object]) -> None:
+    async with asyncio.timeout(3):
+        while not condition():  # noqa: ASYNC110
+            await asyncio.sleep(0.005)
+
+
+@pytest.fixture
+def rig(db: Database, tmp_path: Path) -> Rig:
+    return Rig(db, tmp_path)
+
+
+# --- store ------------------------------------------------------------------
+
+
+def test_create_defaults(rig: Rig) -> None:
+    routine = rig.routine()
+    assert (routine.agent_id, routine.name, routine.prompt) == ("ana", "check", "look around")
+    assert (routine.runner, routine.read_only, routine.timeout_s) == ("queue", True, 600)
+    assert routine.enabled
+    assert routine.next_run_at == "2026-03-10T12:01:00+00:00"
+    assert routine.last_run_at is None
+    assert routine.created_at == "2026-03-10T12:00:00+00:00"
+    assert rig.store.get(routine.id) == routine
+
+
+def test_cron_next_run_uses_the_store_timezone(rig: Rig) -> None:
+    store = RoutineStore(rig.db, tz=ZoneInfo("America/Sao_Paulo"), now=rig.clock)
+    routine = store.create(
+        "ana", name="n", prompt="p", schedule_kind="cron", schedule_expr="0 10 * * *"
+    )
+    assert routine.next_run_at == "2026-03-10T13:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    ("changes", "error"),
+    [
+        ({"schedule_expr": "nope"}, ScheduleError),
+        ({"schedule_kind": "weekly"}, ScheduleError),
+        ({"schedule_kind": "once", "schedule_expr": "2020-01-01T00:00"}, ScheduleError),
+        ({"name": "  "}, ValueError),
+        ({"prompt": ""}, ValueError),
+        ({"runner": "shell"}, ValueError),
+        ({"timeout_s": 0}, ValueError),
+    ],
+)
+def test_create_rejects(rig: Rig, changes: dict[str, Any], error: type[Exception]) -> None:
+    options = {"name": "n", "prompt": "p", "schedule_kind": "interval", "schedule_expr": "1m"}
+    with pytest.raises(error):
+        rig.store.create("ana", **{**options, **changes})
+    assert rig.store.list() == []
+
+
+def test_create_for_unknown_agent(rig: Rig) -> None:
+    with pytest.raises(LookupError):
+        rig.store.create("zoe", name="n", prompt="p", schedule_kind="interval", schedule_expr="1m")
+
+
+def test_list_get_delete(rig: Rig) -> None:
+    rig.agents.create("bob")
+    first = rig.routine()
+    other = rig.store.create(
+        "bob", name="n", prompt="p", schedule_kind="interval", schedule_expr="1m"
+    )
+    assert rig.store.list() == [first, other]
+    assert rig.store.list("bob") == [other]
+    rig.store.delete(first.id)
+    assert rig.store.list() == [other]
+    with pytest.raises(LookupError):
+        rig.store.get(first.id)
+    with pytest.raises(LookupError):
+        rig.store.delete(first.id)
+
+
+def test_disable_and_enable_recomputes_from_now(rig: Rig) -> None:
+    routine = rig.routine()
+    rig.store.set_enabled(routine.id, False)
+    disabled = rig.store.get(routine.id)
+    assert (disabled.enabled, disabled.next_run_at) == (False, None)
+    rig.clock.advance(hours=1)
+    rig.store.set_enabled(routine.id, True)
+    enabled = rig.store.get(routine.id)
+    assert (enabled.enabled, enabled.next_run_at) == (True, "2026-03-10T13:01:00+00:00")
+
+
+def test_enabling_a_spent_one_shot_is_refused(rig: Rig) -> None:
+    routine = rig.routine("once", "2026-03-10T12:05")
+    rig.store.set_enabled(routine.id, False)
+    rig.clock.advance(hours=1)
+    with pytest.raises(ScheduleError):
+        rig.store.set_enabled(routine.id, True)
+    assert not rig.store.get(routine.id).enabled
+
+
+def test_due_is_oldest_first_and_skips_disabled(rig: Rig) -> None:
+    late = rig.routine(expr="10m")
+    early = rig.routine(expr="1m")
+    off = rig.routine(expr="1m")
+    rig.store.set_enabled(off.id, False)
+    assert rig.store.due(START) == []
+    assert [r.id for r in rig.store.due(START + timedelta(hours=1))] == [early.id, late.id]
+    assert [r.id for r in rig.store.due(START + timedelta(minutes=1))] == [early.id]
+
+
+def test_deleting_the_agent_cascades(rig: Rig) -> None:
+    routine = rig.routine()
+    rig.agents.delete("ana")
+    assert rig.store.list() == []
+    with pytest.raises(LookupError):
+        rig.store.get(routine.id)
+
+
+# --- firing through the queue -----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kind", "expr", "wait", "next_run_at"),
+    [
+        ("interval", "1m", 1, "2026-03-10T12:02:00+00:00"),
+        ("cron", "*/5 * * * *", 5, "2026-03-10T12:10:00+00:00"),
+        ("once", "2026-03-10T12:05", 5, None),
+    ],
+)
+async def test_tick_fires_when_due(
+    rig: Rig, kind: str, expr: str, wait: int, next_run_at: str | None
+) -> None:
+    routine = rig.routine(kind, expr)
+    rig.clock.advance(minutes=wait, seconds=-1)
+    await rig.scheduler.tick()
+    assert rig.enqueued == []
+    rig.clock.advance(seconds=1)
+    await rig.scheduler.tick()
+    await rig.scheduler.tick()
+    [task] = rig.enqueued
+    assert (task.agent_id, task.prompt, task.source) == (
+        "ana",
+        "look around",
+        f"routine:{routine.id}",
+    )
+    after = rig.store.get(routine.id)
+    assert after.next_run_at == next_run_at
+    assert after.enabled == (next_run_at is not None)
+    assert after.last_run_at == rig.clock.at.isoformat(timespec="seconds")
+    [run] = rig.store.runs(routine.id)
+    assert (run.status, run.task_id, run.finished_at) == ("queued", task.id, None)
+
+
+async def test_fired_routine_is_in_the_events_table_and_the_jsonl(rig: Rig) -> None:
+    routine = rig.routine()
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    [event] = rig.audit.list(kind="routine.fired")
+    assert (event.agent_id, event.task_id) == ("ana", rig.enqueued[0].id)
+    assert event.payload == {"routine_id": routine.id, "name": "check", "runner": "queue"}
+    [log] = rig.logs.glob("audit-*.jsonl")
+    lines = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [line["id"] for line in lines if line["kind"] == "routine.fired"] == [event.id]
+
+
+async def test_next_run_is_stored_before_firing(rig: Rig) -> None:
+    routine = rig.routine("once", "2026-03-10T12:05")
+    seen: list[tuple[bool, str | None]] = []
+
+    def crash() -> None:
+        current = rig.store.get(routine.id)
+        seen.append((current.enabled, current.next_run_at))
+        raise OSError(f"disk full, token={SECRET}")
+
+    rig.on_enqueue = crash
+    rig.clock.advance(minutes=5)
+    await rig.scheduler.tick()
+    await rig.scheduler.tick()
+    assert seen == [(False, None)]
+    [run] = rig.store.runs(routine.id)
+    assert run.status == "failed"
+    assert "disk full" in (run.output or "")
+    assert SECRET not in (run.output or "")
+    assert rig.kinds() == ["routine.failed"]
+
+
+async def test_one_failing_routine_does_not_stop_the_others(rig: Rig) -> None:
+    broken, fine = rig.routine(), rig.routine()
+
+    def crash_first() -> None:
+        rig.on_enqueue = lambda: None
+        raise RuntimeError("boom")
+
+    rig.on_enqueue = crash_first
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    assert rig.statuses(broken) == ["failed"]
+    assert rig.statuses(fine) == ["queued"]
+
+
+@pytest.mark.parametrize(
+    ("task_status", "run_status", "kind"),
+    [
+        ("done", "done", "routine.finished"),
+        ("failed", "failed", "routine.failed"),
+        ("cancelled", "failed", "routine.failed"),
+    ],
+)
+async def test_finished_task_closes_the_run(
+    rig: Rig, task_status: str, run_status: str, kind: str
+) -> None:
+    routine = rig.routine()
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    rig.clock.advance(seconds=5)
+    rig.finish(task_status, f"token is {SECRET}")
+    [run] = rig.store.runs(routine.id)
+    assert (run.status, run.finished_at) == (run_status, "2026-03-10T12:01:05+00:00")
+    assert run.output == "token is [REDACTED]"
+    assert rig.kinds() == ["routine.fired", kind]
+
+
+async def test_long_output_is_truncated(rig: Rig) -> None:
+    routine = rig.routine()
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    rig.finish(result="x " * 30_000)
+    assert len(rig.store.runs(routine.id)[0].output or "") == 20_000
+
+
+async def test_unrelated_task_is_ignored(rig: Rig) -> None:
+    rig.queue.enqueue("ana", "by hand")
+    rig.finish()
+    assert rig.kinds() == []
+
+
+async def test_no_pile_up_on_the_queue(rig: Rig) -> None:
+    routine = rig.routine()
+    for _ in range(3):
+        rig.clock.advance(minutes=1)
+        await rig.scheduler.tick()
+    assert len(rig.enqueued) == 1
+    assert rig.statuses(routine) == ["queued", "missed", "missed"]
+    assert rig.kinds() == ["routine.fired", "routine.skipped", "routine.skipped"]
+    rig.finish()
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    assert len(rig.enqueued) == 2
+
+
+async def test_a_lost_finish_notification_does_not_block_the_routine(rig: Rig) -> None:
+    routine = rig.routine()
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    task = rig.queue.claim_next("ana")
+    assert task is not None
+    rig.queue.finish(task.id, status="done", result="late")  # no callback: the app died
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    assert len(rig.enqueued) == 2
+    assert rig.statuses(routine) == ["queued", "queued"]
+    rig.scheduler.start_up()
+    assert rig.statuses(routine) == ["done", "queued"]
+    assert rig.store.runs(routine.id)[-1].output == "late"
+
+
+async def test_missing_agent_disables_the_routine(rig: Rig) -> None:
+    routine = rig.routine()
+    rig.db.execute("PRAGMA foreign_keys = OFF")  # otherwise the routine goes with it
+    rig.agents.delete("ana")
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    after = rig.store.get(routine.id)
+    assert (after.enabled, after.next_run_at) == (False, None)
+    assert rig.enqueued == []
+    assert rig.kinds() == ["routine.disabled"]
+
+
+async def test_disabled_routine_never_fires(rig: Rig) -> None:
+    routine = rig.routine()
+    rig.store.set_enabled(routine.id, False)
+    rig.clock.advance(days=1)
+    rig.scheduler.start_up()
+    await rig.scheduler.tick()
+    assert (rig.enqueued, rig.store.runs(routine.id), rig.kinds()) == ([], [], [])
+
+
+# --- what was missed while the app was closed -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kind", "expr", "next_run_at"),
+    [
+        ("interval", "1m", "2026-03-11T12:01:00+00:00"),
+        ("cron", "*/5 * * * *", "2026-03-11T12:05:00+00:00"),
+        ("once", "2026-03-10T12:05", None),
+    ],
+)
+async def test_start_up_marks_missed_without_firing(
+    rig: Rig, kind: str, expr: str, next_run_at: str | None
+) -> None:
+    routine = rig.routine(kind, expr)
+    rig.clock.advance(days=1)
+    rig.scheduler.start_up()
+    await rig.scheduler.tick()
+    assert rig.enqueued == []
+    after = rig.store.get(routine.id)
+    assert (after.next_run_at, after.enabled) == (next_run_at, next_run_at is not None)
+    assert after.last_run_at is None
+    [run] = rig.store.runs(routine.id)  # one row, however many occurrences were skipped
+    assert (run.status, run.task_id) == ("missed", None)
+    assert run.finished_at == "2026-03-11T12:00:00+00:00"
+    assert rig.kinds() == ["routine.missed"]
+
+
+def test_start_up_leaves_future_routines_alone(rig: Rig) -> None:
+    routine = rig.routine()
+    rig.scheduler.start_up()
+    assert rig.store.get(routine.id) == routine
+    assert rig.kinds() == []
+
+
+async def test_start_up_closes_print_runs_left_over_by_a_crash(rig: Rig) -> None:
+    routine = rig.routine(runner="print")
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    rig.new_scheduler().start_up()
+    assert rig.statuses(routine) == ["failed"]
+    await rig.scheduler.stop()
+
+
+# --- print runner scheduling ------------------------------------------------
+
+
+async def test_print_run_does_not_block_and_records_output(rig: Rig) -> None:
+    routine = rig.routine(runner="print")
+    rig.clock.advance(minutes=1)
+    await asyncio.wait_for(rig.scheduler.tick(), 1)
+    assert rig.statuses(routine) == ["running"]
+    assert rig.enqueued == []
+    await until(lambda: rig.printer.pending)
+    [(ran, agent)] = rig.printer.calls
+    assert (ran.id, agent.id) == (routine.id, "ana")
+    rig.clock.advance(seconds=7)
+    rig.printer.pending[0].set_result(f"all good {SECRET}")
+    await until(lambda: rig.statuses(routine) == ["done"])
+    [run] = rig.store.runs(routine.id)
+    assert run.output == "all good [REDACTED]"
+    assert run.finished_at == "2026-03-10T12:01:07+00:00"
+    [event] = rig.audit.list(kind="routine.finished")
+    assert event.payload["output"] == "all good [REDACTED]"
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "kind"),
+    [
+        (ProviderTimeout("too slow"), "timeout", "routine.timeout"),
+        (ProviderError("exploded"), "failed", "routine.failed"),
+        (RuntimeError("bug"), "failed", "routine.failed"),
+    ],
+)
+async def test_print_run_failures(rig: Rig, error: Exception, status: str, kind: str) -> None:
+    routine = rig.routine(runner="print")
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    await until(lambda: rig.printer.pending)
+    rig.printer.pending[0].set_exception(error)
+    await until(lambda: rig.statuses(routine) == [status])
+    assert rig.store.runs(routine.id)[0].output == str(error)
+    assert rig.kinds() == ["routine.fired", kind]
+
+
+async def test_one_print_run_at_a_time_per_routine(rig: Rig) -> None:
+    routine = rig.routine(runner="print")
+    other = rig.routine(runner="print")
+    for _ in range(2):
+        rig.clock.advance(minutes=1)
+        await rig.scheduler.tick()
+    await until(lambda: len(rig.printer.pending) == 2)
+    assert rig.statuses(routine) == rig.statuses(other) == ["running", "missed"]
+    for future in rig.printer.pending:
+        future.set_result("ok")
+    await until(lambda: rig.statuses(routine)[0] == "done" == rig.statuses(other)[0])
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    await until(lambda: len(rig.printer.pending) == 4)
+    await rig.scheduler.stop()
+
+
+@pytest.mark.parametrize("started", [True, False])
+async def test_stop_cancels_print_runs_in_flight(rig: Rig, started: bool) -> None:
+    routine = rig.routine(runner="print")
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    if started:
+        await until(lambda: rig.printer.pending)
+    async with asyncio.timeout(1):  # wait_for would let the run start before stop()
+        await rig.scheduler.stop()
+    assert rig.printer.cancelled == int(started)
+    [run] = rig.store.runs(routine.id)
+    assert run.status == "failed"
+    assert run.finished_at is not None
+    assert rig.kinds() == ["routine.fired", "routine.failed"]
+
+
+async def test_stop_after_the_running_routine_was_deleted(rig: Rig) -> None:
+    routine = rig.routine(runner="print")
+    rig.clock.advance(minutes=1)
+    await rig.scheduler.tick()
+    await until(lambda: rig.printer.pending)
+    rig.store.delete(routine.id)
+    await rig.scheduler.stop()
+    assert rig.printer.cancelled == 1
+
+
+# --- the loop ---------------------------------------------------------------
+
+
+async def test_loop_survives_errors_and_stops(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    routine = rig.routine()
+    due = rig.store.due
+    calls = 0
+
+    def flaky(at: datetime) -> list[Routine]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("database is locked")
+        return due(at)
+
+    monkeypatch.setattr(rig.store, "due", flaky)
+    scheduler = rig.new_scheduler(tick_s=0.01)
+    rig.clock.advance(minutes=1)
+    loop = asyncio.create_task(scheduler.run_forever())
+    await until(lambda: rig.enqueued)
+    await asyncio.wait_for(scheduler.stop(), 1)
+    await asyncio.wait_for(loop, 1)
+    assert rig.statuses(routine) == ["queued"]
+
+
+async def test_stop_wakes_a_sleeping_loop(rig: Rig) -> None:
+    loop = asyncio.create_task(rig.scheduler.run_forever())  # default tick: 15s
+    await asyncio.sleep(0.01)
+    await rig.scheduler.stop()
+    await asyncio.wait_for(loop, 1)
+
+
+# --- the real print runner --------------------------------------------------
+
+
+def test_print_config() -> None:
+    assert print_config(True) == {
+        "version": 1,
+        "permissions": {"allow": [], "ask": [], "deny": ["Write(**)", "Exec(*)"]},
+    }
+    assert print_config(False) == {
+        "version": 1,
+        "permissions": {"allow": [], "ask": [], "deny": []},
+    }
+
+
+@pytest.fixture
+def fake_devin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, ...]:
+    """The shared fake, wrapped to also keep a copy of the --config file it was given."""
+    wrapper = tmp_path / "devin.py"
+    wrapper.write_text(
+        "import json, os, runpy, stat, sys\n"
+        "path = sys.argv[sys.argv.index('--config') + 1]\n"
+        "copy = {'path': path, 'mode': stat.S_IMODE(os.stat(path).st_mode),\n"
+        "        'config': json.load(open(path))}\n"
+        f"open({str(tmp_path / 'config.json')!r}, 'w').write(json.dumps(copy))\n"
+        f"runpy.run_path({str(FAKE)!r}, run_name='__main__')\n"
+    )
+    monkeypatch.setenv("FAKE_PRINT_RECORD", str(tmp_path / "record.json"))
+    monkeypatch.setenv("FAKE_PRINT_MODE", "ok")
+    return (sys.executable, str(wrapper))
+
+
+@pytest.mark.parametrize(("read_only", "mode"), [(True, "auto"), (False, "accept-edits")])
+async def test_print_runner_invocation(
+    rig: Rig, tmp_path: Path, fake_devin: tuple[str, ...], read_only: bool, mode: str
+) -> None:
+    rig.agents.set_model("ana", "opus")
+    agent = rig.agents.get("ana")
+    routine = rig.routine(runner="print", read_only=read_only)
+    run = make_print_runner(agents=rig.agents, command=fake_devin)
+    assert await run(routine, agent) == "the answer: é"
+    seen = json.loads((tmp_path / "record.json").read_text())
+    argv = seen["argv"]
+    assert argv[argv.index("--permission-mode") + 1] == mode
+    assert argv[argv.index("--model") + 1] == "opus"
+    assert seen["prompt"] == "look around"
+    assert Path(seen["cwd"]) == agent.workspace
+    given = json.loads((tmp_path / "config.json").read_text())
+    assert given["config"] == print_config(read_only)
+    assert given["mode"] == 0o600
+    assert Path(given["path"]).parent == rig.agents.agent_dir("ana")
+    assert removed(given["path"])
+
+
+async def test_timed_out_print_routine_leaves_no_process(
+    rig: Rig, tmp_path: Path, fake_devin: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_PRINT_MODE", "hang")
+    routine = rig.routine(runner="print", timeout_s=1)
+    runner = make_print_runner(agents=rig.agents, command=fake_devin)
+    scheduler = rig.new_scheduler(print_runner=runner)
+    rig.clock.advance(minutes=1)
+    await scheduler.tick()
+    await until(lambda: rig.statuses(routine) == ["timeout"])
+    seen = json.loads((tmp_path / "record.json").read_text())
+    assert await wait_gone(seen["pid"], seen["grandchild"])
+    assert list(rig.agents.agent_dir("ana").glob("routine-*")) == []
+
+
+async def test_stop_kills_the_print_process_tree(
+    rig: Rig, tmp_path: Path, fake_devin: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_PRINT_MODE", "hang")
+    rig.routine(runner="print")
+    runner = make_print_runner(agents=rig.agents, command=fake_devin)
+    scheduler = rig.new_scheduler(print_runner=runner)
+    rig.clock.advance(minutes=1)
+    await scheduler.tick()
+    record = tmp_path / "record.json"
+    await until(record.exists)
+    await asyncio.wait_for(scheduler.stop(), 3)
+    seen = json.loads(record.read_text())
+    assert await wait_gone(seen["pid"], seen["grandchild"])
+    assert list(rig.agents.agent_dir("ana").glob("routine-*")) == []
