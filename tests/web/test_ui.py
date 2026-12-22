@@ -751,6 +751,119 @@ async def test_a_past_one_shot_is_not_enabled_again(site: Site) -> None:
     assert reply.status == 422 and "já passaram" in reply.text
 
 
+def event_form(kind: str, **fields: str) -> Form:
+    """What the browser sends: the hidden fields of the other kinds come along, empty."""
+    # The queue runner: a fired print run would start the real devin of this machine.
+    blank = {"schedule_expr": "", "after_routine_id": "", "after_status": "any", "runner": "queue"}
+    return ROUTINE | blank | {"schedule_kind": kind, "channel_id": "", "contains": ""} | fields
+
+
+def shown_token(html: str) -> str:
+    found = re.search(r'id="hook-token">([\w-]{40,})<', html)
+    assert found, html
+    return found[1]
+
+
+async def test_the_form_offers_the_event_triggers(site: Site) -> None:
+    site.core.create_agent("Ana")
+    page = (await site.get("/routines")).text
+    for kind, label in (
+        ("webhook", "Webhook local"),
+        ("after", "Depois de outra rotina"),
+        ("channel", "Mensagem em canal"),
+    ):
+        assert f'<option value="{kind}">{label}</option>' in page
+    for name in ("after_routine_id", "after_status", "channel_id", "contains"):
+        assert f'name="{name}"' in page
+    # A hidden field must not block the form: the server says what is missing.
+    assert re.search(r'name="schedule_expr"[^>]* required', page) is None
+    styles = (await site.raw("GET", "/static/app.css")).text
+    for kind in ("webhook", "after", "channel"):
+        assert f'option[value="{kind}"]:checked' in styles
+
+
+@pytest.mark.parametrize("hx", [True, False])
+async def test_a_webhook_routine_shows_its_token_once(site: Site, hx: bool) -> None:
+    site.core.create_agent("Ana")
+    site.core.supervisor.pause("ana")
+    created = await site.post("/routines", event_form("webhook"), hx=hx)
+    assert created.status == 200 and ("<html" in created.text) is not hx
+    (routine,) = site.core.routines.list()
+    token = shown_token(created.text)
+    assert f"{site.origin}/hooks/{routine.id}" in created.text
+    assert "não será mostrado de novo" in created.text
+    assert "X-SantoBot-Hook-Token" in created.text
+    for later in (
+        await site.get("/routines"),
+        await site.post(f"/routines/{routine.id}/disable", hx=True),
+        await site.post(f"/routines/{routine.id}/enable", hx=True),
+    ):
+        assert token not in later.text and 'id="hook-token"' not in later.text
+        assert f"POST /hooks/{routine.id}" in later.text  # the list keeps the address
+        assert "próxima" not in later.text
+    fired = await site.raw("POST", f"/hooks/{routine.id}", {"X-SantoBot-Hook-Token": token}, b"oi")
+    assert fired.status == 202
+    assert token not in (site.core.home / "santobot.db").read_bytes().decode(errors="replace")
+
+
+async def test_after_and_channel_routines_read_in_words(site: Site) -> None:
+    site.core.create_agent("Ana")
+    channel = site.core.messaging.create_channel("obra", ["ana"]).id
+    await site.post("/routines", ROUTINE | {"name": "Primeira", "runner": "queue"})
+    (first,) = site.core.routines.list()
+    page = (await site.get("/routines")).text
+    assert f'<option value="{first.id}">Primeira · Ana</option>' in page
+    assert f'<option value="{channel}">obra</option>' in page
+    for form in (
+        event_form("after", after_routine_id=str(first.id), after_status="failed"),
+        event_form("after", after_status="done"),
+        event_form("channel", channel_id=str(channel), contains=f"a {XSS}"),
+        event_form("channel", channel_id=str(channel)),
+    ):
+        reply = await site.post("/routines", form, hx=True)
+        assert reply.status == 200 and 'id="hook-token"' not in reply.text
+    assert [(r.schedule_kind, r.event_filter) for r in site.core.routines.list()[1:]] == [
+        ("after", "failed"),
+        ("after", "done"),
+        ("channel", f"a {XSS}"),
+        ("channel", ""),
+    ]
+    page = (await site.get("/routines")).text
+    assert "Depois que a rotina “Primeira” falhar" in page
+    assert "Depois que qualquer outra rotina do agente concluir" in page
+    assert f"Mensagem no canal obra com “a {ESCAPED}”" in page and XSS not in page
+    assert "Mensagem no canal obra ·" in page
+    site.core.routines.delete(first.id)
+    assert "Depois que uma rotina excluída falhar" in (await site.get("/routines")).text
+
+
+@pytest.mark.parametrize(
+    ("form", "message"),
+    [
+        (event_form("after", after_routine_id="99"), "outra rotina deste agente"),
+        (event_form("after", after_status="never"), "Filtro de resultado"),
+        (event_form("channel"), "canal de que o agente participa"),
+    ],
+)
+async def test_invalid_event_routines_are_explained(site: Site, form: Form, message: str) -> None:
+    site.core.create_agent("Ana")
+    reply = await site.post("/routines", form, hx=True)
+    assert reply.status == 422 and message in reply.text
+    assert site.core.routines.list() == []
+    kept = form["schedule_kind"]
+    assert f'<option value="{kept}" selected>' in reply.text
+
+
+async def test_a_message_from_the_panel_fires_a_channel_routine(site: Site) -> None:
+    site.core.create_agent("Ana")
+    site.core.supervisor.pause("ana")
+    channel = site.core.messaging.create_channel("obra", ["ana"]).id
+    await site.post("/routines", event_form("channel", channel_id=str(channel)))
+    await site.post(f"/channels/{channel}/messages", {"body": "chegou"})
+    (task,) = site.core.queue.list("ana")
+    assert "chegou" in task.prompt
+
+
 # --- channels ------------------------------------------------------------------------------------
 
 

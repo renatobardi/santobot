@@ -322,6 +322,12 @@ button[data-busy]::after {
 /* Options that only exist for one of the runners of a routine. */
 form:has(option[value="queue"]:checked) .print-only { display: none; }
 
+/* The same for the fields of each kind of trigger. */
+form:has(option[value="webhook"]:checked, option[value="after"]:checked, option[value="channel"]:checked) .time-only,
+form:not(:has(option[value="webhook"]:checked)) .webhook-only,
+form:not(:has(option[value="after"]:checked)) .after-only,
+form:not(:has(option[value="channel"]:checked)) .channel-only { display: none; }
+
 /* --- notices and tags --------------------------------------------------------------------- */
 
 .notice { padding: 0.625rem 0.875rem; background: var(--muted); border-radius: var(--radius-xl); }

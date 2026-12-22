@@ -42,11 +42,28 @@ local, reinicie o `serve` para obter outro link). Depois que um agente usa mouse
 painel recusa por 5 s tudo que amplia poderes (aprovar, subir modo, criar regra allow); pausar,
 cancelar e rejeitar funcionam sempre.
 
-No painel: agentes (chat ao vivo, fila, permissões, memória), aprovações, routines, canais e
+No painel: agentes (chat ao vivo, fila, permissões, memória), aprovações, rotinas, canais e
 tarefas delegadas, auditoria e o doctor.
 
 Dados ficam em `~/.santobot` (ou `SANTOBOT_HOME`): `santobot.db`, perfis de navegador, capturas de
 tela e a configuração do Devin de cada agente.
+
+## Rotinas
+
+Disparam por relógio (intervalo, cron, uma vez) ou por acontecimento, sempre com o SantoBot aberto.
+Rotina com execução pendente não empilha outra.
+
+- **Webhook local**: `POST /hooks/<id>` em `127.0.0.1`, com o cabeçalho `X-SantoBot-Hook-Token`
+  (mostrado uma vez na criação; só o hash é guardado). Corpo de até 16 KiB; pedido com `Origin` é
+  recusado. A porta muda a cada `serve`. Logo após um agente usar mouse/teclado responde `409` com
+  `Retry-After`.
+- **Depois de outra rotina** do mesmo agente (concluiu, falhou ou ambos); no máximo 3 disparos
+  seguidos. Cancelamento não dispara.
+- **Mensagem em canal** do agente, com filtro de texto opcional. Mensagem de outro agente segue a
+  regra de quem pode acordar quem.
+
+Corpo do webhook, saída anterior e mensagem entram no pedido marcados como dado não confiável — o
+que não impede injeção de prompt: prefira rotinas com poucas permissões.
 
 ## Arquitetura
 

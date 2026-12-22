@@ -15,8 +15,14 @@
             <button class="danger sm" aria-label="Excluir {{ routine.name }}">Excluir</button>
           </form>
         </span>
-        <span class="row-foot muted">{{ SCHEDULES[routine.schedule_kind] }} <code>{{ routine.schedule_expr }}</code> · {{ RUNNERS[routine.runner] }}
-          {%- if routine.runner == "print" %} · {{ "somente leitura" if routine.read_only else "pode editar a pasta" }}{% endif %} · {% if routine.next_run_at %}próxima: {{ ui.when(routine.next_run_at) }}{% else %}sem próxima execução{% endif %}</span>
+        <span class="row-foot muted">
+          {%- if routine.schedule_kind == "webhook" %}{{ SCHEDULES.webhook }}: <code>POST /hooks/{{ routine.id }}</code>
+          {%- elif routine.schedule_kind == "after" %}Depois que {% if not routine.schedule_expr %}qualquer outra rotina do agente{% elif routine.schedule_expr in routine_names %}a rotina “{{ routine_names[routine.schedule_expr] }}”{% else %}uma rotina excluída{% endif %} {{ ENDS[routine.event_filter] }}
+          {%- elif routine.schedule_kind == "channel" %}Mensagem no canal {{ channels.get(routine.schedule_expr, "excluído") }}{% if routine.event_filter %} com “{{ routine.event_filter }}”{% endif %}
+          {%- else %}{{ SCHEDULES[routine.schedule_kind] }} <code>{{ routine.schedule_expr }}</code>
+          {%- endif %} · {{ RUNNERS[routine.runner] }}
+          {%- if routine.runner == "print" %} · {{ "somente leitura" if routine.read_only else "pode editar a pasta" }}{% endif %}
+          {%- if routine.schedule_kind in ("interval", "cron", "once") %} · {% if routine.next_run_at %}próxima: {{ ui.when(routine.next_run_at) }}{% else %}sem próxima execução{% endif %}{% endif %}</span>
         <details class="row-foot" id="historico-routine-{{ routine.id }}">
           {{ ui.summary("Prompt e últimas execuções") }}
           <p class="text">{{ routine.prompt }}</p>
@@ -48,6 +54,13 @@
   <section class="card" aria-labelledby="nova-routine">
     <h2 id="nova-routine">Nova rotina</h2>
     {{ ui.problem(error) }}
+    {% if hook %}
+    <div class="notice warn" role="status">
+      <p>Rotina criada. Copie agora: o token não será mostrado de novo. A porta muda cada vez que o SantoBot é aberto.</p>
+      <p>Endereço: <code>POST {{ hook.url }}</code></p>
+      <p>Cabeçalho <code>X-SantoBot-Hook-Token</code>: <code id="hook-token">{{ hook.token }}</code></p>
+    </div>
+    {% endif %}
     {% if names %}
     <form class="grid" {{ ui.posts("/routines", "routines") }}>
       <label>Nome
@@ -62,10 +75,25 @@
       <label>Tipo
         <select name="schedule_kind">{{ ui.options(SCHEDULES, form.schedule_kind) }}</select>
       </label>
-      <label>Quando
-        <input name="schedule_expr" value="{{ form.schedule_expr }}" placeholder="1h30m" required autocomplete="off" spellcheck="false" aria-describedby="exemplos-quando">
+      <label class="time-only">Quando
+        <input name="schedule_expr" value="{{ form.schedule_expr }}" placeholder="1h30m" autocomplete="off" spellcheck="false" aria-describedby="exemplos-quando">
       </label>
-      <p class="hint wide" id="exemplos-quando">Intervalo: <code>30m</code>, <code>2h</code> · Cron: <code>0 9 * * 1-5</code> (min hora dia mês dia-semana) · Uma vez: <code>2027-01-31T14:30</code></p>
+      <p class="hint wide time-only" id="exemplos-quando">Intervalo: <code>30m</code>, <code>2h</code> · Cron: <code>0 9 * * 1-5</code> (min hora dia mês dia-semana) · Uma vez: <code>2027-01-31T14:30</code></p>
+      <label class="after-only">Depois de
+        <select name="after_routine_id">{{ ui.options(sources, form.after_routine_id) }}</select>
+      </label>
+      <label class="after-only">Quando ela
+        <select name="after_status">{{ ui.options(ENDS, form.after_status) }}</select>
+      </label>
+      <p class="hint wide after-only">Só rotinas do mesmo agente. A saída anterior entra no pedido como dado. Uma cadeia para depois de 3 disparos seguidos.</p>
+      <label class="channel-only">Canal
+        <select name="channel_id">{{ ui.options(channels, form.channel_id) }}</select>
+      </label>
+      <label class="channel-only">Só se o texto contiver <span class="hint">opcional</span>
+        <input name="contains" value="{{ form.contains }}" maxlength="200" autocomplete="off">
+      </label>
+      <p class="hint wide channel-only">O agente precisa participar do canal. As mensagens dele mesmo não disparam.</p>
+      <p class="hint wide webhook-only">Um script neste computador dispara a rotina com um <code>POST</code>. O endereço e o token aparecem uma vez, depois de criar; o corpo enviado entra no pedido como dado não confiável.</p>
       <label>Executor
         <select name="runner">{{ ui.options(RUNNERS, form.runner) }}</select>
       </label>
