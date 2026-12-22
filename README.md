@@ -8,7 +8,7 @@ auditado em SQLite, com aprovação humana onde a política pede.
 
 > Estado: primeira implementação completa das fases 0–6 (issues #1–#32). Validado em macOS com o
 > Devin CLI real. Linux passa em tipos e testes no CI, mas **não foi exercitado em máquina real**.
-> **Windows não é suportado**: as proteções de permissão não reconhecem caminhos do Windows
+> **Windows passa em tipos e testes no CI, mas nunca rodou em máquina real com o Devin**
 > ([#43](https://github.com/renatobardi/santobot/issues/43)) — veja [Limitações](#limitações-conhecidas).
 
 ## Instalação
@@ -122,11 +122,11 @@ Só entram dependências MIT/BSD/Apache/PSF (por isso não há `pyautogui`, `htt
 
 Não verificado:
 
-- **Windows não é suportado.** Na primeira execução do CI lá, 32 testes falharam: um comando como
-  `cat C:\...\santobot.db` é liberado sem perguntar, arquivos privados não ficam restritos e há
-  travamentos. Não use no Windows até a
-  [#43](https://github.com/renatobardi/santobot/issues/43) fechar; o CI roda os testes só em Linux
-  e macOS (licenças nos três).
+- **Windows em máquina real.** A suíte passa no CI do Windows, mas o SantoBot nunca rodou lá com o
+  Devin ([#43](https://github.com/renatobardi/santobot/issues/43)). Não se sabe qual shell o Devin
+  usa no Windows; por isso cada comando é lido como POSIX e como cmd/PowerShell, e pergunta-se na
+  dúvida. Arquivos privados (config, prompts) não têm modo restrito: a proteção é a da pasta do
+  perfil do usuário. Não há sandbox.
 - **Linux em máquina real** (inclusive o sandbox fora do macOS): passa no CI, nunca rodou com o
   Devin de verdade.
 - **Eventos reais de mouse/teclado** e a leitura da janela sob o ponteiro no macOS: testados só com
