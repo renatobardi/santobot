@@ -51,6 +51,8 @@ _STATES = (
     "level",
 )
 
+TYPED_BY_PERSON = "password fields are typed by the person, not by the agent"
+
 _CONTAINS = """function (node) {
   for (; node; node = node.parentNode || node.host) if (node === this) return true;
   return false;
@@ -62,8 +64,10 @@ _PREPARE = """function () {
   const field = this instanceof HTMLTextAreaElement
     || (this instanceof HTMLInputElement && types.includes(this.type));
   if (!field && !this.isContentEditable) return 'the element does not take text';
+  if (this.type === 'password') return 'password';
   this.focus();
   if (this.getRootNode().activeElement !== this) return 'the element did not take the focus';
+  if (this.type === 'password') return 'password';  // some pages switch the type on focus
   if (field) this.select(); else this.ownerDocument.getSelection().selectAllChildren(this);
   return '';
 }"""
@@ -348,6 +352,8 @@ class References:
         """Replace the content of a text field or editable element."""
         target, element, _, _ = await self._resolve(ref)
         problem = await self._call(target, element, _PREPARE)
+        if problem == "password":
+            raise RefError(TYPED_BY_PERSON)
         if problem:
             raise RefError(f"cannot type into {ref}: {problem}")
         if text:

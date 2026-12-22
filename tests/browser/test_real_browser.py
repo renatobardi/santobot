@@ -83,6 +83,11 @@ def site() -> Iterator[Site]:
                 "host.attachShadow({mode:'open'}).innerHTML="
                 "'<button onclick=\"this.textContent=1+1\">Shadow</button>'</script>"
             )
+            pages["/login"] = (
+                "<title>Login</title><input id=user aria-label=User>"
+                "<label>Secret <input id=pw type=password value=hunter2></label>"
+                "<input id=sly aria-label=Sly onfocus=\"this.type='password'\">"
+            )
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
                 f"<iframe src='{state.other('/inner?away')}'></iframe>"
@@ -372,3 +377,41 @@ async def test_a_selector_still_reaches_frames_inside_the_scope(
     assert (await session.snapshot(_in_frame(0, "body"))).text.split() == ["typed", "pressed"]
     # A srcdoc frame has no address of its own: it is part of the page that wrote it.
     assert (await session.snapshot(_in_frame(4, "body"))).text == "Inline"
+
+
+# --- password fields are the person's ----------------------------------------------------
+
+_PASSWORD = "password fields are typed by the person, not by the agent"
+
+
+async def _values(session: BrowserSession) -> list[str]:
+    assert session._page is not None
+    return list(
+        await session._page.evaluate("[...document.querySelectorAll('input')].map(i => i.value)")
+    )
+
+
+@pytest.mark.parametrize(
+    "selector",
+    ["#pw", "label:has-text('Secret')", "text=Secret", "#sly"],  # labels lead to the field
+)
+async def test_typing_into_a_password_field_by_selector_is_refused(
+    site: Site, session: BrowserSession, selector: str
+) -> None:
+    await session.goto(site.ok("/login"))
+    with pytest.raises(BrowserError, match=_PASSWORD):
+        await session.type(selector, "guess")
+    assert await _values(session) == ["", "hunter2", ""]
+    await session.type("#user", "ada")  # other fields still take text
+    assert await _values(session) == ["ada", "hunter2", ""]
+
+
+@pytest.mark.parametrize("name", ["Secret", "Sly"])
+async def test_typing_into_a_password_field_by_reference_is_refused(
+    site: Site, session: BrowserSession, name: str
+) -> None:
+    await session.goto(site.ok("/login"))
+    ref = _ref((await session.accessibility_tree()).text, "textbox", name)
+    with pytest.raises(BrowserError, match=_PASSWORD):
+        await session.type_ref(ref, "guess")
+    assert await _values(session) == ["", "hunter2", ""]

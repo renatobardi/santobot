@@ -137,6 +137,7 @@ class FakePage(Emitter):
         self.visited: list[str] = []
         self.filled: list[tuple[str, str]] = []
         self.fail: str | None = None
+        self.password = False  # whether the elements found are password fields
 
     async def _navigate(self, url: str) -> None:
         self.visited.append(url)
@@ -209,6 +210,9 @@ class Element:
         if page.on_click:
             with contextlib.suppress(FakeError):  # a click does not report a failed navigation
                 await page._navigate(page.on_click)
+
+    async def evaluate(self, script: str) -> bool:
+        return self.page.password
 
     async def fill(self, text: str) -> None:
         self.page.filled.append((self.selector, text))
@@ -399,6 +403,14 @@ async def test_snapshot_selector_click_and_type(session: FakeSession) -> None:
     assert (await session.click("button")).url == OK
     await session.type("input", "abc")
     assert session.page.filled == [("input", "abc")]
+
+
+async def test_password_field_is_not_filled(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.page.password = True
+    with pytest.raises(BrowserError, match="typed by the person"):
+        await session.type("input", "abc")
+    assert session.page.filled == []
 
 
 async def test_unknown_reference_asks_for_a_new_snapshot(session: FakeSession) -> None:

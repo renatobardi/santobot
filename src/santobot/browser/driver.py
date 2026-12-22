@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
-from santobot.browser.refs import References, RefError
+from santobot.browser.refs import TYPED_BY_PERSON, References, RefError
 from santobot.paths import ensure_private_dir
 
 _MAX_TEXT = 20_000
@@ -30,6 +30,23 @@ _NAVIGATION_TIMEOUT_MS = 30_000
 _ACTION_TIMEOUT_MS = 10_000
 _HOST = re.compile(r"[a-z0-9._-]+|[0-9a-f]*:[0-9a-f:.]+")
 _T = TypeVar("_T")
+# Whether filling ``element`` would type a password. Playwright's fill follows a label to its
+# field, so the same is done here; some pages also turn a field into a password one on focus.
+_REFUSES_TYPING = """element => {
+  let field = element;
+  if (!field.matches('input, textarea, select') && !field.isContentEditable)
+    field = field.closest('button, [role=button], [role=checkbox], [role=radio]') || field;
+  const own = 'a, input, textarea, button, select, option, optgroup, '
+    + '[role=link], [role=button], [role=checkbox], [role=radio]';
+  if (!field.matches(own) && !field.isContentEditable)
+    field = field.closest('label')?.control || field;
+  const password = node => node?.tagName === 'INPUT' && node.type === 'password';
+  if (password(field)) return true;
+  field.focus();
+  let focused = field.ownerDocument.activeElement;
+  while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
+  return password(field) || password(focused);
+}"""
 
 
 class BrowserUnavailable(Exception):
@@ -174,7 +191,7 @@ class BrowserSession:
     async def type(self, selector: str, text: str) -> PageSnapshot:
         async with self._lock:
             await self._ensure_page()
-            return await self._run(lambda page: self._on_element(page, selector, "fill", text))
+            return await self._run(lambda page: self._fill(page, selector, text))
 
     async def close(self) -> None:
         async with self._lock:
@@ -230,8 +247,19 @@ class BrowserSession:
         await self._blank()
         raise NavigationBlocked(url)
 
+    async def _fill(self, page: Any, selector: str, text: str) -> Any:
+        element = await self._element(page, selector)
+        if await element.evaluate(_REFUSES_TYPING):
+            raise BrowserError(TYPED_BY_PERSON)
+        await element.fill(text)
+        return element
+
     async def _on_element(self, page: Any, selector: str, method: str, *arguments: str) -> Any:
-        """Call ``method`` on the first match of ``selector``, unless a selector led it astray.
+        """Call ``method`` on the first match of ``selector``."""
+        return await getattr(await self._element(page, selector), method)(*arguments)
+
+    async def _element(self, page: Any, selector: str) -> Any:
+        """The first match of ``selector``, unless a selector led it astray.
 
         A selector can step into an iframe. The element is found first and its frames checked,
         and then that same element is used: the selector is not resolved a second time.
@@ -243,7 +271,7 @@ class BrowserSession:
             if not frame.url.startswith("about:") and not self._frame_allowed(frame.url):
                 raise BrowserError("the selector reaches a frame outside the approved sites")
             frame = frame.parent_frame
-        return await getattr(element, method)(*arguments)
+        return element
 
     def _browser_context(self) -> Any:
         assert self._browser is not None
