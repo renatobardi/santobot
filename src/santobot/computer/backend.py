@@ -1,0 +1,66 @@
+"""Platform-neutral input backend contract, key validation and backend selection."""
+
+from __future__ import annotations
+
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Protocol
+
+SPECIAL_KEYS = frozenset(
+    ["enter", "tab", "escape", "backspace", "delete", "space", "up", "down", "left", "right"]
+    + ["home", "end", "pageup", "pagedown"]
+    + [f"f{n}" for n in range(1, 13)]
+)
+MODIFIERS = ("cmd", "ctrl", "alt", "shift")
+BUTTONS = ("left", "right")
+MISSING_EXTRA = "Instale o extra de controle do computador: pip install 'santobot[computer]'."
+
+
+class ComputerUnavailable(Exception):
+    """Computer use cannot work here; the PT-BR message says how to fix it."""
+
+
+@dataclass(frozen=True)
+class AppInfo:
+    name: str
+    bundle_id: str | None
+
+
+class InputBackend(Protocol):
+    def frontmost_app(self) -> AppInfo: ...
+    def accessibility_granted(self) -> bool: ...
+    def screen_size(self) -> tuple[int, int]: ...
+    def click(self, x: int, y: int, *, button: str = "left", double: bool = False) -> None: ...
+    def type_text(self, text: str) -> None: ...
+    def press_key(self, key: str, modifiers: Sequence[str] = ()) -> None: ...
+
+
+def validate_key(key: str, modifiers: Sequence[str] = ()) -> tuple[str, tuple[str, ...]]:
+    """Check a key press; returns it with repeated modifiers removed."""
+    if key not in SPECIAL_KEYS and not (len(key) == 1 and key.isprintable()):
+        raise ValueError(f"unknown key: {key!r}")
+    unknown = [m for m in modifiers if m not in MODIFIERS]
+    if unknown:
+        raise ValueError(f"unknown modifier: {unknown[0]!r}")
+    return key, tuple(dict.fromkeys(modifiers))
+
+
+def validate_button(button: str) -> None:
+    if button not in BUTTONS:
+        raise ValueError(f"unknown mouse button: {button!r}")
+
+
+def load_backend(platform: str = sys.platform) -> InputBackend:
+    # Imported here: each backend imports this module and needs its own optional extra.
+    if platform == "darwin":
+        from santobot.computer.macos import MacBackend
+
+        return MacBackend()
+    if platform == "win32":
+        from santobot.computer.windows import WindowsBackend
+
+        return WindowsBackend()
+    raise ComputerUnavailable(
+        f"O controle do computador não é suportado em {platform!r}; use macOS ou Windows."
+    )

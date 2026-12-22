@@ -1,0 +1,111 @@
+"""WindowsBackend pure functions and fake-native paths."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from santobot.computer import windows
+from santobot.computer.backend import AppInfo, ComputerUnavailable
+
+
+class FakeNative:
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+        self.process: str | None = "notepad.exe"
+
+    def click(self, button: str, coords: tuple[int, int]) -> None:
+        self.calls.append(("click", button, coords))
+
+    def double_click(self, button: str, coords: tuple[int, int]) -> None:
+        self.calls.append(("double_click", button, coords))
+
+    def send_keys(self, keys: str, *, vk_packet: bool) -> None:
+        self.calls.append(("send_keys", keys, vk_packet))
+
+    def foreground_process_name(self) -> str | None:
+        return self.process
+
+    def screen_size(self) -> tuple[int, int]:
+        return (1920, 1080)
+
+
+@pytest.mark.parametrize("char", list("{}+^%~()"))
+def test_escapes_every_special_character(char: str) -> None:
+    assert windows.escape_send_keys(char) == "{" + char + "}"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("", ""),
+        ("abc XYZ 09", "abc{SPACE}XYZ{SPACE}09"),
+        ("a+b=(c%)", "a{+}b={(}c{%}{)}"),
+        ("{ENTER}", "{{}ENTER{}}"),
+        ("^a%{F4}~", "{^}a{%}{{}F4{}}{~}"),
+        ("[x]", "[x]"),
+        ("l1\nl2\r\nl3\tz", "l1{ENTER}l2{ENTER}l3{TAB}z"),
+        ("ação 😀", "ação{SPACE}😀"),
+    ],
+)
+def test_escape_send_keys(text: str, expected: str) -> None:
+    assert windows.escape_send_keys(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("key", "modifiers", "expected"),
+    [
+        ("a", [], "a"),
+        ("+", [], "{+}"),
+        ("enter", [], "{ENTER}"),
+        ("escape", [], "{ESC}"),
+        ("pageup", [], "{PGUP}"),
+        ("pagedown", [], "{PGDN}"),
+        ("space", [], "{SPACE}"),
+        ("f5", [], "{F5}"),
+        ("c", ["ctrl"], "^c"),
+        ("f4", ["alt"], "%{F4}"),
+        ("tab", ["ctrl", "shift"], "^+{TAB}"),
+        ("r", ["cmd"], "{VK_LWIN down}r{VK_LWIN up}"),
+        ("s", ["shift", "cmd"], "{VK_LWIN down}+s{VK_LWIN up}"),
+        ("C", ["ctrl"], "^c"),
+    ],
+)
+def test_send_keys_sequence(key: str, modifiers: list[str], expected: str) -> None:
+    assert windows.send_keys_sequence(key, modifiers) == expected
+
+
+def test_backend_delegates() -> None:
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    backend.click(1, 2)
+    backend.click(3, 4, button="right", double=True)
+    backend.type_text("a b")
+    backend.press_key("v", ["ctrl"])
+    assert native.calls == [
+        ("click", "left", (1, 2)),
+        ("double_click", "right", (3, 4)),
+        ("send_keys", "a{SPACE}b", True),
+        ("send_keys", "^v", False),
+    ]
+    assert backend.screen_size() == (1920, 1080)
+    assert backend.accessibility_granted() is True
+    assert backend.frontmost_app() == AppInfo("notepad.exe", None)
+
+
+def test_unknown_foreground_process() -> None:
+    native = FakeNative()
+    native.process = None
+    with pytest.raises(ComputerUnavailable):
+        windows.WindowsBackend(native).frontmost_app()
+
+
+def test_invalid_input_sends_nothing() -> None:
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    with pytest.raises(ValueError):
+        backend.press_key("nope")
+    with pytest.raises(ValueError):
+        backend.click(1, 1, button="middle")
+    assert native.calls == []

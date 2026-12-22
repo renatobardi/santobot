@@ -1,0 +1,139 @@
+"""Windows input backend: pywinauto for input, Win32 (ctypes) for the foreground process."""
+
+from __future__ import annotations
+
+import ctypes
+import ntpath
+import sys
+from collections.abc import Sequence
+from typing import Any
+
+from santobot.computer.backend import (
+    MISSING_EXTRA,
+    SPECIAL_KEYS,
+    AppInfo,
+    ComputerUnavailable,
+    validate_button,
+    validate_key,
+)
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+# pywinauto ``send_keys`` syntax.
+_LITERALS = {char: "{" + char + "}" for char in "{}+^%~()"}
+_TEXT = str.maketrans({**_LITERALS, " ": "{SPACE}", "\n": "{ENTER}", "\t": "{TAB}"})
+_NAMED = {"escape": "{ESC}", "pageup": "{PGUP}", "pagedown": "{PGDN}"}
+_PREFIXES = {"ctrl": "^", "shift": "+", "alt": "%"}  # "cmd" is the Windows key, held around
+
+
+def escape_send_keys(text: str) -> str:
+    """Make ``send_keys`` type ``text`` literally, including spaces, tabs and newlines."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").translate(_TEXT)
+
+
+def send_keys_sequence(key: str, modifiers: Sequence[str] = ()) -> str:
+    key, names = validate_key(key, modifiers)
+    if key in SPECIAL_KEYS:
+        body = _NAMED.get(key, "{" + key.upper() + "}")
+    else:
+        # With modifiers an upper-case letter would imply shift.
+        body = escape_send_keys(key.lower() if names else key)
+    body = "".join(_PREFIXES[name] for name in names if name != "cmd") + body
+    if "cmd" in names:
+        return "{VK_LWIN down}" + body + "{VK_LWIN up}"
+    return body
+
+
+class WindowsNative:
+    """The real system calls, one method each."""
+
+    def __init__(self) -> None:
+        try:
+            # Importing pywinauto also makes the process DPI aware (physical coordinates).
+            from pywinauto import keyboard, mouse
+        except ImportError as error:
+            raise ComputerUnavailable(MISSING_EXTRA) from error
+        self._keyboard: Any = keyboard
+        self._mouse: Any = mouse
+
+    def click(self, button: str, coords: tuple[int, int]) -> None:
+        self._mouse.click(button=button, coords=coords)
+
+    def double_click(self, button: str, coords: tuple[int, int]) -> None:
+        self._mouse.double_click(button=button, coords=coords)
+
+    def send_keys(self, keys: str, *, vk_packet: bool) -> None:
+        self._keyboard.send_keys(keys, pause=0.01, vk_packet=vk_packet)
+
+    def foreground_process_name(self) -> str | None:
+        if sys.platform != "win32":
+            return None
+        from ctypes import wintypes
+
+        # Private instances, so the signatures set here do not affect other users of the DLLs.
+        user32 = ctypes.WinDLL("user32")
+        kernel32 = ctypes.WinDLL("kernel32")
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        window = user32.GetForegroundWindow()
+        if not window:
+            return None
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+        process = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not process:
+            return None
+        try:
+            path = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(path))
+            if not kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(size)):
+                return None
+            return ntpath.basename(path.value)
+        finally:
+            kernel32.CloseHandle(process)
+
+    def screen_size(self) -> tuple[int, int]:
+        if sys.platform != "win32":
+            raise ComputerUnavailable(MISSING_EXTRA)
+        user32 = ctypes.WinDLL("user32")
+        return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)  # SM_CXSCREEN, SM_CYSCREEN
+
+
+class WindowsBackend:
+    def __init__(self, native: Any = None) -> None:
+        self._native: Any = native if native is not None else WindowsNative()
+
+    def frontmost_app(self) -> AppInfo:
+        name = self._native.foreground_process_name()
+        if not name:
+            raise ComputerUnavailable("Não foi possível identificar o app em primeiro plano.")
+        return AppInfo(str(name), None)
+
+    def accessibility_granted(self) -> bool:
+        return True
+
+    def screen_size(self) -> tuple[int, int]:
+        width, height = self._native.screen_size()
+        return width, height
+
+    def click(self, x: int, y: int, *, button: str = "left", double: bool = False) -> None:
+        validate_button(button)
+        action = self._native.double_click if double else self._native.click
+        action(button, (x, y))
+
+    def type_text(self, text: str) -> None:
+        self._native.send_keys(escape_send_keys(text), vk_packet=True)
+
+    def press_key(self, key: str, modifiers: Sequence[str] = ()) -> None:
+        # Virtual keys, not unicode packets: shortcuts are only recognised this way.
+        self._native.send_keys(send_keys_sequence(key, modifiers), vk_packet=False)
