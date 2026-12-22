@@ -1,0 +1,38 @@
+{% import "_macros.html" as ui %}
+{% set base = "/channels/" ~ channel.id %}
+<div id="canal" class="columns">
+  {% include "_channel_messages.html" %}
+  <div class="stack">
+    <section class="card" aria-labelledby="titulo-membros">
+      <h2 id="titulo-membros">Membros</h2>
+      {% if members %}
+      <ul class="rows compact">
+      {% for member in members %}
+        <li>
+          <a class="row-main" href="/agents/{{ member }}">{{ names[member] }}</a>
+          <form class="row-side" {{ ui.posts(base ~ "/members/" ~ member ~ "/remove", "canal") }}>
+            <button aria-label="Remover {{ names[member] }} do canal">Remover</button>
+          </form>
+        </li>
+      {% endfor %}
+      </ul>
+      {% else %}
+      <p class="empty">Nenhum membro ainda.</p>
+      {% endif %}
+      {% set outside = names | dictsort | rejectattr(0, "in", members) | list %}
+      {% if outside %}
+      <form class="inline" {{ ui.posts(base ~ "/members", "canal") }}>
+        <label class="grow">Agente
+          <select name="agent_id">
+          {% for id, name in outside %}
+            <option value="{{ id }}">{{ name }}</option>
+          {% endfor %}
+          </select>
+        </label>
+        <button>Adicionar</button>
+      </form>
+      {% endif %}
+    </section>
+    {% include "_work_items.html" %}
+  </div>
+</div>

@@ -1,0 +1,31 @@
+{% import "_macros.html" as ui %}
+<section id="fila" class="card" aria-labelledby="titulo-fila" {{ ui.refreshed("/agents/" ~ agent.id, "task.enqueued task.finished task.requeued turn.started queue.paused queue.resumed", agent.id) }}>
+  <div class="head">
+    <h2 id="titulo-fila">Fila</h2>
+    {% if agent.queue_paused %}
+    <span class="tag warn">Pausada</span>
+    <form {{ ui.posts("/agents/" ~ agent.id ~ "/resume", "fila") }}><button>Retomar</button></form>
+    {% else %}
+    <form {{ ui.posts("/agents/" ~ agent.id ~ "/pause", "fila") }}><button>Pausar</button></form>
+    {% endif %}
+  </div>
+  {% if tasks %}
+  <ul class="rows compact">
+  {% for task in tasks %}
+    <li>
+      <span class="row-main clip" title="{{ task.prompt[:500] }}">{{ task.prompt[:200] }}</span>
+      <span class="tag status-{{ task.status }}">{{ STATUS[task.status] }}</span>
+      <span class="row-foot muted">{{ task.source | source }} · {{ ui.when(task.created_at) }}
+        {%- if task.error %} · {{ task.error }}{% endif %}</span>
+      {% if task.status in ("queued", "running") %}
+      <form class="row-side" {{ ui.posts("/tasks/" ~ task.id ~ "/cancel", "fila") }}>
+        <button aria-label="Cancelar a tarefa {{ task.id }}">Cancelar</button>
+      </form>
+      {% endif %}
+    </li>
+  {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty">A fila está vazia.</p>
+  {% endif %}
+</section>

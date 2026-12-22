@@ -1,0 +1,56 @@
+"""The ASGI application: the routes behind the guard, and the error pages."""
+
+from __future__ import annotations
+
+import asyncio
+import mimetypes
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException
+from starlette.responses import Response
+from starlette.staticfiles import StaticFiles
+
+from santobot.core import Core
+from santobot.web import routes_bridge, routes_ui
+from santobot.web.auth import Guard, Keys
+
+_MESSAGES = {404: "Página não encontrada.", 405: "Método não permitido."}
+
+
+def create_app(core: Core, *, keys: Keys, port: int) -> FastAPI:
+    # On Windows the registry may map these to text/plain, which `nosniff` then blocks.
+    mimetypes.add_type("text/javascript", ".js")
+    mimetypes.add_type("text/css", ".css")
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    app.state.core = core
+    app.state.csrf = keys.csrf
+    app.state.closing = asyncio.Event()  # set when the server starts to shut down
+    app.include_router(routes_ui.router)
+    app.include_router(routes_bridge.router)
+    app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"))
+    app.add_exception_handler(HTTPException, _http_error)
+    app.add_exception_handler(RequestValidationError, _invalid_input)
+    app.add_middleware(
+        Guard,
+        keys=keys,
+        port=port,
+        agent_for=core.bridge_tokens.agent_for,
+        unauthorized=routes_ui.unauthorized_page,
+    )
+    return app
+
+
+async def _http_error(request: Request, exc: Exception) -> Response:
+    assert isinstance(exc, HTTPException)
+    if isinstance(exc, routes_ui.NotFound):
+        message = exc.detail
+    else:  # the framework's own, in English
+        message = _MESSAGES.get(exc.status_code, "Não foi possível atender à requisição.")
+    return routes_ui.error_page(request, exc.status_code, message)
+
+
+async def _invalid_input(request: Request, exc: Exception) -> Response:
+    return routes_ui.error_page(request, 422, "Dados inválidos no formulário.")

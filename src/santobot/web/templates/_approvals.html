@@ -1,0 +1,76 @@
+{% import "_macros.html" as ui %}
+<div id="aprovacoes" class="stack" {{ ui.refreshed("/approvals", "approval.requested approval.approved approval.rejected approval.expired") }}>
+  <section class="card" aria-labelledby="titulo-pendentes">
+    <h2 id="titulo-pendentes">Pendentes</h2>
+    {{ ui.problem(error) }}
+    {% for note in notes %}
+    <p class="notice" role="status">{{ note }}</p>
+    {% endfor %}
+    {% if pending %}
+    <form {{ ui.posts("/approvals/decide", "aprovacoes") }}>
+      <table class="approvals">
+        <thead>
+          <tr>
+            <th scope="col"><input type="checkbox" id="selecionar-todas" data-select-all="ids" aria-label="Selecionar todas"></th>
+            <th scope="col">Agente</th><th scope="col">Pedido</th><th scope="col">Motivo</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for approval, shown in pending %}
+          <tr>
+            <td><input type="checkbox" name="ids" value="{{ approval.id }}" id="pedido-{{ approval.id }}" aria-label="Selecionar o pedido {{ approval.id }}"></td>
+            <td><a href="/agents/{{ approval.agent_id }}">{{ names.get(approval.agent_id, approval.agent_id) }}</a><br><span class="muted">{{ ui.when(approval.created_at) }}</span></td>
+            <td>
+              <label for="pedido-{{ approval.id }}" class="text request">{{ shown.title | reveal }}</label>
+              {# The title may be the agent's own words: what would really run goes next to it. #}
+              {% for label, key in [("Comando", "command"), ("Caminho", "path"), ("Endereço", "url"), ("Alvo", "target")] if shown.detail.get(key) %}
+              <p><span class="muted">{{ label }}:</span> <code class="text">{{ shown.detail[key] | string | reveal }}</code></p>
+              {% endfor %}
+              <p><span class="muted">Regra:</span> <code>{{ shown.rule | reveal }}</code></p>
+              {% if approval.redacted %}
+              <p class="notice warn">Conteúdo ocultado pela redação — revise antes de aprovar. Aqui aparece o pedido completo; os registros guardam só a versão ocultada.</p>
+              {% endif %}
+              <details id="detalhe-pedido-{{ approval.id }}">
+                <summary>Detalhes</summary>
+                <pre>{{ shown.detail | pretty | reveal }}</pre>
+              </details>
+            </td>
+            <td>
+              {% if "organização" in approval.reason %}<span class="tag warn">Exigência da organização</span><br>{% endif %}
+              {{ approval.reason }}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      <div class="actions">
+        <button name="decision" value="reject">Rejeitar selecionadas</button>
+        <button name="decision" value="approve" class="primary">Aprovar selecionadas</button>
+      </div>
+    </form>
+    {% else %}
+    <p class="empty">Nada esperando por você.</p>
+    {% endif %}
+  </section>
+
+  <section id="decididas" class="card" aria-labelledby="titulo-decididas">
+    <h2 id="titulo-decididas">Últimas decisões</h2>
+    {% if decided %}
+    <table>
+      <thead><tr><th scope="col">Decisão</th><th scope="col">Agente</th><th scope="col">Pedido</th><th scope="col">Quando</th></tr></thead>
+      <tbody>
+      {% for approval in decided %}
+        <tr>
+          <td><span class="tag decision-{{ approval.status }}">{{ APPROVAL_STATUS[approval.status] }}</span></td>
+          <td>{{ names.get(approval.agent_id, approval.agent_id) }}</td>
+          <td><span class="text">{{ approval.title | reveal }}</span></td>
+          <td class="muted">{{ ui.when(approval.decided_at) }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="empty">Nenhuma decisão ainda.</p>
+    {% endif %}
+  </section>
+</div>

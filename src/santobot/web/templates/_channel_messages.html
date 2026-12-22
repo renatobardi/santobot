@@ -1,0 +1,24 @@
+{% import "_macros.html" as ui %}
+<section id="mural" class="card" aria-labelledby="titulo-mural">
+  <h2 id="titulo-mural">Mensagens</h2>
+  <div class="scroll" tabindex="0" role="log" aria-label="Mensagens do canal">
+    <ol id="mensagens" {{ ui.refreshed("/channels/" ~ channel.id, "tool.returned") }}>
+    {% for message in messages %}
+      <li>
+        <div class="bubble {{ "user" if message.author == "user" else "agent" }}">
+          <p class="meta">{{ "você" if message.author == "user" else names.get(message.author, message.author) }} · {{ ui.when(message.created_at) }}</p>
+          <p class="text">{{ message.body }}</p>
+        </div>
+      </li>
+    {% else %}
+      <li class="empty">Nenhuma mensagem ainda. Publicar aqui não acorda ninguém.</li>
+    {% endfor %}
+    </ol>
+  </div>
+  <form class="composer" {{ ui.posts("/channels/" ~ channel.id ~ "/messages", "mural") }}>
+    {{ ui.problem(message_error) }}
+    <label for="publicar">Publicar no canal</label>
+    <textarea id="publicar" name="body" rows="2" required maxlength="8000" data-submit-on-enter>{{ body }}</textarea>
+    <div class="actions"><span class="hint">Enter envia, Shift+Enter quebra a linha</span><button class="primary">Publicar</button></div>
+  </form>
+</section>

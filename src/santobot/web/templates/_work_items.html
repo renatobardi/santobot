@@ -1,0 +1,71 @@
+{% import "_macros.html" as ui %}
+<section id="tarefas" class="card" aria-labelledby="titulo-tarefas">
+  <h2 id="titulo-tarefas">Tarefas</h2>
+  <div id="lista-tarefas" {{ ui.refreshed("/channels/" ~ channel.id, "work_item.created work_item.delegated work_item.completed") }}>
+  {% if items %}
+  <ul class="rows">
+  {% for item, delegations in items %}
+    <li>
+      <span class="row-main text"><strong>{{ item.title }}</strong></span>
+      <span class="tag status-{{ "done" if item.status == "done" else "queued" }}">{{ "Concluída" if item.status == "done" else "Aberta" }}</span>
+      <span class="row-foot muted">nº {{ item.id }} · dono: <strong>{{ names.get(item.owner_agent_id, item.owner_agent_id) }}</strong> · criada por {{ "você" if item.created_by == "user" else names.get(item.created_by, item.created_by) }} · {{ ui.when(item.created_at) }}</span>
+      {% if item.body %}<p class="row-foot text">{{ item.body }}</p>{% endif %}
+      {% if delegations %}
+      <ul class="row-foot trail">
+      {% for step in delegations %}
+        <li>{{ names.get(step.from_agent, step.from_agent) }} → {{ names.get(step.to_agent, step.to_agent) }}, por {{ "você" if step.delegated_by == "user" else names.get(step.delegated_by, step.delegated_by) }} em {{ ui.when(step.created_at) }}{% if step.note %}: <span class="text">{{ step.note }}</span>{% endif %}</li>
+      {% endfor %}
+      </ul>
+      {% endif %}
+      {% if item.status == "open" %}
+      <details class="row-foot" id="agir-{{ item.id }}">
+        <summary>Delegar ou concluir</summary>
+        {% if members | reject("equalto", item.owner_agent_id) | list %}
+        <form class="inline" {{ ui.posts("/work-items/" ~ item.id ~ "/delegate", "tarefas") }}>
+          <label>Para
+            <select name="to_agent">
+            {% for member in members if member != item.owner_agent_id %}
+              <option value="{{ member }}">{{ names[member] }}</option>
+            {% endfor %}
+            </select>
+          </label>
+          <label class="grow">Nota
+            <input name="note" maxlength="8000" autocomplete="off">
+          </label>
+          <button>Delegar</button>
+        </form>
+        {% endif %}
+        <form {{ ui.posts("/work-items/" ~ item.id ~ "/complete", "tarefas") }}><button>Marcar como concluída</button></form>
+      </details>
+      {% endif %}
+    </li>
+  {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty">Nenhuma tarefa neste canal.</p>
+  {% endif %}
+  </div>
+
+  <h3>Nova tarefa</h3>
+  {{ ui.problem(item_error) }}
+  {% if members %}
+  <form {{ ui.posts("/channels/" ~ channel.id ~ "/work-items", "tarefas") }}>
+    <label>Título
+      <input name="title" value="{{ item_form.title }}" required maxlength="200" autocomplete="off">
+    </label>
+    <label>Descrição <span class="hint">opcional</span>
+      <textarea name="body" rows="2" maxlength="8000">{{ item_form.body }}</textarea>
+    </label>
+    <label>Dono <span class="hint">recebe a tarefa na fila assim que ela for criada</span>
+      <select name="owner">
+      {% for member in members %}
+        <option value="{{ member }}"{% if member == item_form.owner %} selected{% endif %}>{{ names[member] }}</option>
+      {% endfor %}
+      </select>
+    </label>
+    <div class="actions"><button>Criar tarefa</button></div>
+  </form>
+  {% else %}
+  <p class="empty">Adicione um membro para poder criar tarefas.</p>
+  {% endif %}
+</section>
