@@ -57,6 +57,10 @@ _CONTAINS = """function (node) {
   for (; node; node = node.parentNode || node.host) if (node === this) return true;
   return false;
 }"""
+_VISIBLE = """function () {
+  const box = this.getBoundingClientRect();
+  return box.width > 0 && box.height > 0 && getComputedStyle(this).visibility === 'visible';
+}"""
 # Focus and select everything, so that the typed text replaces it.
 _PREPARE = """function () {
   if (this.matches(':disabled') || this.readOnly) return 'the element is disabled or read-only';
@@ -319,6 +323,15 @@ class References:
             },
         )
         return answer["result"].get("value")
+
+    async def visible(self, ref: str) -> bool:
+        target, element, _, _ = await self._resolve(ref)
+        return bool(await self._call(target, element, _VISIBLE))
+
+    async def scroll(self, ref: str, left: int, top: int) -> None:
+        target, element, _, _ = await self._resolve(ref)
+        by = f"{{left: {left:d}, top: {top:d}, behavior: 'instant'}}"
+        await self._call(target, element, f"function () {{ this.scrollBy({by}); }}")
 
     async def click(self, ref: str) -> None:
         """A real mouse click on the middle of the element, if nothing is on top of it."""

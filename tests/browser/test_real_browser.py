@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+import time
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -87,6 +88,18 @@ def site() -> Iterator[Site]:
                 "<title>Login</title><input id=user aria-label=User>"
                 "<label>Secret <input id=pw type=password value=hunter2></label>"
                 "<input id=sly aria-label=Sly onfocus=\"this.type='password'\">"
+            )
+            pages["/actions"] = (
+                "<title>Actions</title><p id=late style=display:none>Ready   now</p>"
+                "<button onclick=\"setTimeout(()=>late.style.display='block',1500)\">Go</button>"
+                "<div id=box role=region aria-label=Box tabindex=0"
+                " style=height:100px;width:200px;overflow:auto>"
+                "<div style=height:2000px;width:2000px>inside</div></div>"
+                "<div style=height:3000px;width:3000px></div>"
+            )
+            pages["/leaves"] = (
+                "<title>Leaves</title><script>setTimeout(()=>"
+                f"location.href='{state.other('/landing')}',1000)</script>"
             )
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
@@ -444,3 +457,85 @@ async def test_history_cannot_return_to_a_site_no_longer_in_scope(
     assert blocked.value.url == site.other("/landing")
     assert len(site.off_scope_hits()) == hits  # never asked for again
     assert (await session.goto(site.ok("/"))).title == "Home"
+
+
+# --- waiting and scrolling --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("what", [{"text": "Ready now"}, {"selector": "#late"}])
+async def test_wait_for_something_that_appears(
+    site: Site, session: BrowserSession, what: dict[str, str]
+) -> None:
+    await session.goto(site.ok("/actions"))
+    assert "Ready" not in (await session.click("button")).text
+    assert "Ready now" in (await session.wait(**what)).text
+
+
+async def test_wait_for_a_reference_and_for_the_load(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/actions"))
+    assert (await session.wait()).title == "Actions"
+    go = _ref((await session.accessibility_tree()).text, "button", "Go")
+    assert (await session.wait(ref=go)).title == "Actions"
+    await session.goto(site.ok("/actions"))
+    with pytest.raises(BrowserError, match="take a new santo_browser_snapshot"):
+        await session.wait(ref=go)
+
+
+@pytest.mark.parametrize("what", [{"text": "never there"}, {"selector": "#late"}])
+async def test_wait_times_out_with_a_clear_error(
+    site: Site, session: BrowserSession, what: dict[str, str]
+) -> None:
+    await session.goto(site.ok("/actions"))
+    started = time.monotonic()
+    with pytest.raises(BrowserError, match="timed out after 1 s waiting for"):
+        await session.wait(**what, timeout_s=1)
+    assert time.monotonic() - started < 5
+    assert (await session.snapshot()).title == "Actions"  # the session is not stuck
+
+
+async def test_wait_reads_nothing_outside_the_scope(site: Site, session: BrowserSession) -> None:
+    session.is_allowed = lambda url: url_host(url) == "127.0.0.1" and "/private" not in url
+    await session.goto(site.ok("/frames"))
+    with pytest.raises(BrowserError, match="frame outside the approved sites"):
+        await session.wait(selector=_in_frame(1, "button"), timeout_s=2)
+    with pytest.raises(BrowserError, match="timed out"):
+        await session.wait(text="TOPSECRET", timeout_s=1)
+
+
+async def test_leaving_the_scope_while_waiting_is_blocked(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/leaves"))
+    with pytest.raises(NavigationBlocked):
+        await session.wait(text="never there", timeout_s=5)
+    assert site.off_scope_hits() == []
+
+
+async def _scrolled(session: BrowserSession, expression: str) -> list[int]:
+    assert session._page is not None
+    return list(await session._page.evaluate(expression))
+
+
+async def test_scroll_the_page_and_an_element(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/actions"))
+    window = "[scrollX, scrollY]"
+    box = "[document.querySelector('#box').scrollLeft, document.querySelector('#box').scrollTop]"
+    await session.scroll("down", 500)
+    await session.scroll("right", 200)
+    assert await _scrolled(session, window) == [200, 500]
+    await session.scroll("up", 100)
+    await session.scroll("left", 50)
+    assert await _scrolled(session, window) == [150, 400]
+    await session.scroll("down", 300, selector="#box")
+    ref = _ref((await session.accessibility_tree()).text, "region", "Box")
+    await session.scroll("right", 70, ref=ref)
+    assert await _scrolled(session, box) == [70, 300]
+    assert await _scrolled(session, window) == [150, 400]
+
+
+async def test_scroll_stays_out_of_frames_outside_the_scope(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/frames"))
+    with pytest.raises(BrowserError, match="frame outside the approved sites"):
+        await session.scroll("down", 10, selector=_in_frame(1, "button"))

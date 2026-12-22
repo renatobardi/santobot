@@ -30,6 +30,8 @@ _NAVIGATION_TIMEOUT_MS = 30_000
 _ACTION_TIMEOUT_MS = 10_000
 _HOST = re.compile(r"[a-z0-9._-]+|[0-9a-f]*:[0-9a-f:.]+")
 _T = TypeVar("_T")
+_POLL_MS = 100
+_DIRECTIONS = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
 # Whether filling ``element`` would type a password. Playwright's fill follows a label to its
 # field, so the same is done here; some pages also turn a field into a password one on focus.
 _REFUSES_TYPING = """element => {
@@ -202,6 +204,45 @@ class BrowserSession:
     async def reload(self) -> PageSnapshot:
         return await self._move(lambda page: page.reload())
 
+    async def wait(
+        self, *, text: str = "", ref: str = "", selector: str = "", timeout_s: float = 10
+    ) -> PageSnapshot:
+        """Wait for a visible text or element, or else for the page to finish loading."""
+
+        async def read(page: Any) -> str:
+            waiting = self._appears(page, text, ref, selector)
+            try:
+                await asyncio.wait_for(waiting, timeout_s)
+            except TimeoutError:
+                await self._check_scope()
+                what = f"the text {text!r}" if text else ref or selector or "the page to load"
+                raise BrowserError(f"timed out after {timeout_s:g} s waiting for {what}") from None
+            return clean_text(await self._on_element(page, "body", "inner_text"))
+
+        async with self._lock:
+            await self._ensure_page()
+            return await self._run(None, read=read)
+
+    async def scroll(
+        self, direction: str, amount: int, *, ref: str = "", selector: str = ""
+    ) -> PageSnapshot:
+        """Scroll the page, or an element, by ``amount`` CSS pixels."""
+        x, y = _DIRECTIONS[direction]
+        by = [x * amount, y * amount]
+
+        async def act(page: Any) -> None:
+            if ref:
+                await _bounded(self._refs.scroll(ref, *by))
+            elif selector:
+                element = await self._element(page, selector)
+                script = "(e, [left, top]) => e.scrollBy({left, top, behavior: 'instant'})"
+                await _bounded(element.evaluate(script, by))
+            else:
+                script = "([left, top]) => window.scrollBy({left, top, behavior: 'instant'})"
+                await _bounded(page.evaluate(script, by))
+
+        return await self._act(act)
+
     async def close(self) -> None:
         async with self._lock:
             await self._shutdown()
@@ -220,9 +261,38 @@ class BrowserSession:
                 await page.wait_for_timeout(self.settle_ms)
                 raise
 
+        return await self._act(act)
+
+    async def _act(self, act: Callable[[Any], Awaitable[object]]) -> PageSnapshot:
         async with self._lock:
             await self._ensure_page()
             return await self._run(act)
+
+    async def _appears(self, page: Any, text: str, ref: str, selector: str) -> None:
+        """Return once what is awaited is there, or a blocked navigation ends the wait."""
+        assert self._browser is not None
+        wanted = " ".join(text.split())
+        if selector:
+            await page.locator(selector).count()  # a malformed selector fails at once
+        while self._blocked is None:
+            try:
+                if ref:
+                    found = await self._refs.visible(ref)
+                elif selector:
+                    found = bool(await page.locator(selector).count()) and bool(
+                        await self._on_element(page, selector, "is_visible")
+                    )
+                elif text:
+                    shown = await self._on_element(page, "body", "inner_text")
+                    found = wanted in " ".join(shown.split())
+                else:
+                    await page.wait_for_load_state("load")
+                    found = True
+            except self._browser.error:
+                found = False  # the page changed under our feet
+            if found:
+                return
+            await page.wait_for_timeout(_POLL_MS)
 
     async def _run(
         self,
@@ -274,7 +344,7 @@ class BrowserSession:
 
     async def _fill(self, page: Any, selector: str, text: str) -> Any:
         element = await self._element(page, selector)
-        if await element.evaluate(_REFUSES_TYPING):
+        if await _bounded(element.evaluate(_REFUSES_TYPING)):
             raise BrowserError(TYPED_BY_PERSON)
         await element.fill(text)
         return element
