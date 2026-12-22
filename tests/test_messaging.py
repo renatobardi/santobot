@@ -278,6 +278,18 @@ def test_create_wakes_only_the_owner(box: Box) -> None:
     assert box.messaging.work_items(channel, status="done") == []
 
 
+def test_the_prompt_never_shows_the_human_by_its_identifier(box: Box) -> None:
+    channel = box.channel()
+    item = box.messaging.create_work_item(channel, title="t", owner="ana", created_by="user")
+    box.messaging.delegate(item.id, to_agent="bob", by="user")
+    box.messaging.delegate(item.id, to_agent="caio", by="bob")
+    created, by_human, by_agent = (task.prompt for task in box.sent)
+    assert "Criada pelo usuário." in created
+    assert "Delegada a você pelo usuário." in by_human
+    assert "Delegada a você por bob." in by_agent
+    assert "user" not in created + by_human
+
+
 @pytest.mark.parametrize(
     ("owner", "created_by", "title"),
     [("duda", "ana", "t"), ("bob", "duda", "t"), ("bob", "ana", "  ")],
