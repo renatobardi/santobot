@@ -524,9 +524,7 @@ class BrowserSession:
         self, page: Any, selector: str, text: str
     ) -> Callable[[], Awaitable[str | None]]:
         element = await self._element(page, selector)
-        held = await _bounded(self._refs.guard_typing(self._cdp, element))
-        await element.fill(text)
-        return held
+        return await _bounded(self._refs.type_element(self._cdp, element, text))
 
     async def _check_picture(self, page: Any, area: dict[str, float]) -> None:
         """Pixels of a frame outside the scope would be read as much as its text."""

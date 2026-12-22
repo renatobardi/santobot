@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 import threading
@@ -171,6 +172,25 @@ def site() -> Iterator[Site]:
             pages["/slivers"] = "<body style=margin:0;display:flex>" + 60 * (
                 f"<iframe src='{state.other('/inner?away')}' "
                 "style=border:0;width:1px;height:100px;flex:none></iframe>"
+            )
+            later = "setTimeout(()=>p.focus(),0)"  # moves the focus after it was checked
+            pages["/steal"] = (
+                "<input id=p type=password>"
+                f"<input id=late aria-label=Late onfocus='{later}'>"
+                "<input id=now aria-label=Now onfocus='p.focus()'>"
+                "<div id=rich contenteditable role=textbox aria-label=Rich"
+                f" onfocus='{later}'></div>"
+                "<div id=sneak contenteditable role=textbox aria-label=Sneak"
+                " onbeforeinput='p.focus()'></div>"
+                "<div id=grab contenteditable role=textbox aria-label=Grab"
+                " onbeforeinput='p.focus();p.select()'></div>"
+            )
+            pages["/kinds"] = (
+                "<input id=d type=date><input id=c type=color><input id=n type=number value=7>"
+                "<input id=m maxlength=3><p id=log></p><script>"
+                "for (const kind of ['input','change']) "
+                "addEventListener(kind, e => log.textContent += kind + ':' + e.target.id + ' ')"
+                "</script>"
             )
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
@@ -970,3 +990,55 @@ async def test_frames_of_any_size_outside_the_scope_stop_the_picture(
     await session.goto(site.ok("/slivers"))  # side by side, they would show a frame's width
     with pytest.raises(BrowserError, match="frame outside the approved sites"):
         await session.screenshot()
+
+
+# --- text goes into the field that was checked, wherever the focus goes ------------------
+
+
+@pytest.mark.parametrize("by", ["selector", "ref", "fill"])
+@pytest.mark.parametrize(
+    ("field", "name"),
+    [("late", "Late"), ("now", "Now"), ("rich", "Rich"), ("sneak", "Sneak"), ("grab", "Grab")],
+)
+async def test_moving_the_focus_does_not_lead_text_into_a_password_field(
+    site: Site, session: BrowserSession, by: str, field: str, name: str
+) -> None:
+    await session.goto(site.ok("/steal"))
+    ref = _ref((await session.accessibility_tree()).text, "textbox", name)
+    attempts = {
+        "selector": lambda: session.type(f"#{field}", "guess"),
+        "ref": lambda: session.type_ref(ref, "guess"),
+        "fill": lambda: session.fill([{"selector": f"#{field}", "text": "guess"}]),
+    }
+    with contextlib.suppress(BrowserError):  # refusing is as good as writing it in place
+        await attempts[by]()
+    assert session._page is not None
+    assert await session._page.locator("#p").input_value() == ""
+
+
+@pytest.mark.parametrize("by", ["selector", "ref"])
+async def test_a_field_that_only_moves_the_focus_later_gets_its_text(
+    site: Site, session: BrowserSession, by: str
+) -> None:
+    await session.goto(site.ok("/steal"))
+    if by == "selector":
+        await session.type("#late", "mine")
+    else:
+        ref = _ref((await session.accessibility_tree()).text, "textbox", "Late")
+        await session.type_ref(ref, "mine")
+    assert session._page is not None
+    assert await session._page.locator("#late").input_value() == "mine"
+
+
+async def test_typing_fills_other_kinds_of_field_and_fires_their_events(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/kinds"))
+    await session.type("#d", "2030-01-31")
+    await session.type("#c", "#ff0000")
+    await session.type("#m", "abcdef")
+    with pytest.raises(BrowserError, match="does not take that value"):
+        await session.type("#n", "seven")
+    assert await _values(session) == ["2030-01-31", "#ff0000", "7", "abc"]
+    log = (await session.snapshot("#log")).text.split()
+    assert log == ["input:d", "change:d", "input:c", "change:c", "input:m", "change:m"]

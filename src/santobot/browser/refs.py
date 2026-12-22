@@ -56,8 +56,7 @@ TYPED_BY_PERSON = "password fields are typed by the person, not by the agent"
 OUTSIDE = "a frame outside the approved sites"
 _FRAME_OWNERS = frozenset(("IFRAME", "FRAME", "OBJECT", "EMBED"))
 
-# Whether filling ``this`` would type a password. Playwright's fill follows a label to its field,
-# so the same is done here; some pages also turn a field into a password one on focus.
+# Playwright's fill follows a label to its field, and so does typing by selector here.
 _FIELD_OF = """const fieldOf = element => {
   let field = element;
   if (!field.matches('input, textarea, select') && !field.isContentEditable)
@@ -69,15 +68,6 @@ _FIELD_OF = """const fieldOf = element => {
   return field;
 };"""
 _FIELD = "function () {" + _FIELD_OF + " return fieldOf(this); }"
-_REFUSES_TYPING = """function () {
-  const password = node => node?.tagName === 'INPUT' && node.type === 'password';
-  if (password(this)) return true;
-  this.focus();
-  let focused = this.ownerDocument.activeElement;
-  while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
-  return password(this) || password(focused);
-}"""
-
 _CONTAINS = """function (node) {
   for (; node; node = node.parentNode || node.host) if (node === this) return true;
   return false;
@@ -106,10 +96,12 @@ _SELECT = """function (wanted, byLabel) {
   this.dispatchEvent(new Event('change', {bubbles: true}));
   return '';
 }"""
-# Focus and select everything, so that the typed text replaces it.
-_PREPARE = """function () {
+# Writes into ``this``, never into whatever has the focus: the whole check and the write run in
+# one go, and a page that moves the focus later moves it away from nothing.
+_WRITE = """function (text) {
   if (this.matches(':disabled') || this.readOnly) return 'the element is disabled or read-only';
-  const types = ['text', 'search', 'email', 'url', 'tel', 'password', 'number'];
+  const types = ['text', 'search', 'email', 'url', 'tel', 'password', 'number',
+    'date', 'time', 'datetime-local', 'month', 'week', 'color', 'range'];
   const field = this instanceof HTMLTextAreaElement
     || (this instanceof HTMLInputElement && types.includes(this.type));
   if (!field && !this.isContentEditable) return 'the element does not take text';
@@ -117,7 +109,21 @@ _PREPARE = """function () {
   this.focus();
   if (this.getRootNode().activeElement !== this) return 'the element did not take the focus';
   if (this.type === 'password') return 'password';  // some pages switch the type on focus
-  if (field) this.select(); else this.ownerDocument.getSelection().selectAllChildren(this);
+  if (!field) {  // editing hosts have no value: a real edit, which their editors understand
+    this.ownerDocument.getSelection().selectAllChildren(this);
+    this.ownerDocument.execCommand(text ? 'insertText' : 'delete', false, text);
+    return '';
+  } else {
+    const before = this.value;
+    this.value = this.maxLength >= 0 ? text.slice(0, this.maxLength) : text;
+    if (text && this.value === '') {
+      this.value = before;
+      return 'the element does not take that value';
+    }
+  }
+  this.dispatchEvent(new InputEvent('input', {bubbles: true, composed: true,
+    inputType: text ? 'insertReplacementText' : 'deleteContentBackward', data: text || null}));
+  this.dispatchEvent(new Event('change', {bubbles: true}));
   return '';
 }"""
 
@@ -548,19 +554,15 @@ class References:
         node = (await cdp.send("DOM.describeNode", {"objectId": found}))["node"]
         return _Target(cdp, frame, info["loaderId"], node["backendNodeId"], "", ""), found
 
-    async def guard_typing(self, cdp: Any, element: Any) -> Callable[[], Awaitable[str | None]]:
-        """Refuse a Playwright element whose filling would type a password.
-
-        Returns how to read what its field holds afterwards, as ``type`` does.
-        """
+    async def type_element(
+        self, cdp: Any, element: Any, text: str
+    ) -> Callable[[], Awaitable[str | None]]:
+        """Type by a Playwright element, as ``type`` does by reference."""
         target, found = await self._adopt(cdp, element)
         answer = await cdp.send(
             "Runtime.callFunctionOn", {"objectId": found, "functionDeclaration": _FIELD}
         )
-        field = str(answer["result"]["objectId"])
-        if await self._call(target, field, _REFUSES_TYPING):
-            raise RefError(TYPED_BY_PERSON)
-        return self._reader(target, field)
+        return await self._write(target, str(answer["result"]["objectId"]), text, "the element")
 
     def _reader(self, target: _Target, element: str) -> Callable[[], Awaitable[str | None]]:
         async def held() -> str | None:
@@ -622,22 +624,14 @@ class References:
         Returns how to read what it holds afterwards: ``None`` for a password field.
         """
         target, element, _, _ = await self._resolve(ref)
-        problem = await self._call(target, element, _PREPARE)
+        return await self._write(target, element, text, ref)
+
+    async def _write(
+        self, target: _Target, element: str, text: str, name: str
+    ) -> Callable[[], Awaitable[str | None]]:
+        problem = await self._call(target, element, _WRITE, values=(text,))
         if problem == "password":
             raise RefError(TYPED_BY_PERSON)
         if problem:
-            raise RefError(f"cannot type into {ref}: {problem}")
-        if text:
-            await target.cdp.send("Input.insertText", {"text": text})
-        else:
-            for kind in ("keyDown", "keyUp"):  # inserting nothing would keep the old content
-                await target.cdp.send(
-                    "Input.dispatchKeyEvent",
-                    {"type": kind, "key": "Delete", "code": "Delete", "windowsVirtualKeyCode": 46},
-                )
-
-        async def held() -> str | None:
-            value = await self._call(target, element, _HELD)
-            return None if value is None else str(value)
-
-        return held
+            raise RefError(f"cannot type into {name}: {problem}")
+        return self._reader(target, element)

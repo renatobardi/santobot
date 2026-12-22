@@ -212,9 +212,6 @@ class Element:
             with contextlib.suppress(FakeError):  # a click does not report a failed navigation
                 await page._navigate(page.on_click)
 
-    async def fill(self, text: str) -> None:
-        self.page.filled.append((self.selector, text))
-
     async def inner_text(self) -> str:
         return self.page.text if self.selector == "body" else f"inside {self.selector}"
 
@@ -272,11 +269,12 @@ class FakeSession(BrowserSession):
         super().__init__(profile_dir, channel="chrome", headless=True, is_allowed=_allowed)
         self.contexts: list[FakeContext] = []
         self.stopped = 0
-        self._refs.guard_typing = self._guard_typing  # type: ignore[method-assign]
+        self._refs.type_element = self._type_element  # type: ignore[method-assign]
 
-    async def _guard_typing(self, cdp: object, element: Element) -> None:
+    async def _type_element(self, cdp: object, element: Element, text: str) -> None:
         if element.page.password:
             raise RefError("password fields are typed by the person, not by the agent")
+        element.page.filled.append((element.selector, text))
 
     async def _launch(self) -> Launched:
         context = FakeContext()
