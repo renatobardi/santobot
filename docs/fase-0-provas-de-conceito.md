@@ -105,3 +105,22 @@ travados — o `doctor` mostra os modos realmente oferecidos pelo `acp`).
   preciso `--respect-workspace-trust false`.
 - As opções `allow_always*` de um `request_permission` fazem o Devin gravar
   regra por conta própria. O SantoBot só responde `allow_once`/`reject_once`.
+- Pedido de permissão para ferramenta MCP chega com
+  `permissionRule = mcp__santobot__<ferramenta>` e título
+  `Calling <ferramenta> from santobot`, sem os argumentos da chamada.
+
+## Verificação ponta a ponta (app real + Devin 3000.17.27, macOS)
+
+Rodada pela fiação real do app (`build_core` + servidor web em `127.0.0.1`),
+com agentes em modo `ask` e um humano simulado aprovando os pedidos:
+
+| Cenário | Resultado |
+|---------|-----------|
+| Conversa via ACP | tarefa `done`, resposta gravada, eventos no audit |
+| Ferramenta própria via bridge MCP (`santo_memory_remember`) | Devin pediu aprovação, o app aprovou, memória gravada no SQLite |
+| Mensagem entre agentes (`santo_send_message` ana → bia) | bia foi acordada (`source = agent:ana`), respondeu, resposta entregue a ana |
+| Routine Print (`devin -p`) | disparada pelo scheduler, `routine_runs` = `done`, `routine.fired`/`routine.finished` no audit |
+
+Não exercitado ao vivo: navegador e tela dirigidos pelo Devin, modo
+`full_sandbox` dentro do app (só a prova isolada do `doctor --live`), e
+qualquer coisa em Windows/Linux.
