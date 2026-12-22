@@ -21,6 +21,7 @@ import tempfile
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, tzinfo
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +43,11 @@ _AGENT_DELETED = "interrompida: agente excluído"
 _MIN_INTERVAL_S = 60
 # Browser and App rules are SantoBot's own: Devin does not know them.
 # Triggered by something that happens, so they never have a next run.
-EVENT_KINDS = frozenset({"webhook"})
+EVENT_KINDS = frozenset({"webhook", "after"})
+# How many times in a row routines may fire "after" one another: the next one is refused.
+MAX_CHAIN = 3
+# How much of the previous routine's output goes into the next one's prompt.
+_MAX_CONTEXT = 4000
 # Compared when there is no token to compare with, so that every refusal does the same work.
 _NO_TOKEN = "0" * 64
 _DEVIN_KINDS = frozenset(
@@ -129,9 +134,12 @@ class RoutineStore:
         runner: str = "queue",
         read_only: bool | None = None,
         timeout_s: int = 600,
+        event_filter: str = "",
     ) -> Routine:
         if schedule_kind == "webhook":
             schedule_expr = ""
+        elif schedule_kind == "after":
+            self._check_after(agent_id, schedule_expr, event_filter)
         else:
             validate(schedule_kind, schedule_expr)
         too_short = schedule_kind == "interval" and (
@@ -155,8 +163,8 @@ class RoutineStore:
         token = secrets.token_urlsafe(32) if schedule_kind == "webhook" else None
         routine_id = self._db.execute(
             "INSERT INTO routines(agent_id, name, prompt, schedule_kind, schedule_expr, runner, "
-            "read_only, timeout_s, next_run_at, created_at, token_hash) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "read_only, timeout_s, next_run_at, created_at, token_hash, event_filter) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 agent_id,
                 name.strip(),
@@ -169,6 +177,7 @@ class RoutineStore:
                 next_run_at,
                 to_iso(self._now()),
                 token and _hash(token),
+                event_filter if schedule_kind in EVENT_KINDS else "",
             ),
         ).lastrowid
         assert routine_id is not None  # an INSERT always sets it
@@ -183,6 +192,16 @@ class RoutineStore:
         expected = _NO_TOKEN if row is None else row["token_hash"]
         matches = hmac.compare_digest(_hash(token), expected)
         return _routine(row) if matches and row is not None else None
+
+    def followers(self, source: Routine, result: str) -> builtins.list[Routine]:
+        """Enabled routines to fire when ``source`` ends in ``result`` ("done" or "failed")."""
+        rows = self._db.query(
+            "SELECT * FROM routines WHERE enabled = 1 AND schedule_kind = 'after' "
+            "AND agent_id = ? AND id <> ? AND schedule_expr IN ('', ?) "
+            "AND event_filter IN ('any', ?) ORDER BY id",
+            (source.agent_id, source.id, str(source.id), result),
+        )
+        return [_routine(row) for row in rows]
 
     def get(self, routine_id: int) -> Routine:
         row = self._db.query_opt("SELECT * FROM routines WHERE id = ?", (routine_id,))
@@ -251,14 +270,20 @@ class RoutineStore:
         )
         return [RoutineRun(**dict(row)) for row in rows]
 
-    def add_run(self, routine_id: int, status: str, *, task_id: int | None = None) -> int:
+    def run(self, run_id: int) -> RoutineRun | None:
+        row = self._db.query_opt("SELECT * FROM routine_runs WHERE id = ?", (run_id,))
+        return None if row is None else RoutineRun(**dict(row))
+
+    def add_run(
+        self, routine_id: int, status: str, *, task_id: int | None = None, chain: int = 0
+    ) -> int:
         """`running` and `queued` runs stay open; any other status is already final."""
         now = to_iso(self._now())
         finished_at = None if status in ("running", "queued") else now
         run_id = self._db.execute(
-            "INSERT INTO routine_runs(routine_id, status, task_id, started_at, finished_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (routine_id, status, task_id, now, finished_at),
+            "INSERT INTO routine_runs(routine_id, status, task_id, started_at, finished_at, "
+            "chain) VALUES (?, ?, ?, ?, ?, ?)",
+            (routine_id, status, task_id, now, finished_at, chain),
         ).lastrowid
         assert run_id is not None  # an INSERT always sets it
         return run_id
@@ -295,6 +320,13 @@ class RoutineStore:
             "WHERE r.status = 'running' "
             "OR (r.status = 'queued' AND t.status IN ('done', 'failed', 'cancelled'))"
         )
+
+    def _check_after(self, agent_id: str, source: str, result: str) -> None:
+        if result not in ("done", "failed", "any"):
+            raise ScheduleError(f"Filtro de resultado desconhecido: {result[:40]!r}.")
+        # Empty: any other routine of the agent. A new routine cannot name itself: no id yet.
+        if source and not any(str(r.id) == source for r in self.list(agent_id)):
+            raise ScheduleError("Escolha outra rotina deste agente para disparar depois dela.")
 
     def _first_run(self, kind: str, expr: str) -> str | None:
         if kind in EVENT_KINDS:
@@ -408,19 +440,43 @@ class Scheduler:
             run_id, routine_id = found
             routine = self._store.get(routine_id)
             self._close_queued(routine, run_id, task.status, task.result, task.error)
+            if task.status != "cancelled":  # stopping an agent must not give it more work
+                self._follow(routine, run_id)
 
-    def _fire_on_event(self, routine: Routine, origin: str, context: str) -> bool:
+    def _follow(self, source: Routine, run_id: int) -> None:
+        """Fire what waits for the end of this run."""
+        run = self._store.run(run_id)
+        if run is None or self._stopping.is_set():
+            return
+        done = run.status == "done"
+        ended = "concluiu" if done else "falhou"
+        context = _untrusted(
+            f"com a saída da rotina nº {source.id}, que {ended}",
+            (run.output or "")[:_MAX_CONTEXT],
+        )
+        for routine in self._store.followers(source, "done" if done else "failed"):
+            if run.chain >= MAX_CHAIN:
+                reason = f"limite de {MAX_CHAIN} disparos seguidos entre rotinas atingido"
+                self._record("routine.chain_limit", routine, {"after": source.id, "reason": reason})
+                continue
+            self._fire_on_event(routine, f"after routine {source.id}", context, run.chain + 1)
+
+    def _fire_on_event(self, routine: Routine, origin: str, context: str, chain: int = 0) -> bool:
         """``context`` is what happened, appended to the prompt; a failure is recorded."""
         try:
-            return self._fire(routine, {"origin": origin}, context)
+            return self._fire(routine, {"origin": origin}, context, chain)
         except Exception as exc:
             _log.exception("routine %s failed to fire", routine.id)
-            run_id = self._store.add_run(routine.id, "running")
+            run_id = self._store.add_run(routine.id, "running", chain=chain)
             self._close(routine, run_id, "failed", error=str(exc))
             return True
 
     def _fire(
-        self, routine: Routine, cause: dict[str, Any] | None = None, context: str = ""
+        self,
+        routine: Routine,
+        cause: dict[str, Any] | None = None,
+        context: str = "",
+        chain: int = 0,
     ) -> bool:
         """False when nothing new was started."""
         agent = self._agents.find(routine.agent_id)
@@ -438,15 +494,20 @@ class Scheduler:
             routine = replace(routine, prompt=f"{routine.prompt}\n\n{context}")
         if routine.runner == "queue":
             queued = self._enqueue(agent.id, routine.prompt, source=f"routine:{routine.id}")
-            self._store.add_run(routine.id, "queued", task_id=queued.id)
+            self._store.add_run(routine.id, "queued", task_id=queued.id, chain=chain)
             self._record("routine.fired", routine, cause, task_id=queued.id)
             return True
-        run_id = self._store.add_run(routine.id, "running")
+        run_id = self._store.add_run(routine.id, "running", chain=chain)
         self._record("routine.fired", routine, cause)
         task = asyncio.create_task(self._run_print(routine, agent, run_id))
         self._prints[routine.id] = (task, routine, run_id)
-        task.add_done_callback(lambda _: self._prints.pop(routine.id, None))
+        task.add_done_callback(partial(self._print_ended, routine, run_id))
         return True
+
+    def _print_ended(self, routine: Routine, run_id: int, task: asyncio.Task[None]) -> None:
+        self._prints.pop(routine.id, None)  # first, so that a follower finds it free
+        if not task.cancelled():
+            self._follow(routine, run_id)
 
     async def _run_print(self, routine: Routine, agent: Agent, run_id: int) -> None:
         try:
