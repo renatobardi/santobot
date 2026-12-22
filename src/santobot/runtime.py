@@ -677,6 +677,8 @@ class AgentRuntime:
     def _resolve(self, path: str) -> Path:
         # Absolute paths ignore the workspace they are joined to.
         workspace = self._deps.agents.get(self._id).workspace
+        if "\x00" in path:  # Windows resolves it without complaint
+            raise FsDenied("invalid path")
         try:
             return (workspace / os.path.expanduser(path)).resolve()
         except (OSError, RuntimeError, ValueError) as exc:
