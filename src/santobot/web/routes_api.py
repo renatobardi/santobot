@@ -18,6 +18,7 @@ from santobot.agents import Agent
 from santobot.core import Core
 from santobot.routines import Routine
 from santobot.taskqueue import Task
+from santobot.web.routes_ui import NotFound
 
 router = APIRouter(prefix="/api/v1")
 
@@ -63,7 +64,7 @@ async def get_task(request: Request, task_id: str) -> Response:
     try:
         task = core.queue.get(_number(task_id))
     except LookupError as exc:
-        raise HTTPException(404, "Este pedido não existe.") from exc
+        raise NotFound("Este pedido não existe.") from exc
     return _json(core, _task(core, task))
 
 
@@ -80,7 +81,7 @@ async def run_routine(request: Request, routine_id: str) -> Response:
     try:
         fired = core.scheduler.fire_by_hand(_number(routine_id))
     except LookupError as exc:
-        raise HTTPException(404, "Esta rotina não existe.") from exc
+        raise NotFound("Esta rotina não existe.") from exc
     if not fired:
         raise HTTPException(
             409, "A rotina não foi disparada: está desativada, em execução ou o agente pausado."
@@ -106,7 +107,7 @@ def _agent(core: Core, name: str) -> Agent:
     """By id or by name."""
     agent = core.agents.find(name) or next((a for a in core.agents.list() if a.name == name), None)
     if agent is None:
-        raise HTTPException(404, "Este agente não existe.")
+        raise NotFound("Este agente não existe.")
     return agent
 
 

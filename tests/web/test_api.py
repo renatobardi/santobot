@@ -381,3 +381,13 @@ async def test_a_missing_credential_does_not_block_the_stop(tmp_path: Path) -> N
     task, _ = await start(home, provider_factory=FakeDevin().factory)
     (home / "cli.json").unlink()
     await stop(task)
+
+
+async def test_a_missing_thing_is_named(site: Site, ana: None) -> None:
+    for method, path, said in (
+        ("GET", "/tasks/99", "Este pedido não existe."),
+        ("GET", "/routines?agent=nobody", "Este agente não existe."),
+        ("POST", "/routines/99/run", "Esta rotina não existe."),
+    ):
+        reply = await site.raw(method, f"/api/v1{path}", BEARER)
+        assert (reply.status, reply.text) == (404, said), path
