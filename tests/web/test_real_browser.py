@@ -196,3 +196,58 @@ async def test_a_refused_send_gives_the_button_back(site: Site, context: Any) ->
     await page.fill("input[name=name]", "Bia")
     await page.click("button:text('Criar agente')")
     await page.wait_for_selector("a.row-main:has-text('Bia')")
+
+
+async def test_the_routine_form_follows_its_trigger(site: Site, context: Any) -> None:
+    """Which fields show is pure CSS, and the token must survive the list refreshing."""
+
+    async def never(provider: FakeProvider, prompt: str) -> None:
+        await asyncio.Event().wait()
+
+    site.core.create_agent("Ana")
+    site.devin.script = never  # the fired task stays pending
+    page, errors = await launch(site, context)
+    await page.click("nav >> text=Rotinas")
+    await page.wait_for_selector("h1:text('Rotinas')")
+
+    fields = {
+        "interval": "input[name=schedule_expr]",
+        "after": "select[name=after_routine_id]",
+        "channel": "input[name=contains]",
+    }
+    for kind in ("webhook", "after", "channel", "interval"):
+        await page.select_option("select[name=schedule_kind]", kind)
+        for owner, selector in fields.items():
+            assert await page.is_visible(selector) is (owner == kind), (kind, owner)
+
+    # An event never drives edits: with such a trigger the box cannot be unticked.
+    await page.select_option("select[name=runner]", "print")
+    box = "input[name=read_only]"
+    for kind in ("webhook", "after", "channel"):
+        await page.select_option("select[name=schedule_kind]", kind)
+        assert not await page.is_visible(box), kind
+        assert await page.is_visible("text=sempre somente leitura"), kind
+    await page.select_option("select[name=schedule_kind]", "interval")
+    assert await page.is_visible(box)
+    assert not await page.is_visible("text=sempre somente leitura")
+    await page.uncheck(box)
+    await page.select_option("select[name=schedule_kind]", "webhook")
+    assert await page.is_visible(box)  # unticked before: still there to be ticked
+    await page.check(box)
+    await page.select_option("select[name=runner]", "queue")
+
+    await page.fill("input[name=name]", "gancho")
+    await page.fill("textarea[name=prompt]", "olhe")
+    await page.select_option("select[name=schedule_kind]", "webhook")
+    await page.click("button:text('Criar rotina')")
+    token = await page.inner_text("#hook-token")
+    (routine,) = site.core.routines.list()
+    path = f"/hooks/{routine.id}"
+    fired = await site.raw("POST", path, {"X-SantoBot-Hook-Token": token}, b"oi")
+    assert fired.status == 202
+    # The firing refreshes the list through the event stream; the notice stays.
+    await page.wait_for_selector("#lista-routines >> text=Prompt e últimas execuções")
+    await page.click("#lista-routines summary")
+    await page.wait_for_selector("#lista-routines td >> text=Na fila")
+    assert await page.inner_text("#hook-token") == token
+    assert errors == []
