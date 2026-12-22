@@ -158,18 +158,8 @@ class FakePage(Emitter):
             raise FakeError(self.fail)
         await self._navigate(url)
 
-    async def click(self, selector: str) -> None:
-        if self.fail:
-            raise FakeError(self.fail)
-        if self.on_click:
-            with contextlib.suppress(FakeError):  # a click does not report a failed navigation
-                await self._navigate(self.on_click)
-
-    async def fill(self, selector: str, text: str) -> None:
-        self.filled.append((selector, text))
-
-    async def inner_text(self, selector: str) -> str:
-        return self.text if selector == "body" else f"inside {selector}"
+    def locator(self, selector: str) -> Element:
+        return Element(self, selector)
 
     async def title(self) -> str:
         return "Title"
@@ -196,6 +186,35 @@ class FakePage(Emitter):
 class Frame:
     def __init__(self, page: FakePage) -> None:
         self.page = page
+
+
+class Element:
+    """A locator and the element it finds, always in the main frame."""
+
+    def __init__(self, page: FakePage, selector: str) -> None:
+        self.page = page
+        self.selector = selector
+        self.first = self
+
+    async def element_handle(self) -> Element:
+        return self
+
+    async def owner_frame(self) -> Frame:
+        return self.page.main_frame
+
+    async def click(self) -> None:
+        page = self.page
+        if page.fail:
+            raise FakeError(page.fail)
+        if page.on_click:
+            with contextlib.suppress(FakeError):  # a click does not report a failed navigation
+                await page._navigate(page.on_click)
+
+    async def fill(self, text: str) -> None:
+        self.page.filled.append((self.selector, text))
+
+    async def inner_text(self) -> str:
+        return self.page.text if self.selector == "body" else f"inside {self.selector}"
 
 
 class FakeContext(Emitter):
