@@ -1,0 +1,1 @@
+"""Permission model of SantoBot."""
