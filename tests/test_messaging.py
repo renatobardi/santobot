@@ -926,6 +926,13 @@ def test_tool_names_schemas_and_read_only(box: Box) -> None:
         assert tool.input_schema["additionalProperties"] is False
 
 
+def test_channel_post_does_not_promise_that_nothing_will_run(box: Box) -> None:
+    """A person may rely on the description when approving the call."""
+    [post] = [tool for tool in box.tools.list() if tool.name == "santo_channel_post"]
+    assert "wakes no one" not in post.description
+    assert "may fire a routine" in post.description
+
+
 async def test_list_agents_omits_the_caller(box: Box) -> None:
     lines = (await box.call("ana", "santo_list_agents")).splitlines()
     assert lines[0] == "bob — bob"

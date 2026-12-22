@@ -821,7 +821,8 @@ def register_messaging_tools(
     )
     add(
         "santo_channel_post",
-        "Post a message on a shared channel you belong to. It wakes no one.",
+        "Post a message on a shared channel you belong to. It queues no turn by itself, but it "
+        "may fire a routine of another member that listens to the channel.",
         _schema({"channel": _NAME, "message": _TEXT}, "channel", "message"),
         channel_post,
     )

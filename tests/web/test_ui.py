@@ -1050,3 +1050,10 @@ async def test_an_event_print_routine_is_always_read_only(site: Site) -> None:
     assert site.core.routines.list() == []
     assert (await site.post("/routines", form | {"read_only": "on"}, hx=True)).status == 200
     assert site.core.routines.list()[0].read_only
+
+
+async def test_the_empty_channel_does_not_promise_that_nothing_will_run(site: Site) -> None:
+    channel = site.core.messaging.create_channel("obra").id
+    page = (await site.get(f"/channels/{channel}")).text
+    assert "não acorda ninguém" not in page
+    assert "pode disparar rotinas" in page
