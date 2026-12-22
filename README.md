@@ -91,6 +91,11 @@ shell, para que os deny e a proteção de `~/.santobot` valham de verdade; quem 
 permissões, sem interromper você quando nada proíbe. Apertar permissões (novo deny/ask, tirar
 allow, baixar o modo) cancela o turno em andamento.
 
+**Aprovar sempre**: num pedido pendente, além de aprovar, dá para criar na hora a regra `allow`
+mais estreita que o cobre (`Exec(git status)`, `Browser(domain:…)`, o caminho exato), editável antes
+de confirmar. Só é oferecido quando uma regra resolveria: não aparece se quem pede é a organização,
+uma regra `ask`/`deny`, a proteção de `~/.santobot` ou se a regra conteria um segredo.
+
 Entre agentes: um agente só acorda outro que não tenha mais poder que ele — modo igual ou menor,
 as mesmas regras deny/ask, nada liberado sobre uma pasta de projeto que o remetente não alcança.
 `full_sandbox` só acorda `full_sandbox`. Mensagens enviadas por você no painel não têm essa trava.

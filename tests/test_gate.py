@@ -259,3 +259,19 @@ async def test_tools_that_ask_by_themselves_are_not_asked_twice(world: World) ->
     for tool in ("santo_browser_open", "santo_screen_click"):
         await (await call(world, f"mcp__santobot__{tool}"))
     assert world.approvals.recent() == []
+
+
+async def test_a_request_can_become_a_rule_unless_something_else_asks(world: World) -> None:
+    task = await start(world)
+    [approval] = world.approvals.pending()
+    assert world.approvals.standing_rule(approval.id) == "Browser(domain:www.example.com)"
+    # A rule for another site would leave this request waiting.
+    assert not world.approvals.covers(approval.id, parse_rule("Browser(domain:other.example)"))
+    task.cancel()
+    await asyncio.sleep(0)
+
+    world.org = OrgPolicy(ask=(parse_rule("Browser(domain:example.com)"),))
+    task = await start(world)
+    [approval] = world.approvals.pending()
+    assert world.approvals.standing_rule(approval.id) is None
+    task.cancel()

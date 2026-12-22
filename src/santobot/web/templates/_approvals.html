@@ -30,6 +30,17 @@
               {% if approval.redacted %}
               <p class="notice warn">Este pedido tem segredos ocultados nos registros. Aqui ele aparece inteiro: revise antes de aprovar.</p>
               {% endif %}
+              {% if standing[approval.id] %}
+              {# Outside the batch form: `form=` ties these to the one at the end of the page. #}
+              <details id="sempre-pedido-{{ approval.id }}">
+                {{ ui.summary("Aprovar sempre") }}
+                <p class="muted">Aprova este pedido e cria a regra abaixo neste agente: pedidos iguais deixam de esperar por você. Você pode editar a regra antes.</p>
+                <div class="actions">
+                  <input name="rule" form="sempre-{{ approval.id }}" value="{{ standing[approval.id] }}" aria-label="Regra a criar para o pedido {{ approval.id }}" required>
+                  <button form="sempre-{{ approval.id }}">Aprovar e criar regra</button>
+                </div>
+              </details>
+              {% endif %}
               <details id="detalhe-pedido-{{ approval.id }}">
                 {{ ui.summary("Detalhes") }}
                 <pre>{{ shown.detail | pretty | reveal }}</pre>
@@ -48,6 +59,9 @@
         <button name="decision" value="approve" class="primary">Aprovar selecionadas</button>
       </div>
     </form>
+    {% for approval, shown in pending if standing[approval.id] %}
+    <form id="sempre-{{ approval.id }}" {{ ui.posts("/approvals/%d/always" % approval.id, "aprovacoes") }}></form>
+    {% endfor %}
     {% else %}
     <p class="empty">Nada esperando por você.</p>
     {% endif %}

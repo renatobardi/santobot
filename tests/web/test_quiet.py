@@ -157,6 +157,13 @@ async def test_approving_waits(site: Site, clock: Clock, pending: list[int]) -> 
     assert len(site.core.approvals.pending()) == 2
 
 
+async def test_approving_for_good_waits(site: Site, clock: Clock, pending: list[int]) -> None:
+    for form in ({"rule": "Exec(git status)"}, {"rule": "Exec(x)", "decision": "reject"}, {}):
+        assert is_busy(await during_input(site, clock, f"/approvals/{pending[0]}/always", form))
+    assert len(site.core.approvals.pending()) == 2
+    assert site.core.agents.rules("ana") == []
+
+
 async def test_raising_the_mode_waits(site: Site, clock: Clock) -> None:
     modes: list[str | list[str]] = ["accept_edits", "smart", "full", "full_sandbox"]
     for mode in [*modes, ["ask", "full"], ["full", "ask"], ""]:

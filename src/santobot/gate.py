@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import replace
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -149,6 +150,8 @@ class PolicyGate:
                 # Last, so that the caller's detail cannot disguise the real target.
                 detail={**(detail or {}), "target": action.target},
                 reason=decision.reason,
+                actions=[action],
+                covered_by=lambda rule: self._allowed_with(agent_id, action, rule),
             )
             if not approved:
                 raise ToolError("Ação não aprovada pelo usuário.")
@@ -190,12 +193,20 @@ class PolicyGate:
         if decision.effect is Effect.DENY:
             raise ToolError(decision.reason)
 
-    def _decide(self, agent_id: str, action: Action) -> Decision:
+    def _allowed_with(self, agent_id: str, action: Action, rule: Rule) -> bool:
+        try:
+            return self._decide(agent_id, action, rule).effect is Effect.ALLOW
+        except ToolError:  # unreadable policy
+            return False
+
+    def _decide(self, agent_id: str, action: Action, also_allowed: Rule | None = None) -> Decision:
+        """The decision as things are, or as they would be with one more allow rule."""
         try:
             org = self._org_policy()
         except Exception as exc:
             self._audit.record("policy.error", agent_id=agent_id, payload={"error": str(exc)})
             raise ToolError("Política da organização ilegível: ação bloqueada.") from exc
-        return decide(
-            action, build_agent_policy(self._agents, agent_id, self._mode_of(agent_id)), org
-        )
+        policy = build_agent_policy(self._agents, agent_id, self._mode_of(agent_id))
+        if also_allowed is not None:
+            policy = replace(policy, allow=(*policy.allow, also_allowed))
+        return decide(action, policy, org)

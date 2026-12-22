@@ -11,6 +11,7 @@ import pytest
 from santobot.approvals import ApprovalBroker
 from santobot.audit import Audit
 from santobot.db import Database
+from santobot.permissions.rules import Action, Rule, RuleKind, parse_rule
 from santobot.redact import REDACTED
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
@@ -212,3 +213,58 @@ async def test_no_approval_without_an_audit_trail(
     with pytest.raises(OSError):  # expiring still releases the waiter, as a refusal
         broker.expire_for_agent("ana")
     assert await answer(task) is False
+
+
+# --- approving for good --------------------------------------------------------------------------
+
+STATUS = Action(RuleKind.EXEC, "git status --short")
+
+
+def only(text: str) -> Any:
+    wanted = parse_rule(text)
+    return lambda rule: rule == wanted
+
+
+async def test_a_request_offers_the_narrowest_rule_that_would_settle_it(
+    broker: ApprovalBroker,
+) -> None:
+    task = await ask(broker, actions=[STATUS], covered_by=only("Exec(git status)"))
+    [approval] = broker.pending()
+    assert broker.standing_rule(approval.id) == "Exec(git status)"
+    assert broker.covers(approval.id, parse_rule("Exec(git status)"))
+    assert not broker.covers(approval.id, parse_rule("Exec(git)"))
+    broker.decide([approval.id], approve=True)
+    assert await answer(task)
+    # Once answered there is nothing left to turn into a rule.
+    assert broker.standing_rule(approval.id) is None
+    assert not broker.covers(approval.id, parse_rule("Exec(git status)"))
+
+
+async def test_no_rule_is_offered_when_none_would_settle_the_request(
+    broker: ApprovalBroker,
+) -> None:
+    refused: list[Rule] = []
+
+    def never(rule: Rule) -> bool:
+        refused.append(rule)
+        return False
+
+    tasks = [
+        await ask(broker, actions=[STATUS], covered_by=never),  # an org rule asks, say
+        await ask(broker, actions=[Action(RuleKind.EXEC, "a && b")], covered_by=lambda r: True),
+        await ask(broker),  # the caller did not say what would run
+    ]
+    assert [broker.standing_rule(a.id) for a in broker.pending()] == [None, None, None]
+    assert refused == [parse_rule("Exec(git status)")]
+    for task in tasks:
+        task.cancel()
+
+
+async def test_the_second_action_may_be_the_one_that_names_the_rule(
+    broker: ApprovalBroker,
+) -> None:
+    actions = [Action(RuleKind.WRITE, "notes.md"), Action(RuleKind.WRITE, "/work/notes.md")]
+    task = await ask(broker, actions=actions, covered_by=only("Write(/work/notes.md)"))
+    [approval] = broker.pending()
+    assert broker.standing_rule(approval.id) == "Write(/work/notes.md)"
+    task.cancel()

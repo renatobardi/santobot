@@ -533,6 +533,7 @@ def _approvals_context(core: Core, **extra: Any) -> dict[str, Any]:
     recent = core.approvals.recent(len(pending) + 30)
     return {
         "pending": [(approval, _as_it_will_run(core, approval)) for approval in pending],
+        "standing": {a.id: core.approvals.standing_rule(a.id) for a in pending},
         "decided": [approval for approval in recent if approval.status != "pending"][:30],
         "names": _names(core),
         "notes": [],
@@ -566,6 +567,29 @@ async def decide(
         context=_approvals_context(core, **context),
         back_to="/approvals",
         status=200 if ids else 422,
+    )
+
+
+@router.post("/approvals/{approval_id}/always")
+async def approve_always(
+    request: Request, core: CoreDep, approval_id: int, rule: Annotated[str, Form()] = ""
+) -> Response:
+    """Approve one request and keep the rule that covers it. Never part of a batch."""
+    context: dict[str, Any] = {}
+    try:
+        added = core.approve_always(approval_id, rule)
+        context["notes"] = [f"Aprovado. Regra criada: {added.rule}."]
+    except ValueError:  # an unreadable rule is one too
+        context["error"] = (
+            "Essa regra não cobre este pedido, ou ele já não está pendente. Nada foi aprovado."
+        )
+    return changed(
+        request,
+        page="approvals.html",
+        part="_approvals.html",
+        context=_approvals_context(core, **context),
+        back_to="/approvals",
+        status=422 if "error" in context else 200,
     )
 
 

@@ -445,3 +445,36 @@ def rule_may_be_bypassed(
             return any(_path_may_reach(rule.pattern, word, workspace) for word in arguments)
         case _:
             return False
+
+
+_SUBCOMMAND = re.compile(r"[a-z][a-z0-9-]*")
+
+
+def narrowest_rule(action: Action) -> Rule | None:
+    """A rule that covers ``action`` and as little else as a rule can; ``None`` if there is none."""
+    match action.kind:
+        case RuleKind.EXEC:
+            pattern = _narrowest_command(action.target)
+        case RuleKind.FETCH | RuleKind.BROWSER:
+            host = _host(action.target)
+            pattern = host and f"domain:{host}"
+        case _:
+            pattern = action.target
+    if not pattern or set(pattern) & set("*?["):  # in a rule these would mean something else
+        return None
+    try:
+        return parse_rule(Rule(action.kind, pattern).text)  # only what can be stored is offered
+    except RuleSyntaxError:
+        return None
+
+
+def _narrowest_command(line: str) -> str | None:
+    parts = split_commands(line)
+    if parts is None or len(parts) != 1:
+        return None
+    words = shlex.split(parts[0])
+    # "git status" also covers "git status --short". With no subcommand to stop at, the program
+    # alone would cover far more than was asked ("rm"), so the rule is the command itself.
+    if len(words) > 1 and _SUBCOMMAND.fullmatch(words[1]):
+        words = words[:2]
+    return shlex.join(words)
