@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,7 +18,7 @@ from santobot.db import Database
 from santobot.web import server
 from santobot.web.auth import Keys
 from santobot.web.server import Running, serve
-from web import COOKIE, Reply, eventually, fetch
+from web import COOKIE, Reply, Site, eventually, fetch
 
 
 async def start(home: Path, **options: Any) -> tuple[asyncio.Task[None], Running]:
@@ -191,3 +192,23 @@ def test_the_real_command_ends_well_on_signals(tmp_path: Path, name: str, backgr
         process.wait()
     assert (process.returncode, out, err) == (0, "", "")
     assert not (home / "santobot.db-wal").exists()  # the database was closed, not abandoned
+
+
+async def test_the_test_site_cannot_start_the_real_devin(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A routine with the print runner starts a program: here it must never be the user's."""
+    started: list[str] = []
+
+    async def refuse(program: str, *args: object, **options: object) -> None:
+        started.append(program)
+        raise FileNotFoundError(program)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", refuse)
+    site.core.create_agent("Ana")
+    routine = site.core.routines.create(
+        "ana", name="r", prompt="p", schedule_kind="interval", schedule_expr="1h", runner="print"
+    )
+    site.core.scheduler._fire(routine)
+    await eventually(lambda: bool(started))
+    assert [shutil.which(program) for program in started] == [None]
