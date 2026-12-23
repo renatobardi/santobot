@@ -63,8 +63,6 @@ _X11: dict[str, tuple[Any, list[Any]]] = {
     "XCloseDisplay": (_int, [_Display]),
     "XDefaultRootWindow": (_Window, [_Display]),
     "XDefaultScreen": (_int, [_Display]),
-    "XDisplayWidth": (_int, [_Display, _int]),
-    "XDisplayHeight": (_int, [_Display, _int]),
     "XSync": (_int, [_Display, _bool]),
     "XFree": (_int, [ctypes.c_void_p]),
     "XInternAtom": (_Atom, [_Display, ctypes.c_char_p, _bool]),
@@ -271,11 +269,12 @@ class X11Native:
             return found
 
     def screen_size(self) -> tuple[int, int]:
+        """Asked of the server each time: Xlib's own figures are those of the start."""
         with self._locked() as display:
-            return (
-                self._x11.XDisplayWidth(display, self._screen),
-                self._x11.XDisplayHeight(display, self._screen),
-            )
+            attributes = _WindowAttributes()
+            if not self._x11.XGetWindowAttributes(display, self._root, ctypes.byref(attributes)):
+                raise ComputerUnavailable("Não foi possível ler o tamanho da tela.")
+            return attributes.width, attributes.height
 
     def motion(self, x: int, y: int) -> None:
         with self._locked() as display:
@@ -666,6 +665,7 @@ def _read_entry(path: Path) -> _Entry | None:
 
 
 class LinuxBackend:
+    exact_capture = True  # X11 points are pixels
     threaded_lookups = True  # X11 round trips and every desktop entry
     always_ask = _ALWAYS_ASK
 

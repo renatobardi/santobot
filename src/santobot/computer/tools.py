@@ -198,11 +198,17 @@ class ComputerController:
         app = await self._authorize(agent_id, backend, "santo_screen_capture", {})
         try:
             before = await self._ask_backend(backend, backend.screen_windows)
-            view = WindowView(_layers(before, app), screen_width=backend.screen_size()[0])
+            size = await self._ask_backend(backend, backend.screen_size)
+            view = WindowView(
+                _layers(before, app),
+                screen_width=size[0],
+                grab_size=size if backend.exact_capture else None,
+            )
             self._record(agent_id, {"tool": "santo_screen_capture", "app": app.target})
             png = await asyncio.to_thread(functools.partial(self._capture, view=view))
             # A window that came up meanwhile may be in the picture.
-            if await self._ask_backend(backend, backend.screen_windows) != before:
+            after = await self._ask_backend(backend, backend.screen_windows)
+            if after != before or await self._ask_backend(backend, backend.screen_size) != size:
                 raise ToolError("a tela mudou durante a captura; tente de novo")
         except ComputerUnavailable as error:
             raise ToolError(str(error)) from error

@@ -296,6 +296,7 @@ def _chunks(text: str) -> Iterator[str]:
 
 
 class MacBackend:
+    exact_capture = False
     threaded_lookups = False
     always_ask = _ALWAYS_ASK
 

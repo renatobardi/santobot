@@ -690,6 +690,10 @@ def test_drag_stops_where_the_check_refuses() -> None:
     assert (3, 3) in posted
 
 
+def test_the_picture_may_be_in_pixels_not_points() -> None:
+    assert macos.MacBackend.exact_capture is False
+
+
 def test_where_lookups_run() -> None:
     assert macos.MacBackend.threaded_lookups is False
 

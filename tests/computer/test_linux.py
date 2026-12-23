@@ -67,8 +67,7 @@ class Server:
             XOpenDisplay=1234,
             XDefaultRootWindow=1,
             XDefaultScreen=0,
-            XDisplayWidth=1920,
-            XDisplayHeight=1080,
+            XGetWindowAttributes=self.root_attributes,
             XInternAtom=self.intern,
             XGetWindowProperty=self.get_property,
             XQueryTree=self.query_tree,
@@ -76,6 +75,10 @@ class Server:
             XFree=self.free,
         )
         self.xtst = Library(self.calls)
+
+    def root_attributes(self, display: int, window: int, out: Any) -> int:
+        out._obj.width, out._obj.height = 1920, 1080
+        return 1
 
     def intern(self, display: int, name: bytes, only_if_exists: int) -> int:
         if name not in self.atoms:
@@ -191,8 +194,15 @@ def test_opens_the_display_of_the_session(tmp_path: Path) -> None:
 
 def test_input_calls(tmp_path: Path) -> None:
     server = Server()
+
+    def root(display: int, window: int, out: Any) -> int:
+        assert window == 1
+        out._obj.width, out._obj.height = 1280, 720
+        return 1
+
+    server.x11.results["XGetWindowAttributes"] = root
     native = server.native(tmp_path)
-    assert native.screen_size() == (1920, 1080)
+    assert native.screen_size() == (1280, 720)  # of the root window, not Xlib's cached size
     native.motion(10, 20)
     native.button(3, True)
     native.key(38, False)
@@ -893,7 +903,7 @@ def test_a_dying_x_server_raises_instead_of_exiting(tmp_path: Path) -> None:
     server.calls.clear()
     with pytest.raises(ComputerUnavailable, match="caiu"):
         native.screen_size()
-    assert not server.named("XDisplayWidth")  # the dead connection is not used again
+    assert not server.named("XGetWindowAttributes")  # the dead connection is not used again
     linux._lost.clear()
 
 
@@ -1127,3 +1137,14 @@ def test_an_entry_that_runs_in_a_terminal_runs_commands(tmp_path: Path) -> None:
     backend = applications(tmp_path)[0]
     assert backend.resolve_app("x").runs_commands
     assert not backend.resolve_app("y").runs_commands
+
+
+def test_a_root_window_that_cannot_be_read(tmp_path: Path) -> None:
+    server = Server()
+    server.x11.results["XGetWindowAttributes"] = 0
+    with pytest.raises(ComputerUnavailable, match="tamanho da tela"):
+        server.native(tmp_path).screen_size()
+
+
+def test_the_picture_must_be_the_size_of_the_screen_here() -> None:
+    assert linux.LinuxBackend.exact_capture is True

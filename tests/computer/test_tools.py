@@ -55,6 +55,7 @@ POINTED = INPUTS[3:]
 
 
 class FakeBackend:
+    exact_capture = False
     threaded_lookups = False
     always_ask = frozenset({"com.apple.terminal", "python"})
 
@@ -1476,3 +1477,28 @@ async def test_what_resolves_as_running_commands_is_always_asked_with_the_warnin
     await rig.call("santo_app_open", {"app": "com.apple.Notes"})
     assert rig.gate.asked_always == [True]
     assert rig.gate.calls[0][3]["aviso"] == WARNING
+
+
+@pytest.mark.parametrize("size", [(1470, 956), (1920, 1080), (368, 239)])
+async def test_an_exact_backend_refuses_a_picture_of_another_size(
+    rig: Rig, size: tuple[int, int]
+) -> None:
+    """The scale comes from the two sizes: were one stale, the black would fall elsewhere."""
+    rig.backend.exact_capture = True
+    rig.image = (735, 478)
+    rig.backend.screen_size = lambda: size  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match="tamanho da tela"):
+        await captured(rig)
+    assert not rig.shots.exists()
+
+
+async def test_a_screen_resized_during_the_grab_refuses_the_capture(rig: Rig) -> None:
+    def resizing(*, view: WindowView) -> bytes:
+        png = rig.capture(view=view)
+        rig.backend.screen_size = lambda: (800, 600)  # type: ignore[method-assign]
+        return png
+
+    rig.controller._capture = resizing
+    with pytest.raises(ToolError, match="mudou durante a captura"):
+        await captured(rig)
+    assert not rig.shots.exists()

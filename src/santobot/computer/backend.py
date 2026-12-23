@@ -105,6 +105,8 @@ class InputBackend(Protocol):
     always_ask: frozenset[str]
     # Whether lookups may take long, and so must not run on the event loop.
     threaded_lookups: bool
+    # Whether a screen grab has exactly the size ``screen_size`` says (no scaling in between).
+    exact_capture: bool
 
     def frontmost_app(self) -> AppInfo: ...
     def accessibility_granted(self) -> bool: ...

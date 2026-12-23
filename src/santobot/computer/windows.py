@@ -495,6 +495,7 @@ def _require_exe_name(identifier: str) -> None:
 
 
 class WindowsBackend:
+    exact_capture = False
     threaded_lookups = False
     always_ask = _ALWAYS_ASK
 
