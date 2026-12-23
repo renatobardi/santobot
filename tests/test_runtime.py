@@ -175,13 +175,45 @@ async def test_devin_config(world: World) -> None:
         "version": 1,
         "permissions": {
             "allow": [],
-            "ask": ["Write(/data)", "Exec(touch)"],
+            "ask": ["Write(/data)", "Exec(touch)", "web_search"],
             "deny": ["Read(**/.env)", "mcp__x__*", "Exec(rm)"],
         },
     }
     if os.name == "posix":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert world.payloads("policy.invalid_rule") == [{"rule": "lixo"}]
+
+
+@pytest.mark.parametrize(
+    ("mode", "org_allows_full", "asks"),
+    [
+        ("ask", True, True),
+        ("accept_edits", True, True),
+        ("smart", True, True),
+        ("full_sandbox", True, True),  # what is searched for leaves the sandbox
+        ("full", True, False),
+        ("full", False, True),
+    ],
+)
+async def test_devin_has_to_ask_before_searching_the_web(
+    world: World, mode: str, org_allows_full: bool, asks: bool
+) -> None:
+    """Left alone, Devin searches without asking in every mode: seen with the real one."""
+    world.agents.set_permission_mode("ana", mode)
+    world.org = OrgPolicy(allows_full=org_allows_full)
+    await world.turn()
+    config = json.loads((world.agents.agent_dir("ana") / "devin-config.json").read_text())
+    assert ("web_search" in config["permissions"]["ask"]) is asks
+
+
+async def test_a_web_search_waits_for_the_human(world: World) -> None:
+    # As the real Devin asks: no rule, no command, no address.
+    task = world.begin(lambda p: p.permission(""))
+    await world.pending()
+    [approval] = world.approvals.pending()
+    assert world.approvals.standing_rule(approval.id) is None
+    world.approvals.decide([approval.id], approve=False)
+    assert await asyncio.wait_for(task, 5) is PermissionDecision.REJECT
 
 
 async def test_session_survives_a_new_runtime(world: World) -> None:
@@ -334,9 +366,9 @@ async def test_new_ask_rules_restart_the_provider(world: World) -> None:
     await world.turn()
     await world.turn()
     assert [p.config["permissions"]["ask"] for p in world.devin.spawned] == [
-        [],
-        ["Exec(touch)"],
-        ["Exec(npm publish)", "Exec(touch)"],
+        ["web_search"],
+        ["Exec(touch)", "web_search"],
+        ["Exec(npm publish)", "Exec(touch)", "web_search"],
     ]
 
 
@@ -557,18 +589,18 @@ async def test_org_deny_is_refused_without_asking(world: World) -> None:
 @pytest.mark.parametrize(
     ("mode", "ask"),
     [
-        ("ask", []),
-        ("accept_edits", []),
-        ("smart", ["Exec(touch)", "Exec(*)"]),
+        ("ask", ["web_search"]),
+        ("accept_edits", ["web_search"]),
+        ("smart", ["Exec(touch)", "Exec(*)", "web_search"]),
         ("full", ["Exec(touch)", "Exec(*)"]),
-        ("full_sandbox", ["Exec(touch)", "Exec(*)"]),
+        ("full_sandbox", ["Exec(touch)", "Exec(*)", "web_search"]),
     ],
 )
 async def test_modes_that_run_commands_by_themselves_must_ask_about_each(
     world: World, mode: str, ask: list[str]
 ) -> None:
     world.agents.set_permission_mode("ana", mode)
-    if ask:
+    if "Exec(touch)" in ask:
         world.agents.add_rule("ana", "ask", "Exec(touch)")
     await world.turn()
     assert world.devin.last.config["permissions"] == {"allow": [], "ask": ask, "deny": []}
