@@ -58,11 +58,6 @@ _STATES = (
 
 TYPED_BY_PERSON = "password fields are typed by the person, not by the agent"
 OUTSIDE = "a frame outside the approved sites"
-_NO_PICTURE = (
-    f"no picture of this page can be taken: it embeds {OUTSIDE}, and any such frame, visible or "
-    "not, could be made to show in it; read the page with santo_browser_snapshot instead"
-)
-_SCRIPTS = "Emulation.setScriptExecutionDisabled"
 _MASK = "[password]"
 _MIN_MASKED = 4  # characters: hiding every "a" or "12" would blank the page
 # A field with one of these, or of type password, holds what only the person may type and see.
@@ -589,49 +584,33 @@ class References:
             await _detach(sessions)
 
     async def capture(self, context: Any, page: Any, cdp: Any, area: dict[str, float]) -> bytes:
-        """PNG of ``area`` of the top page's viewport, unless the page must not be pictured.
+        """PNG of ``area`` of the top page's viewport: everything on screen there.
 
-        Scripts are off meanwhile, so the page cannot change between the checks and the
-        picture, nor react to it. CSS animations go on: nothing here depends on positions.
+        Frames of other sites included, which is the owner's choice; only a password seen on
+        the page refuses it. CDP takes it without touching the page, so nothing can react.
         """
-        sessions: list[Any] = []
-        try:
-            await self._every_frame(context, page, cdp, sessions)
-            processes = [cdp, *sessions]
-            try:
-                for session in processes:
-                    await session.send(_SCRIPTS, {"value": True})
-                await self._require_picturable(context, page, cdp)
-                metrics = await cdp.send("Page.getLayoutMetrics")
-                view = metrics["cssVisualViewport"]
-                clip = {
-                    **area,
-                    "x": area["x"] + view["pageX"],
-                    "y": area["y"] + view["pageY"],
-                    "scale": 1,
-                }
-                shot = await cdp.send("Page.captureScreenshot", {"format": "png", "clip": clip})
-                await self._require_picturable(context, page, cdp)
-            finally:
-                for session in processes:
-                    with contextlib.suppress(Exception):  # its frame may be gone
-                        await session.send(_SCRIPTS, {"value": False})
-        finally:
-            await _detach(sessions)
+        await self._require_no_password(context, page, cdp)
+        view = (await cdp.send("Page.getLayoutMetrics"))["cssVisualViewport"]
+        clip = {**area, "x": area["x"] + view["pageX"], "y": area["y"] + view["pageY"], "scale": 1}
+        shot = await cdp.send("Page.captureScreenshot", {"format": "png", "clip": clip})
+        await self._require_no_password(context, page, cdp)  # it may have appeared meanwhile
         return base64.b64decode(shot["data"])
 
-    async def _require_picturable(self, context: Any, page: Any, cdp: Any) -> None:
+    async def _require_no_password(self, context: Any, page: Any, cdp: Any) -> None:
+        if await self.survey(context, page, cdp):
+            raise RefError("the picture would show a password field that was revealed")
+        if not self._values:
+            return
         sessions: list[Any] = []
         try:
             frames = await self._every_frame(context, page, cdp, sessions)
-            inner = list(frames.values())[1:]
-            # A frame that Playwright knows of and CDP does not show cannot be vouched for.
-            unknown = len(frames) < len(page.frames)
-            if unknown or not all(self._in_scope(info) for _, info in inner):
-                raise RefError(_NO_PICTURE)
-            if await self.survey(context, page, cdp):
-                raise RefError("the picture would show a password field that was revealed")
-            if self._values and await self._shows_value(frames):
+            main = next(iter(frames))
+            readable = {
+                frame: found
+                for frame, found in frames.items()
+                if frame == main or self._in_scope(found[1])
+            }
+            if await self._shows_value(readable):
                 raise RefError("the picture would show a password that the page displays")
         finally:
             await _detach(sessions)
@@ -649,7 +628,7 @@ class References:
     async def _every_frame(
         self, context: Any, page: Any, cdp: Any, sessions: list[Any]
     ) -> dict[str, tuple[Any, dict[str, Any]]]:
-        """The page's frame tree, as CDP reports it, processes of their own included."""
+        """Every frame of the page as CDP reports it, processes of their own included."""
         frames = await _frames(cdp)
         if len(page.frames) > 1:
             frames |= await self._remote_frames(context, page, sessions)

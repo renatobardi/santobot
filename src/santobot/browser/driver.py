@@ -388,7 +388,8 @@ class BrowserSession:
     async def screenshot(self, *, ref: str = "", selector: str = "") -> PageSnapshot:
         """PNG of the visible area, or of the visible part of one element, in CSS pixels.
 
-        Refused if the page embeds a frame outside the approved sites, wherever it is.
+        It shows whatever is on screen there, frames of sites that were not approved included.
+        Refused while the page displays a password.
         """
         png = b""
 

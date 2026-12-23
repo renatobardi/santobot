@@ -149,16 +149,6 @@ def site() -> Iterator[Site]:
                 "<button style='margin-left:15px;width:120px;height:60px;background:#f0f'>Pink"
                 "</button>"
             )
-            pages["/deep"] = (
-                "<title>Deep</title><body style=margin:0>"
-                "<div id=under style=position:absolute;left:0;top:200px;width:300px;height:100px>"
-                f"</div><iframe src='{state.other('/mid')}' style='position:relative;border:0;"
-                "width:600px;height:200px;padding-top:200px'></iframe>"
-            )
-            pages["/mid"] = (
-                "<body style=margin:0>"
-                "<iframe src=/private style=border:0;width:300px;height:100px></iframe>"
-            )
             pages["/hang"] = (
                 "<title>Hang</title><button onclick='setTimeout(()=>{for(;;){}},1000)'>Go</button>"
             )
@@ -170,10 +160,6 @@ def site() -> Iterator[Site]:
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
                 f"'<iframe src=\"{state.other('/inner?away')}\"></iframe>'</script>"
-            )
-            pages["/slivers"] = "<body style=margin:0;display:flex>" + 60 * (
-                f"<iframe src='{state.other('/inner?away')}' "
-                "style=border:0;width:1px;height:100px;flex:none></iframe>"
             )
             later = "setTimeout(()=>p.focus(),0)"  # moves the focus after it was checked
             pages["/steal"] = (
@@ -917,15 +903,16 @@ async def test_screenshot_by_reference_is_placed_right_across_processes(
     assert by_ref == await session._page.screenshot(clip=area, scale="css")
 
 
-@pytest.mark.parametrize("path", ["/frames", "/nest", "/shot", "/unseen", "/caret"])
-async def test_no_picture_of_a_page_that_has_a_frame_outside_the_scope(
+@pytest.mark.parametrize("path", ["/frames", "/nest", "/shot", "/unseen", "/sandbox"])
+async def test_a_picture_holds_whatever_is_on_screen_frames_of_other_sites_included(
     site: Site, session: BrowserSession, path: str
 ) -> None:
-    session.is_allowed = lambda url: url_host(url) == "127.0.0.1"
+    session.is_allowed = lambda url: url_host(url) == "127.0.0.1" and "/private" not in url
     await session.goto(site.ok(path))
-    for attempt in (session.screenshot, lambda: session.screenshot(selector="body")):
-        with pytest.raises(BrowserError, match=r"embeds a frame.*visible or not"):
-            await attempt()
+    assert (await session.screenshot()).png
+    assert (await session.screenshot(selector="body")).png
+    # Seeing is all: nothing is read from those frames or sent to them.
+    assert "TOPSECRET" not in (await session.accessibility_tree()).text
 
 
 async def test_taking_a_picture_touches_nothing_on_the_page(
@@ -935,37 +922,6 @@ async def test_taking_a_picture_touches_nothing_on_the_page(
     await session.goto(site.ok("/caret"))
     assert (await session.screenshot()).png
     assert "touched" not in (await session.snapshot()).text
-
-
-async def test_page_scripts_are_off_while_a_picture_is_taken(
-    site: Site, session: BrowserSession
-) -> None:
-    await session.goto(site.ok("/form"))
-    assert session._cdp is not None
-    send = session._cdp.send
-    calls: list[tuple[str, Any]] = []
-
-    async def noting(method: str, params: Any = None) -> Any:
-        if method in ("Emulation.setScriptExecutionDisabled", "Page.captureScreenshot"):
-            calls.append((method, (params or {}).get("value")))
-        return await send(method, params)
-
-    session._cdp.send = noting
-    await session.screenshot()
-    switch = "Emulation.setScriptExecutionDisabled"
-    assert calls == [(switch, True), ("Page.captureScreenshot", None), (switch, False)]
-    await session.click("button[type=button]")  # the page's script runs again
-    assert "sent" in (await session.snapshot()).text
-
-
-async def test_screenshot_places_frames_nested_in_another_process_correctly(
-    site: Site, session: BrowserSession
-) -> None:
-    # The frame outside is 200px lower than it looks without its parent's padding.
-    session.is_allowed = lambda url: "/private" not in url
-    await session.goto(site.ok("/deep"))
-    with pytest.raises(BrowserError, match="frame outside the approved sites"):
-        await session.screenshot(selector="#under")
 
 
 # --- no action holds the session for ever -----------------------------------------------
@@ -1063,33 +1019,6 @@ async def test_a_page_cannot_pass_a_password_field_off_as_text(
     with pytest.raises(BrowserError, match=_PASSWORD):
         await session.type("#pw", "guess")
     assert await _values(session) == ["", "hunter2", ""]
-
-
-async def test_a_page_cannot_move_a_frame_out_of_the_picture_check(
-    site: Site, session: BrowserSession
-) -> None:
-    session.is_allowed = lambda url: "/private" not in url
-    await session.goto(site.ok("/deep"))
-    await _lie(session, "window.getComputedStyle = () => ({}); window.parseFloat = () => 0")
-    with pytest.raises(BrowserError, match="frame outside the approved sites"):
-        await session.screenshot(selector="#under")
-
-
-async def test_a_sandboxed_frame_of_an_approved_page_is_outside_for_pictures_too(
-    site: Site, session: BrowserSession
-) -> None:
-    await session.goto(site.ok("/sandbox"))
-    assert "- iframe [out of scope]" in (await session.accessibility_tree()).text
-    with pytest.raises(BrowserError, match="frame outside the approved sites"):
-        await session.screenshot()
-
-
-async def test_frames_of_any_size_outside_the_scope_stop_the_picture(
-    site: Site, session: BrowserSession
-) -> None:
-    await session.goto(site.ok("/slivers"))  # side by side, they would show a frame's width
-    with pytest.raises(BrowserError, match="frame outside the approved sites"):
-        await session.screenshot()
 
 
 # --- text goes into the field that was checked, wherever the focus goes ------------------
@@ -1332,8 +1261,6 @@ async def test_a_frame_under_another_name_is_still_a_frame(
     with pytest.raises(BrowserError, match="frame outside the approved sites"):
         await session.press_key("Enter")
     assert await away.locator("button").inner_text() == "Press"
-    with pytest.raises(BrowserError, match="frame outside the approved sites"):
-        await session.screenshot()
 
 
 # --- nothing is pressed but what was asked for ----------------------------------------------
@@ -1496,3 +1423,17 @@ async def test_passwords_are_forgotten_with_the_page_and_the_browser(
     await session.snapshot()
     await session.close()
     assert session._refs.redact("hunter2") == "hunter2"
+
+
+async def test_a_revealed_password_still_stops_the_picture_of_a_page_with_frames(
+    site: Site, session: BrowserSession
+) -> None:
+    session.is_allowed = lambda url: url_host(url) == "127.0.0.1"
+    await session.goto(site.ok("/eye"))
+    assert session._page is not None
+    await session._page.evaluate(
+        f"() => document.body.insertAdjacentHTML('beforeend', '<iframe src={site.other('/x')}>')"
+    )
+    await session.click("#eye")
+    with pytest.raises(BrowserError, match="password"):
+        await session.screenshot()
