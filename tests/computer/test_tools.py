@@ -1467,3 +1467,12 @@ async def test_a_cancelled_text_stops_after_the_piece_in_flight(rig: Rig) -> Non
     finish.set()
     await asyncio.sleep(0.1)
     assert [event[1] for event in rig.backend.events] == ["c" * 32]
+
+
+async def test_what_resolves_as_running_commands_is_always_asked_with_the_warning(
+    rig: Rig,
+) -> None:
+    rig.backend.resolved = {"runs_commands": True}
+    await rig.call("santo_app_open", {"app": "com.apple.Notes"})
+    assert rig.gate.asked_always == [True]
+    assert rig.gate.calls[0][3]["aviso"] == WARNING

@@ -546,6 +546,8 @@ class _Entry:
     executable: str  # ``program`` as written: a name or a path
     exec_line: str
     text: str  # the whole file, as it was read
+    in_terminal: bool
+    over_dbus: bool  # started by whatever D-Bus service answers to the id
 
     def names(self, entry_id: str) -> tuple[str, ...]:
         last = entry_id.rsplit(".", 1)[-1]  # org.mozilla.firefox -> firefox
@@ -582,6 +584,7 @@ def user_writable(path: Path, home: str) -> bool:
     )
 
 
+_TRUE = ("true", "1")
 _ESCAPES = {"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
 
 
@@ -657,6 +660,8 @@ def _read_entry(path: Path) -> _Entry | None:
         words[0],
         exec_line,
         text,
+        section.get("Terminal") in _TRUE,
+        section.get("DBusActivatable") in _TRUE,
     )
 
 
@@ -887,6 +892,11 @@ class LinuxBackend:
         _require_identifier(identifier)
         entry = self._entry(identifier)
         entry_id = entry.path.stem
+        if entry.over_dbus:
+            raise ValueError(
+                "a entrada é ativada por D-Bus (DBusActivatable): o que abriria pode não ser o "
+                "Exec mostrado, por isso o SantoBot não a abre"
+            )
         program = entry.executable
         if not posixpath.isabs(program):
             program = self._which(program) or ""
@@ -901,6 +911,7 @@ class LinuxBackend:
             ask_reason=reason,
             command=entry.exec_line,
             files=_files_of(entry, program),
+            runs_commands=entry.in_terminal,
         )
 
     def launch_app(self, resolved: Resolved) -> None:

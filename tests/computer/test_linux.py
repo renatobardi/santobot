@@ -1111,3 +1111,19 @@ def test_an_entry_the_launcher_could_read_otherwise_is_refused(
 def test_a_line_separator_of_unicode_does_not_split_a_line(tmp_path: Path) -> None:
     raw(tmp_path, HEAD + "Comment=a\u2028Exec=/usr/bin/b\nExec=/usr/bin/a\n".encode())
     assert applications(tmp_path)[0].resolve_app("t").command == "/usr/bin/a"
+
+
+@pytest.mark.parametrize("value", ["true", "1"])
+def test_an_entry_started_over_dbus_is_not_launched(tmp_path: Path, value: str) -> None:
+    """The service that answers may not be the ``Exec`` shown, nor get our environment."""
+    entry(tmp_path / "system", "x", f"Name=X\nExec=x\nDBusActivatable={value}")
+    with pytest.raises(ValueError, match="D-Bus"):
+        applications(tmp_path)[0].resolve_app("x")
+
+
+def test_an_entry_that_runs_in_a_terminal_runs_commands(tmp_path: Path) -> None:
+    entry(tmp_path / "system", "x", "Name=X\nExec=x\nTerminal=true\nDBusActivatable=false")
+    entry(tmp_path / "system", "y", "Name=Y\nExec=y\nTerminal=false")
+    backend = applications(tmp_path)[0]
+    assert backend.resolve_app("x").runs_commands
+    assert not backend.resolve_app("y").runs_commands

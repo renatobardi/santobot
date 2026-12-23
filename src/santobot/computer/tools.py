@@ -344,6 +344,7 @@ class ComputerController:
             title=f"Abrir o app {label}",
             detail=detail,
             ask_reason=resolved.ask_reason,
+            runs_commands=resolved.runs_commands,
         )
         launch = functools.partial(backend.launch_app, resolved)
         await self._switch(agent_id, "santo_app_open", target, launch)
@@ -538,8 +539,10 @@ class ComputerController:
         title: str,
         detail: JsonDict,
         ask_reason: str | None = None,
+        runs_commands: bool = False,
     ) -> None:
-        warnings = [_SHELL_WARNING] if _sensitive(backend, app) else []
+        shell = runs_commands or _sensitive(backend, app)
+        warnings = [_SHELL_WARNING] if shell else []
         warnings += [ask_reason] if ask_reason else []
         if warnings:
             detail = {"aviso": " ".join(warnings), **detail}
