@@ -11,13 +11,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from playwright.async_api import Error
 
 from browser import web as site
 from browser.conftest import _channel
 from browser.test_batch import App, step
 from fakes.fake_provider import FakeDevin, FakeProvider
 from santobot.core import Core, build_core
+
+api = pytest.importorskip("playwright.async_api")
 
 pytestmark = site.REAL
 
@@ -411,7 +412,7 @@ async def test_nothing_that_an_off_scope_page_does_at_the_hand_back_is_kept(
         theirs = page(app.core, app.agent)
 
         async def person_dismisses(dialog: Any) -> None:
-            with contextlib.suppress(Error):  # its page may be gone by then
+            with contextlib.suppress(api.Error):  # its page may be gone by then
                 await dialog.dismiss()
 
         theirs.on("dialog", person_dismisses)

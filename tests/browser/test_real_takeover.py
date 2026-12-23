@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from playwright.async_api import CDPSession, Error
 
 from browser import web as site
 from browser.conftest import _channel
@@ -25,6 +24,8 @@ from santobot.browser.driver import (
     url_host,
 )
 from santobot.core import build_core
+
+api = pytest.importorskip("playwright.async_api")
 
 pytestmark = site.REAL
 
@@ -177,19 +178,19 @@ async def test_no_page_is_read_while_the_person_has_it(
     await session.goto(web.ok("/"))
     page = await person_takes(session)
     calls: list[str] = []
-    send = CDPSession.send
+    send = api.CDPSession.send
 
     async def noted(self: Any, method: str, params: Any = None) -> Any:
         calls.append(method)
         return await send(self, method, params)
 
-    monkeypatch.setattr(CDPSession, "send", noted)
+    monkeypatch.setattr(api.CDPSession, "send", noted)
     await page.click("a")
     async with page.context.expect_page() as popup:
         await page.click("button")
     await (await popup.value).wait_for_load_state()
     await asyncio.sleep(1)  # whatever we would do by ourselves would be done by now
-    monkeypatch.setattr(CDPSession, "send", send)
+    monkeypatch.setattr(api.CDPSession, "send", send)
     # Requests go on their way; nothing is asked about any page.
     assert set(calls) <= {"Fetch.continueRequest", "Fetch.failRequest"}
 
@@ -240,7 +241,7 @@ async def test_the_panel_stays_out_of_the_persons_reach(tmp_path: Path, web: sit
         await session.goto(web.ok("/"))
         page = await person_takes(session)
         for url in (web.other("/panel"), web.ok("/go")):
-            with contextlib.suppress(Error):
+            with contextlib.suppress(api.Error):
                 await page.goto(url)
         assert not [hit for hit in web.hits if hit.endswith("/panel")]
     finally:
@@ -473,14 +474,14 @@ async def test_frames_of_other_sites_leave_the_person_their_file_chooser(
     page, tab = pages(session)[0], session._tabs["t1"]
     await until(lambda: len(tab.intercepting) == 2)  # the frame has a process of its own
     sent: list[object] = []
-    send = CDPSession.send
+    send = api.CDPSession.send
 
     async def noted(self: Any, method: str, params: Any = None) -> Any:
         if method == "Page.setInterceptFileChooserDialog":
             sent.append(params["enabled"])
         return await send(self, method, params)
 
-    monkeypatch.setattr(CDPSession, "send", noted)
+    monkeypatch.setattr(api.CDPSession, "send", noted)
     await person_takes(session)
     await page.goto(web.ok("/again"))  # a frame that arrives while the person has it
     await page.frame_locator("iframe").locator("input").wait_for()
@@ -634,7 +635,7 @@ async def test_the_agent_hears_that_an_approved_tab_was_replaced(
     async def then_it_is_sent_away(tab: Any) -> bool:
         kept = await reclaim(tab)
         if tab.page is page:
-            with contextlib.suppress(Error):
+            with contextlib.suppress(api.Error):
                 await popup.evaluate("url => opener.location = url", web.other("/MARKER"))
             await asyncio.sleep(0.3)
         return kept
