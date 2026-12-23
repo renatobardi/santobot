@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
-from santobot.browser.refs import OUTSIDE, TYPED_BY_PERSON, References, RefError
+from santobot.browser.refs import TYPED_BY_PERSON, References, RefError
 from santobot.paths import ensure_private_dir
 
 _MAX_TEXT = 20_000
@@ -354,7 +354,7 @@ class BrowserSession:
     async def screenshot(self, *, ref: str = "", selector: str = "") -> PageSnapshot:
         """PNG of the visible area, or of the visible part of one element, in CSS pixels.
 
-        Refused if a frame outside the approved sites would be in the picture.
+        Refused if the page embeds a frame outside the approved sites, wherever it is.
         """
         png = b""
 
@@ -371,9 +371,8 @@ class BrowserSession:
             area = _overlap(box, {"x": 0, "y": 0, **view})
             if area is None:
                 raise BrowserError("the element is not visible on the page")
-            await self._check_picture(area)
-            png = await page.screenshot(clip=area, scale="css")
-            await self._check_picture(area)  # a frame may have arrived or moved meanwhile
+            context = self._browser_context()
+            png = await _bounded(self._refs.capture(context, page, self._cdp, area))
             return ""
 
         snapshot = await self._locked(read=read)
@@ -539,23 +538,15 @@ class BrowserSession:
         element = await self._element(page, selector)
         return await _bounded(self._refs.type_element(self._cdp, element, text))
 
-    async def _survey(self) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
+    async def _survey(self) -> None:
         context = self._browser_context()
-        return await _bounded(self._refs.survey(context, self._page, self._cdp))
+        await _bounded(self._refs.survey(context, self._page, self._cdp))
 
     async def _read_element(self, page: Any, selector: str) -> str:
         element = await self._element(page, selector)
         if await _bounded(self._refs.is_secret(self._cdp, element)):
             return "[hidden: password field]"
         return clean_text(await element.inner_text())
-
-    async def _check_picture(self, area: dict[str, float]) -> None:
-        """What is in a picture is read as much as if it were text."""
-        outside, revealed = await self._survey()
-        if any(_overlap(box, area) for box in outside):  # however thin: slivers add up
-            raise BrowserError(f"the picture would include {OUTSIDE}")
-        if any(_overlap(box, area) for box in revealed):
-            raise BrowserError("the picture would show a password field that was revealed")
 
     async def _on_element(self, page: Any, selector: str, method: str, *arguments: str) -> Any:
         """Call ``method`` on the first match of ``selector``."""

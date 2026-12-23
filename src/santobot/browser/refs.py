@@ -6,6 +6,7 @@ reach it, and the little script that touches an element runs in an isolated worl
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import itertools
 import json
@@ -55,6 +56,11 @@ _STATES = (
 
 TYPED_BY_PERSON = "password fields are typed by the person, not by the agent"
 OUTSIDE = "a frame outside the approved sites"
+_NO_PICTURE = (
+    f"no picture of this page can be taken: it embeds {OUTSIDE}, and any such frame, visible or "
+    "not, could be made to show in it; read the page with santo_browser_snapshot instead"
+)
+_SCRIPTS = "Emulation.setScriptExecutionDisabled"
 # A field with one of these, or of type password, holds what only the person may type and see.
 _AUTOCOMPLETE = frozenset(("current-password", "new-password"))
 # Never by tag name: a prefix (``x:input``) or an XHTML document changes how it reads.
@@ -509,25 +515,21 @@ class References:
             left, top, cdp = left + content[0], top + content[1], parent
         return left, top
 
-    async def survey(
-        self, context: Any, page: Any, cdp: Any
-    ) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
+    async def survey(self, context: Any, page: Any, cdp: Any) -> bool:
         """Look through the documents in scope, closed shadow roots included.
 
         Remembers their password fields: a "show password" button cannot change what they are.
-        Returns where, in the top page's viewport, a picture must not reach: the frames outside
-        the scope, and the password fields shown as text. An ``<iframe>`` whose document cannot
-        be shown to be in scope counts as outside.
+        Returns whether one of them is showing its content as text.
         """
-        frames = await _frames(cdp)
         sessions: list[Any] = []
-        attached = False
-        outside: list[dict[str, float]] = []
-        revealed: list[dict[str, float]] = []
         try:
-            pending = [(cdp, next(iter(frames)))]  # a process and the frame at its root
-            while pending:
-                session, root = pending.pop()
+            frames = await self._every_frame(context, page, cdp, sessions)
+            main = next(iter(frames))
+            roots: dict[Any, str] = {}  # one process each, and the frame at its root
+            for frame, (session, _) in frames.items():
+                roots.setdefault(session, frame)
+            revealed = False
+            for session, root in roots.items():
                 nodes = await _nodes(session)
                 parents = _parents(nodes)
                 documents = {  # each frame's document -> the frame
@@ -537,28 +539,69 @@ class References:
                 }
                 for node in nodes:
                     frame = _nearest(node["nodeId"], parents, documents, root)
-                    if frame not in frames or not (
-                        frame == root or self._in_scope(frames[frame][1])
-                    ):
-                        continue  # nothing is read from it
-                    if node.get("localName") == "input":
-                        loader = frames[frame][1]["loaderId"]
-                        if await self._shows_secret(session, frame, loader, node):
-                            revealed.extend(await self._places(session, node, cdp, sessions))
-                    if not _holds_frame(node, frame):
+                    if node.get("localName") != "input" or frame not in frames:
                         continue
-                    child = node.get("frameId", "")
-                    if child not in frames and not attached:
-                        attached = True
-                        frames |= await self._remote_frames(context, page, sessions)
-                    if child in frames and self._in_scope(frames[child][1]):
-                        if "contentDocument" not in node:  # a process of its own
-                            pending.append((frames[child][0], child))
-                    else:
-                        outside.extend(await self._places(session, node, cdp, sessions))
+                    if frame != main and not self._in_scope(frames[frame][1]):
+                        continue  # nothing is read from it
+                    loader = frames[frame][1]["loaderId"]
+                    revealed |= await self._shows_secret(session, frame, loader, node)
+            return revealed
         finally:
             await _detach(sessions)
-        return outside, revealed
+
+    async def capture(self, context: Any, page: Any, cdp: Any, area: dict[str, float]) -> bytes:
+        """PNG of ``area`` of the top page's viewport, unless the page must not be pictured.
+
+        Scripts are off meanwhile, so the page cannot change between the checks and the
+        picture, nor react to it. CSS animations go on: nothing here depends on positions.
+        """
+        sessions: list[Any] = []
+        try:
+            await self._every_frame(context, page, cdp, sessions)
+            processes = [cdp, *sessions]
+            try:
+                for session in processes:
+                    await session.send(_SCRIPTS, {"value": True})
+                await self._require_picturable(context, page, cdp)
+                metrics = await cdp.send("Page.getLayoutMetrics")
+                view = metrics["cssVisualViewport"]
+                clip = {
+                    **area,
+                    "x": area["x"] + view["pageX"],
+                    "y": area["y"] + view["pageY"],
+                    "scale": 1,
+                }
+                shot = await cdp.send("Page.captureScreenshot", {"format": "png", "clip": clip})
+                await self._require_picturable(context, page, cdp)
+            finally:
+                for session in processes:
+                    with contextlib.suppress(Exception):  # its frame may be gone
+                        await session.send(_SCRIPTS, {"value": False})
+        finally:
+            await _detach(sessions)
+        return base64.b64decode(shot["data"])
+
+    async def _require_picturable(self, context: Any, page: Any, cdp: Any) -> None:
+        sessions: list[Any] = []
+        try:
+            frames = await self._every_frame(context, page, cdp, sessions)
+        finally:
+            await _detach(sessions)
+        inner = list(frames.values())[1:]
+        # A frame that Playwright knows of and CDP does not show cannot be vouched for.
+        if len(frames) < len(page.frames) or not all(self._in_scope(info) for _, info in inner):
+            raise RefError(_NO_PICTURE)
+        if await self.survey(context, page, cdp):
+            raise RefError("the picture would show a password field that was revealed")
+
+    async def _every_frame(
+        self, context: Any, page: Any, cdp: Any, sessions: list[Any]
+    ) -> dict[str, tuple[Any, dict[str, Any]]]:
+        """The page's frame tree, as CDP reports it, processes of their own included."""
+        frames = await _frames(cdp)
+        if len(page.frames) > 1:
+            frames |= await self._remote_frames(context, page, sessions)
+        return frames
 
     def _note(self, loader: str, node: dict[str, Any]) -> bool:
         """Whether the DOM node is a password field, remembering it if it is one now."""
@@ -580,19 +623,6 @@ class References:
         target = _Target(cdp, frame, loader, node["backendNodeId"], "", "")
         element = await self._object(target, target.node, world)
         return bool(await self._call(target, element, "function () { return this.value !== ''; }"))
-
-    async def _places(
-        self, cdp: Any, node: dict[str, Any], main: Any, sessions: list[Any]
-    ) -> list[dict[str, float]]:
-        """Where a node is drawn in the top page's viewport; nowhere if it is not rendered."""
-        try:
-            found = await cdp.send("DOM.getContentQuads", {"backendNodeId": node["backendNodeId"]})
-        except Exception as error:
-            if "Could not compute" in str(error):
-                return []
-            raise
-        left, top = await self._offset(cdp, main, sessions)
-        return [_box(quad, left, top) for quad in found["quads"]]
 
     async def is_secret(self, cdp: Any, element: Any) -> bool:
         """Whether the Playwright element is a field whose value only the person may see."""

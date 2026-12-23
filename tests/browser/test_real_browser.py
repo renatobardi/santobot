@@ -227,6 +227,17 @@ def site() -> Iterator[Site]:
                 "<input id='sly' aria-label='Sly' onfocus=\"this.type='password'\"/>"
                 "</body></html>"
             )
+            pages["/caret"] = (
+                "<title>Caret</title><input id=q><p id=log></p>"
+                f"<iframe id=f style=display:none src='{state.other('/inner?away')}'></iframe>"
+                "<script>new MutationObserver(()=>{f.style.display="
+                "q.style.caretColor?'block':'none'; log.textContent+='touched '})"
+                ".observe(q,{attributes:true})</script>"
+            )
+            pages["/unseen"] = "".join(
+                f"<iframe style='{style}' src='{state.other('/inner?away')}'></iframe>"
+                for style in ("position:absolute;left:-5000px",)
+            )
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
                 f"<iframe src='{state.other('/inner?away')}'></iframe>"
@@ -845,6 +856,7 @@ async def test_fill_stays_out_of_frames_outside_the_scope(
 async def test_screenshot_of_the_visible_area_and_of_an_element(
     site: Site, session: BrowserSession
 ) -> None:
+    session.is_allowed = lambda url: True  # the page ends in a frame of another site
     await session.goto(site.ok("/shot"))
     whole = await session.screenshot()
     assert whole.png.startswith(b"\x89PNG") and png_size(whole.png) == (1280, 720)
@@ -869,29 +881,45 @@ async def test_screenshot_by_reference_is_placed_right_across_processes(
     assert by_ref == await session._page.screenshot(clip=area, scale="css")
 
 
-async def test_screenshot_never_holds_a_frame_outside_the_scope(
-    site: Site, session: BrowserSession
+@pytest.mark.parametrize("path", ["/frames", "/nest", "/shot", "/unseen", "/caret"])
+async def test_no_picture_of_a_page_that_has_a_frame_outside_the_scope(
+    site: Site, session: BrowserSession, path: str
 ) -> None:
     session.is_allowed = lambda url: url_host(url) == "127.0.0.1"
-    outside = "frame outside the approved sites"
-    await session.goto(site.ok("/frames"))
-    with pytest.raises(BrowserError, match=outside):
-        await session.screenshot()
-    with pytest.raises(BrowserError, match=outside):
-        await session.screenshot(selector="body")
-    with pytest.raises(BrowserError, match=_NO_FRAMES):
-        await session.screenshot(selector=_in_frame(1, "button"))
-    assert (await session.screenshot(selector="iframe >> nth=0")).png
+    await session.goto(site.ok(path))
+    for attempt in (session.screenshot, lambda: session.screenshot(selector="body")):
+        with pytest.raises(BrowserError, match=r"embeds a frame.*visible or not"):
+            await attempt()
 
-    await session.goto(site.ok("/nest"))  # a frame outside, inside one that is not
-    with pytest.raises(BrowserError, match=outside):
-        await session.screenshot()
 
-    await session.goto(site.ok("/shot"))  # the frame is far below the fold
+async def test_taking_a_picture_touches_nothing_on_the_page(
+    site: Site, session: BrowserSession
+) -> None:
+    session.is_allowed = lambda url: True
+    await session.goto(site.ok("/caret"))
     assert (await session.screenshot()).png
-    await session.scroll("down", 5000)
-    with pytest.raises(BrowserError, match=outside):
-        await session.screenshot()
+    assert "touched" not in (await session.snapshot()).text
+
+
+async def test_page_scripts_are_off_while_a_picture_is_taken(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/form"))
+    assert session._cdp is not None
+    send = session._cdp.send
+    calls: list[tuple[str, Any]] = []
+
+    async def noting(method: str, params: Any = None) -> Any:
+        if method in ("Emulation.setScriptExecutionDisabled", "Page.captureScreenshot"):
+            calls.append((method, (params or {}).get("value")))
+        return await send(method, params)
+
+    session._cdp.send = noting
+    await session.screenshot()
+    switch = "Emulation.setScriptExecutionDisabled"
+    assert calls == [(switch, True), ("Page.captureScreenshot", None), (switch, False)]
+    await session.click("button[type=button]")  # the page's script runs again
+    assert "sent" in (await session.snapshot()).text
 
 
 async def test_screenshot_places_frames_nested_in_another_process_correctly(
