@@ -1478,3 +1478,39 @@ def test_owning_a_file_is_enough_whatever_its_mode(
     monkeypatch.setattr(linux.os, "access", lambda path, mode: False)
     assert linux.user_writable(program, "/home/nobody")
     assert not linux.user_writable(Path("/etc/hosts"), "/home/nobody")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="an Exec line has POSIX paths")
+@pytest.mark.parametrize("change", ["rewritten", "replaced", "gone", "link"])
+@pytest.mark.parametrize("by_name", [False, True])
+def test_a_program_changed_after_approval_is_not_launched(
+    tmp_path: Path, change: str, by_name: bool
+) -> None:
+    program = tmp_path / "bin" / "tool"
+    program.parent.mkdir()
+    program.write_text("one")
+    entry(tmp_path / "system", "x", f"Name=X\nExec={'tool' if by_name else program}")
+    run = Launcher()
+    env = {"XDG_DATA_DIRS": str(tmp_path / "system")}
+    backend, _ = make(
+        env=env,
+        run=run,
+        which=lambda name: str(program) if name == "tool" else f"/usr/bin/{name}",
+        protected=lambda path: True,
+    )
+    resolved = backend.resolve_app("x")
+    if change == "rewritten":
+        program.write_text("two!")
+    elif change == "gone":
+        program.unlink()
+    else:
+        other = program.with_name("other")
+        other.write_text("one")
+        program.unlink()
+        if change == "replaced":
+            other.rename(program)
+        else:
+            program.symlink_to(other)
+    with pytest.raises(ComputerUnavailable, match="mudou"):
+        backend.launch_app(resolved)
+    assert run.calls == []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import ntpath
 import os
 import re
@@ -460,8 +461,11 @@ class WindowsNative:
     def real_path(self, path: str) -> str:
         return os.path.realpath(path)
 
-    def identity(self, path: str) -> tuple[int, ...]:
-        return file_identity(path)
+    def identity(self, path: str) -> tuple[object, ...]:
+        """Times are no proof here (``st_ctime`` is the creation), so the contents are hashed."""
+        with open(path, "rb") as file:
+            digest = hashlib.file_digest(file, "sha256").hexdigest()
+        return (*file_identity(path), digest)
 
     def start(self, path: str, environment: dict[str, str]) -> None:
         if sys.platform != "win32":
@@ -651,7 +655,7 @@ class WindowsBackend:
             place = ntpath.dirname(place)
         return False
 
-    def _identity(self, path: str) -> tuple[str, tuple[int, ...]]:
+    def _identity(self, path: str) -> tuple[str, tuple[object, ...]]:
         real = self._native.real_path(path)
         return str(real), self._native.identity(real)
 

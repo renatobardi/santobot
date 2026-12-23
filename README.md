@@ -231,8 +231,16 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
   instalados pelo usuário (`~/.local/share/applications`, Flatpak do usuário) **não podem ser
   abertos por um agente**. Um programa que você pode alterar sempre pergunta; entradas
   `DBusActivatable` não são abertas e `Terminal=true` sempre pergunta. Nada dentro da pasta de um
-  agente ou de `~/.santobot` é aberto. O que mudou entre a aprovação e a abertura não é aberto (no
-  macOS a assinatura de código **não** é conferida). "Poder alterar" inclui ser o dono do arquivo ou
+  agente ou de `~/.santobot` é aberto.
+- **O que se confere de novo antes de abrir** (se mudou, não abre):
+  - **macOS:** caminho real, dispositivo e inode do pacote e do executável principal; tamanho e
+    datas do executável. **Não** se conferem bibliotecas, *helpers* e recursos dentro do pacote,
+    nem a assinatura de código.
+  - **Windows:** caminho real, volume e índice do arquivo, tamanho, datas e SHA-256 do `.exe`.
+    **Não** se conferem as DLLs e outros arquivos ao lado dele.
+  - **Linux:** o texto da entrada `.desktop` e o arquivo do programa do `Exec=` (caminho real,
+    dispositivo, inode, tamanho e datas). **Não** se conferem as bibliotecas e os scripts que o
+    programa carrega, nem arquivos citados nos argumentos. "Poder alterar" inclui ser o dono do arquivo ou
   de uma pasta acima dele, qualquer que seja o modo. Limite no macOS: um app de root direto em
   `/Applications` pode ser renomeado e substituído por um usuário administrador, o que o SantoBot não
   impede.

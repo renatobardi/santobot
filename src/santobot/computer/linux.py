@@ -33,6 +33,7 @@ from santobot.computer.backend import (
     Resolved,
     ScreenWindow,
     WindowInfo,
+    file_identity,
     launch_environment,
     matches_shortcut,
     perform_drag,
@@ -657,6 +658,15 @@ def _run(argv: list[str], environment: dict[str, str]) -> int:
     ).returncode
 
 
+def _identity_of(program: str) -> tuple[str, tuple[int, ...]] | None:
+    """The real file a program name stands for, and what tells whether it is still that one."""
+    try:
+        real = os.path.realpath(program, strict=True)
+        return real, file_identity(real)
+    except OSError:
+        return None
+
+
 def _files_of(entry: _Entry, program: str) -> tuple[str, ...]:
     """The entry, its program and every path its command line names."""
     words = shlex.split(entry.exec_line)
@@ -1038,9 +1048,7 @@ class LinuxBackend:
                 "a entrada é ativada por D-Bus (DBusActivatable): o que abriria pode não ser o "
                 "Exec mostrado, por isso o SantoBot não a abre"
             )
-        program = entry.executable
-        if not posixpath.isabs(program):
-            program = self._which(program) or ""
+        program = self._program(entry)
         reason = None
         if program and self._writable(Path(program)):
             reason = "O programa está num local que você pode alterar: confira."
@@ -1048,19 +1056,30 @@ class LinuxBackend:
         return Resolved(
             app,
             path=str(entry.path),
-            handle=(entry.path, entry.text),
+            handle=(entry.path, entry.text, _identity_of(program)),
             ask_reason=reason,
             command=entry.exec_line,
             files=_files_of(entry, program),
             runs_commands=entry.in_terminal,
         )
 
+    def _program(self, entry: _Entry) -> str:
+        """Full path of what ``Exec`` starts; empty if it cannot be found."""
+        if posixpath.isabs(entry.executable):
+            return entry.executable
+        return self._which(entry.executable) or ""
+
     def launch_app(self, resolved: Resolved) -> None:
-        path, approved = cast("tuple[Path, str]", resolved.handle)
+        path, approved, program = cast("tuple[Path, str, object]", resolved.handle)
         name = resolved.app.name
         current = _read_entry(path)
-        if current is None or current.text != approved or not self._system(path):
-            raise ComputerUnavailable(f"A entrada de {name} mudou depois da aprovação.")
+        if (
+            current is None
+            or current.text != approved
+            or not self._system(path)
+            or _identity_of(self._program(current)) != program
+        ):
+            raise ComputerUnavailable(f"{name} mudou depois da aprovação.")
         gio = self._which("gio")
         if gio is None:
             raise ComputerUnavailable("Programa `gio` não encontrado (pacote libglib2.0-bin).")

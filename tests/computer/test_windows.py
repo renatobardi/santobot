@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -676,3 +677,17 @@ def test_the_owner_is_compared_with_the_user_of_the_process(user: int, owned: bo
 def test_an_owner_that_cannot_be_told_counts_as_the_user(failing: str) -> None:
     library = Security(user=8, failing=failing)
     assert windows.owned_by_user("a.exe", library, library)
+
+
+def test_a_rewrite_with_the_same_size_and_times_is_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On Windows ``st_ctime`` is when the file was created: only its contents tell."""
+    program = tmp_path / "a.exe"
+    program.write_bytes(b"good")
+    monkeypatch.setattr(windows, "file_identity", lambda path: (1, 2, 4, 5, 6))  # nothing moves
+    native = object.__new__(windows.WindowsNative)
+    before = native.identity(str(program))
+    assert before == native.identity(str(program))
+    program.write_bytes(b"evil")
+    assert native.identity(str(program)) != before
