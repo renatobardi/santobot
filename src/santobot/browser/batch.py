@@ -25,7 +25,8 @@ _SNAPSHOT = "santo_browser_snapshot"
 _READING = frozenset((_SNAPSHOT, "santo_browser_read", "santo_browser_tabs"))  # given in full
 _MAX_STEPS = 20
 _MAX_ANSWER = 60_000  # characters; a reading alone may be a third of it
-_MAX_BRIEF = 1000
+_MAX_LINE = 200  # of a brief: a title or an address the page chose takes no more
+_MAX_BRIEF = 600  # of a brief, and again of its news
 _MAX_REASON = 2000  # enough for what ``fill`` says of its fields
 _CUT = "…[cut: the answer is at its size limit]"
 _DESCRIPTION = (
@@ -165,8 +166,10 @@ async def _run(
         done.append(_Done(heading, brief, text if tool in _READING else ""))
 
     closing = ""
-    wanted = not sealed and (not done or steps[len(done) - 1][0] != _SNAPSHOT)
-    if wanted and not stopped and not (stopped := interrupted()):
+    wanted = not stopped and not sealed and steps[len(done) - 1][0] != _SNAPSHOT
+    if wanted and (why := interrupted()):
+        closing = f"no snapshot of the selected tab: {why}"
+    elif wanted:
         last = {"step": "snapshot", "of": total}
         result, failed = await registry.invoke(agent_id, _SNAPSHOT, {}, batch=last)
         text = result.text if isinstance(result, ToolResult) else result
@@ -185,10 +188,11 @@ def _stopped_before(number: int, total: int, why: str) -> str:
 
 def _brief(text: str, news: str) -> str:
     """Where the page is, or that it wrote: what comes before the content, and the news."""
-    head = text.removesuffix(news).partition("\n\n")[0][:_MAX_BRIEF]
-    if WAITS in text and WAITS not in head:
-        head = f"{head}\n{WAITS}"
-    return head + news
+    head = text.removesuffix(news).replace(WAITS, "").partition("\n\n")[0]
+    head = "\n".join(line[:_MAX_LINE] for line in head.split("\n"))[:_MAX_BRIEF].rstrip("\n")
+    if WAITS in text:
+        head = f"{head}\n{WAITS}".lstrip("\n")
+    return head + news[:_MAX_BRIEF]
 
 
 def _indented(text: str) -> str:

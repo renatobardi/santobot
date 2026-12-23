@@ -553,3 +553,29 @@ async def test_waiting_for_the_person_is_not_work(app: App) -> None:
     app.answer(row)
     result, _ = await call
     assert str(result).startswith("All 3 steps ran.")
+
+
+async def test_a_brief_keeps_the_address_and_stays_small(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def huge(self: FakeSession) -> PageSnapshot:
+        notes = tuple(f"note {n} {'y' * 300}" for n in range(24))
+        return PageSnapshot(self.url, "T" * 5000, "body text", notes=notes)
+
+    monkeypatch.setattr(FakeSession, "reload", huge)
+    text = await app.run(OPEN, *[step("reload")] * 19)
+    assert text.count(f"  URL: {A}") >= 20
+    assert len(text) <= 60_000
+    assert text.endswith("- tree None")
+
+
+async def test_an_interruption_after_the_last_step_says_why_there_is_no_snapshot(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def meanwhile() -> None:
+        app.core.supervisor.pause(app.agent)
+
+    during_reload(monkeypatch, meanwhile)
+    result, _ = await (await app.start(OPEN, step("reload")))
+    assert str(result).startswith("All 2 steps ran.")
+    assert str(result).endswith("no snapshot of the selected tab: the agent was paused")
