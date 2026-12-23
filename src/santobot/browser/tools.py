@@ -9,7 +9,7 @@ import socket
 import time
 from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from santobot.agents import AgentStore
 from santobot.browser.channels import detect_channel
@@ -25,6 +25,7 @@ from santobot.computer.capture import png_size
 from santobot.gate import Gate
 from santobot.paths import ensure_private_dir
 from santobot.permissions.rules import Action, RuleKind
+from santobot.redact import redact
 from santobot.tools import JsonDict, Tool, ToolError, ToolRegistry
 
 _Operation = Callable[[BrowserSession], Awaitable[PageSnapshot]]
@@ -57,6 +58,14 @@ def _port(url: str) -> int:
     if parts.port is not None:
         return parts.port
     return 443 if parts.scheme == "https" else 80
+
+
+def _without_secrets(session: BrowserSession, url: str) -> str:
+    """``url`` as it may be stored or shown: a page chose it, and may have put a password in it."""
+    parts = urlsplit(url)
+    rest = urlunsplit(("", "", parts.path, parts.query, parts.fragment))
+    host = parts.netloc.rpartition("@")[2]  # never a user name or password before the host
+    return f"{parts.scheme}://{host}{redact(session.redact(rest))}"
 
 
 def _scope(url: str) -> str:
@@ -131,7 +140,9 @@ class BrowserManager:
             if isinstance(result, BaseException):
                 raise result
 
-    async def _approve(self, agent_id: str, url: str) -> None:
+    async def _approve(self, agent_id: str, url: str, shown: str = "") -> None:
+        """Ask to let the agent into ``url``; ``shown`` is what is kept and displayed of it."""
+        shown = shown or url
         scope = _scope(url)  # reject before anyone is asked
         if self._is_forbidden(url):
             raise ToolError("Acesso ao painel do próprio SantoBot não é permitido.")
@@ -139,9 +150,9 @@ class BrowserManager:
         approved = self._hosts.setdefault(agent_id, set())
         await self._gate.require(
             agent_id,
-            Action(RuleKind.BROWSER, url),
+            Action(RuleKind.BROWSER, shown),
             title=f"Navegar para {scope}",
-            detail={"url": url},
+            detail={"url": shown},
         )
         approved.add(scope)
 
@@ -186,12 +197,13 @@ class BrowserManager:
         try:
             return await operation(session)
         except NavigationBlocked as blocked:
-            await self._approve(agent_id, blocked.url)
+            await self._approve(agent_id, blocked.url, _without_secrets(session, blocked.url))
             try:
                 return await session.goto(blocked.url)
             except NavigationBlocked as again:
+                shown = _without_secrets(session, again.url)
                 raise ToolError(
-                    f"navigation blocked again, on the way to {session.redact(again.url)}; "
+                    f"navigation blocked again, on the way to {shown}; "
                     "open that URL with santo_browser_open if you need it"
                 ) from again
 
