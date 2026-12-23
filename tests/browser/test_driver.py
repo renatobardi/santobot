@@ -658,6 +658,12 @@ async def test_cancelled_launch_stops_playwright(
         r'body >> internal:has="input[\u0076alue^=h]"',
         "_react=Input[value^='h']",
         "_vue=input[name='x']",
+        'input:not([a="/*"])[value^="h"]:not([a="*/"])',  # strings that look like a comment
+        'xpath=//input["/*"][starts-with(@value,"h")]["*/"]',
+        'input:not([a="/*"])[/**/value^="h"]',
+        r'body >> internal:has="input[/**/value^=h]"',
+        "internal:has=\"_react=X[props.value ^= 'h']\"",
+        'body >> internal:and="_vue=x"',
     ],
 )
 async def test_a_selector_may_not_test_a_value(session: FakeSession, selector: str) -> None:
