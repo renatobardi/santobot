@@ -116,6 +116,11 @@ horário): o disparo fica marcado como perdido.
 Corpo do webhook, saída anterior e mensagem entram no pedido marcados como dado não confiável — o
 que não impede injeção de prompt: prefira rotinas com poucas permissões.
 
+Rotina disparada por acontecimento roda só na fila do agente, com o modo e as aprovações dele: a
+execução avulsa (`devin -p`) não se isola da rede. Só rotinas por relógio podem usá-la; em somente
+leitura ela não escreve, não executa comandos, não usa MCP, busca web nem subagentes e só lê a pasta
+de trabalho, mas o navegador de prévia do Devin ainda abre qualquer URL.
+
 **Proatividade**: o agente pode agendar o próprio retorno (`santo_followup_create`), uma rotina de
 uma vez marcada “criada pelo agente”, só para si: até 10 pendentes, de 60 s a 30 dias à frente, e no
 máximo 5 retornos seguidos e 20 disparos por pedido original seu. Em `ask` e `accept_edits` agendar
