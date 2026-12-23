@@ -620,7 +620,7 @@ def test_the_real_commands_as_processes(tmp_path: Path) -> None:
     env = {**os.environ, "SANTOBOT_HOME": str(home), "PYTHONUNBUFFERED": "1"}
     command = [sys.executable, "-m", "santobot"]
     serving = subprocess.Popen(
-        [*command, "serve", "--scripts"], stdout=subprocess.PIPE, text=True, env=env
+        [*command, "serve", "--scripts", "--port", "0"], stdout=subprocess.PIPE, text=True, env=env
     )
     try:
         assert serving.stdout is not None

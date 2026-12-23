@@ -1,28 +1,35 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
+import inspect
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
 from fakes.fake_provider import FakeDevin, FakeProvider
+from santobot import core as core_module
+from santobot import credential as credential_module
 from santobot.db import Database
 from santobot.web import server
 from santobot.web.auth import Keys
-from santobot.web.server import Running, serve
+from santobot.web.server import DEFAULT_PORT, PortUnavailable, Running, serve
 from web import COOKIE, Reply, Site, eventually, fetch
 
 
 async def start(home: Path, **options: Any) -> tuple[asyncio.Task[None], Running]:
     ready: asyncio.Future[Running] = asyncio.get_running_loop().create_future()
+    options.setdefault("port", 0)  # never the real one: the owner's own serve may be up
     task = asyncio.create_task(serve(home, ready=ready.set_result, **options))
     await asyncio.wait({task, ready}, return_when=asyncio.FIRST_COMPLETED)
     if task.done():
@@ -128,6 +135,142 @@ async def test_the_secrets_are_redacted_from_the_audit(
     await stop(task)
 
 
+def free_port() -> int:
+    """One to choose in a test, given back at once. Never the default."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port: int = sock.getsockname()[1]
+    return port
+
+
+def test_the_port_is_fixed_by_default() -> None:
+    assert DEFAULT_PORT == 28657
+    assert inspect.signature(serve).parameters["port"].default == DEFAULT_PORT
+
+
+async def test_port_zero_asks_the_system_for_a_random_one(tmp_path: Path) -> None:
+    first, one = await start(tmp_path / "a", provider_factory=FakeDevin().factory, port=0)
+    second, other = await start(tmp_path / "b", provider_factory=FakeDevin().factory, port=0)
+    assert one.port != other.port and 0 not in (one.port, other.port)
+    await stop(first)
+    await stop(second)
+
+
+async def test_everything_follows_the_chosen_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    forbidden: list[tuple[int, ...]] = []
+    manager = core_module.BrowserManager
+
+    def spy(**options: Any) -> Any:
+        forbidden.append(tuple(options["forbidden_ports"]))
+        return manager(**options)
+
+    monkeypatch.setattr(core_module, "BrowserManager", spy)
+    port = free_port()
+    devin = FakeDevin()
+    home = tmp_path / "home"
+    task, running = await start(home, provider_factory=devin.factory, scripts=True, port=port)
+    assert running.port == port
+    assert running.url == f"http://127.0.0.1:{port}/?token={running.token}"
+    assert forbidden == [(port,)]  # agents' browsers stay away from the panel
+    assert credential_module.read(home).port == port
+    browser = Browser(running)
+    await browser.open(running.url)
+    await browser.post("/agents", "name=Ana")
+    await browser.post("/agents/ana/messages", "prompt=oi")
+    await eventually(lambda: bool(devin.spawned and devin.last.prompts))
+    assert devin.last.mcp_servers[0].env["SANTOBOT_BRIDGE_URL"] == f"http://127.0.0.1:{port}"
+    for host, status in ((f"localhost:{port}", 200), (f"127.0.0.1:{DEFAULT_PORT}", 400)):
+        reply = await asyncio.to_thread(
+            fetch, port, "GET", "/", headers={**browser._headers, "Host": host}
+        )
+        assert reply.status == status, host
+    await stop(task)
+
+
+async def test_the_next_serve_gets_the_same_port_at_once(tmp_path: Path) -> None:
+    port = free_port()
+    task, running = await start(tmp_path / "home", provider_factory=FakeDevin().factory, port=port)
+    assert running.port == port
+    # Left open, so that the server is who closes: the port stays in TIME_WAIT for a while.
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+
+    def ask() -> None:
+        connection.request("GET", "/")
+        connection.getresponse().read()
+
+    await asyncio.to_thread(ask)
+    await stop(task)
+    connection.close()
+    task, running = await start(tmp_path / "home", provider_factory=FakeDevin().factory, port=port)
+    assert running.port == port
+    assert (await Browser(running).open(running.url)).status == 200
+    await stop(task)
+
+
+async def test_a_port_held_by_another_program_stops_the_start(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    with socket.create_server(("127.0.0.1", 0)) as other:
+        port = other.getsockname()[1]
+        with pytest.raises(PortUnavailable, match=rf"porta {port}\b.*--port"):
+            task, _ = await start(home, provider_factory=FakeDevin().factory, port=port)
+            await stop(task)  # it started elsewhere: end it, the assertion is what fails
+    assert not home.exists()  # nothing of the data was touched
+
+
+async def test_a_second_serve_leaves_the_first_one_alone(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    port = free_port()
+    task, running = await start(home, provider_factory=FakeDevin().factory, scripts=True, port=port)
+    kept = credential_module.read(home)
+    with pytest.raises(PortUnavailable, match=str(port)):
+        second, _ = await start(home, provider_factory=FakeDevin().factory, port=port)
+        await stop(second)
+    assert credential_module.read(home) == kept
+    assert (await Browser(running).open(running.url)).status == 200
+    await stop(task)
+
+
+async def test_nobody_else_can_take_the_port_while_it_serves(tmp_path: Path) -> None:
+    port = free_port()
+    task, running = await start(tmp_path / "home", provider_factory=FakeDevin().factory, port=port)
+    assert running.port == port
+    with socket.socket() as intruder:
+        # On Windows this is what would let a second program share the port.
+        intruder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        with pytest.raises(OSError):
+            intruder.bind(("127.0.0.1", port))
+    await stop(task)
+
+
+async def test_a_webhook_keeps_its_address_across_a_restart(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    port = free_port()
+    task, running = await start(home, provider_factory=FakeDevin().factory, port=port)
+    assert running.port == port
+    browser = Browser(running)
+    await browser.open(running.url)
+    await browser.post("/agents", "name=Ana")
+    created = await browser.post(
+        "/routines",
+        "agent_id=ana&name=gancho&prompt=olhe&schedule_kind=webhook&runner=queue&timeout_s=60",
+    )
+    address = re.search(r"POST (http://127\.0\.0\.1:\d+/hooks/\d+)", created.text)
+    token = re.search(r'id="hook-token">([\w-]{40,})<', created.text)
+    assert address is not None and token is not None, created.text
+    await stop(task)
+
+    task, _ = await start(home, provider_factory=FakeDevin().factory, port=port)
+    url = urlsplit(address[1])
+    assert url.port == port
+    reply = await asyncio.to_thread(
+        fetch, port, "POST", url.path, body=b"oi", headers={"X-SantoBot-Hook-Token": token[1]}
+    )
+    assert reply.status == 202
+    await stop(task)
+
+
 async def test_open_uses_the_browser_only_when_asked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -157,7 +300,7 @@ async def test_a_failed_start_releases_everything(
     monkeypatch.setattr(Database, "close", spy)
     monkeypatch.setattr(server, "create_app", fail)
     with pytest.raises(RuntimeError, match="no app"):
-        await serve(tmp_path / "home", provider_factory=FakeDevin().factory)
+        await serve(tmp_path / "home", port=0, provider_factory=FakeDevin().factory)
     assert len(closed) == 1
 
 
@@ -168,7 +311,7 @@ async def test_a_failed_start_releases_everything(
 )
 def test_the_real_command_ends_well_on_signals(tmp_path: Path, name: str, background: bool) -> None:
     home = tmp_path / "home"
-    command = [sys.executable, "-m", "santobot", "serve", "--home", str(home)]
+    command = [sys.executable, "-m", "santobot", "serve", "--port", "0", "--home", str(home)]
     if background:  # what a script's `santobot serve &` starts with
         command = ["/bin/sh", "-c", "trap '' INT; exec \"$@\"", "sh", *command]
     process = subprocess.Popen(
