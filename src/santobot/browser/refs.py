@@ -110,7 +110,21 @@ _TOO_LARGE = (
     "nor acted on: open another page"
 )
 # Cheap enough for every poll of a wait; the full look is the survey's.
-_COUNT = "document.getElementsByTagName('*').length"
+# Counts a document's nodes of every kind, open shadow trees included, and stops past the cap.
+_COUNT = f"""(() => {{
+  const shadow = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot').get;
+  const roots = [document];
+  let count = 0;
+  while (roots.length) {{
+    const walker = document.createTreeWalker(roots.pop());
+    for (let node = walker.currentNode; node; node = walker.nextNode()) {{
+      if (++count > {_MAX_NODES}) return count;
+      const root = node instanceof Element && shadow.call(node);
+      if (root) roots.push(root);
+    }}
+  }}
+  return count;
+}})()"""
 _FILLED_NOW = (
     "[...document.querySelectorAll('input[type=password], input[autocomplete$=-password i]')]"
     ".some(field => field.value !== '')"
@@ -597,12 +611,10 @@ class References:
             roots: dict[Any, str] = {}  # one process each, and the frame at its root
             for frame, (session, _) in frames.items():
                 roots.setdefault(session, frame)
+            await self._require_small(frames, main)
             filled = False
             seen = 0
             for session, root in roots.items():
-                # Counted first: asking for the nodes of a huge page is what takes the memory.
-                if await self._evaluate_in(session, root, _COUNT) > _MAX_NODES:
-                    raise RefError(_TOO_LARGE)
                 nodes = await _nodes(session)
                 parents = _parents(nodes)
                 documents = {  # each frame's document -> the frame
@@ -629,6 +641,18 @@ class References:
             return filled
         finally:
             await _detach(sessions)
+
+    async def _require_small(
+        self, frames: dict[str, tuple[Any, dict[str, Any]]], main: str
+    ) -> None:
+        """Counted first: asking for the nodes of a huge page is what takes the memory."""
+        total = 0
+        for frame, (session, info) in frames.items():
+            if frame != main and not self._in_scope(info):
+                continue
+            total += await self._evaluate_in(session, frame, _COUNT)
+            if total > _MAX_NODES:
+                raise RefError(_TOO_LARGE)
 
     async def capture(self, cdp: Any, area: dict[str, float]) -> bytes:
         """PNG of ``area`` of the top page's viewport: everything on screen there.

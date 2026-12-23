@@ -269,6 +269,10 @@ def site() -> Iterator[Site]:
                 "root.querySelector('button').onclick=()=>n.textContent++</script>"
             )
             pages["/removable"] = "<title>Removable</title><iframe src=/pressme></iframe>"
+            pages["/large/frame"] = "<iframe src=/huge></iframe>"
+            pages["/large/text"] = "<b>x</b>" * 30_000  # 30,000 elements, twice as many nodes
+            pages["/large/half"] = "<b>x</b>" * 15_000
+            pages["/large/halves"] = "<iframe src=/large/half></iframe>" * 2
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
@@ -2102,3 +2106,26 @@ async def test_a_frame_removed_after_a_press_does_not_pass_for_a_navigation(
         page.keyboard.press = removing_key
         with pytest.raises(BrowserError, match=_ELSEWHERE):
             await session.press_key("Enter")
+
+
+# --- every node of every document counts, and is counted before it is fetched ------------------
+
+
+@pytest.mark.parametrize("path", ["/large/frame", "/large/text", "/large/halves"])
+async def test_the_size_of_a_page_is_counted_in_full_before_its_nodes_are_fetched(
+    site: Site, session: BrowserSession, path: str
+) -> None:
+    await session.goto(site.ok("/"))
+    assert session._cdp is not None
+    send = session._cdp.send
+    fetched: list[str] = []
+
+    async def noting(method: str, params: Any = None) -> Any:
+        if method == "DOM.getFlattenedDocument":
+            fetched.append(method)
+        return await send(method, params)
+
+    session._cdp.send = noting
+    with pytest.raises(BrowserError, match="page too large"):
+        await session.goto(site.ok(path))
+    assert not fetched
