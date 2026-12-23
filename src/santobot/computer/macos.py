@@ -18,6 +18,8 @@ from santobot.computer.backend import (
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    Element,
+    ElementGone,
     ElementSource,
     Resolved,
     ScreenWindow,
@@ -326,6 +328,48 @@ class PyObjCNative:
         length = len(text.encode("utf-16-le")) // 2
         self._quartz.CGEventKeyboardSetUnicodeString(event, length, text)
 
+    def front_pid(self) -> int | None:
+        self._quartz.CFRunLoopRunInMode(self._quartz.kCFRunLoopDefaultMode, 0.01, False)
+        app = self._appkit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        return None if app is None else int(app.processIdentifier())
+
+    def ax_application(self, pid: int) -> Any:
+        services = self._services
+        # On the system-wide element, it holds for every element this process asks about.
+        services.AXUIElementSetMessagingTimeout(
+            services.AXUIElementCreateSystemWide(), AX_TIMEOUT_S
+        )
+        return services.AXUIElementCreateApplication(pid)
+
+    def ax_get(self, element: Any, attribute: str) -> tuple[int, Any]:
+        error, value = self._services.AXUIElementCopyAttributeValue(element, attribute, None)
+        return int(error), value
+
+    def ax_actions(self, element: Any) -> list[str]:
+        error, names = self._services.AXUIElementCopyActionNames(element, None)
+        return [] if error else [str(name) for name in names or ()]
+
+    def ax_pid(self, element: Any) -> int | None:
+        error, pid = self._services.AXUIElementGetPid(element, None)
+        return None if error else int(pid)
+
+    def ax_point(self, value: Any) -> tuple[float, float] | None:
+        kind = self._services.kAXValueCGPointType
+        found, point = self._services.AXValueGetValue(value, kind, None)
+        return (float(point.x), float(point.y)) if found else None
+
+    def ax_size(self, value: Any) -> tuple[float, float] | None:
+        kind = self._services.kAXValueCGSizeType
+        found, size = self._services.AXValueGetValue(value, kind, None)
+        return (float(size.width), float(size.height)) if found else None
+
+    def ax_focus(self, element: Any) -> None:
+        # A failure shows: the focus is looked at again before anything is typed.
+        self._services.AXUIElementSetAttributeValue(element, "AXFocused", True)
+
+    def ax_same(self, one: Any, other: Any) -> bool:
+        return bool(one == other)  # pyobjc compares these with CFEqual
+
     def post(self, event: Any) -> None:
         self._quartz.CGEventPost(self._quartz.kCGHIDEventTap, event)
 
@@ -361,6 +405,127 @@ def _chunks(text: str) -> Iterator[str]:
         yield chunk
 
 
+# How long one accessibility call may wait for the application.
+AX_TIMEOUT_S = 1.0
+# AXError values (checked against ApplicationServices by the tests).
+_AX_OK, _AX_INVALID, _AX_CANNOT, _AX_UNSUPPORTED, _AX_NO_VALUE = 0, -25202, -25204, -25205, -25212
+_SECURE_FIELD = "AXSecureTextField"
+_PRESSABLE = frozenset(
+    [
+        "AXButton",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXPopUpButton",
+        "AXMenuButton",
+        "AXMenuItem",
+        "AXLink",
+        "AXTextField",
+        "AXTextArea",
+        "AXSecureTextField",
+        "AXComboBox",
+        "AXSlider",
+        "AXIncrementor",
+        "AXDisclosureTriangle",
+        "AXColorWell",
+        "AXDateField",
+        "AXCell",
+        "AXRow",
+    ]
+)
+
+
+class MacElements:
+    """The accessibility tree of the front application."""
+
+    def __init__(self, native: Any) -> None:
+        self._native = native
+
+    def target(self) -> object:
+        if not self._native.is_trusted():
+            raise ComputerUnavailable(ACCESSIBILITY_HELP)
+        pid = self._native.front_pid()
+        if pid is None:
+            raise ComputerUnavailable("Não foi possível identificar o app em primeiro plano.")
+        return pid
+
+    def root(self, target: object) -> object:
+        return self._native.ax_application(target)
+
+    def _get(self, handle: object, attribute: str, *, strict: bool = False) -> Any:
+        """``None`` for what there is none of; ``strict``: a failure is not taken for that."""
+        error, value = self._native.ax_get(handle, attribute)
+        if error == _AX_OK:
+            return value
+        if error == _AX_CANNOT:
+            raise ComputerUnavailable("O app não respondeu à leitura de acessibilidade.")
+        if error == _AX_INVALID or (strict and error not in (_AX_NO_VALUE, _AX_UNSUPPORTED)):
+            raise ElementGone(attribute)
+        return None
+
+    def read(self, handle: object) -> Element:
+        role = self._get(handle, "AXRole", strict=True)
+        if not role:
+            raise ElementGone("AXRole")
+        # Strict: what cannot be told from a password field is not read at all.
+        secure = _SECURE_FIELD in (role, self._get(handle, "AXSubrole", strict=True))
+        names = ("AXTitle", "AXDescription", "AXPlaceholderValue")
+        name = next(filter(None, (self._get(handle, key) for key in names)), "")
+        value = ""
+        if not secure:  # never even asked for: the system gives one bullet per character
+            found = self._get(handle, "AXValue")
+            if isinstance(found, bool):
+                found = int(found)
+            if isinstance(found, str | int | float):
+                value = str(found)
+        states = [
+            state
+            for key, when, state in (
+                ("AXEnabled", False, "desativado"),
+                ("AXFocused", True, "focado"),
+                ("AXSelected", True, "selecionado"),
+                ("AXExpanded", True, "expandido"),
+            )
+            if self._get(handle, key) == when
+        ]
+        return Element(
+            str(role),
+            str(name),
+            value,
+            states=tuple(states),
+            bounds=self._bounds(handle),
+            secure=secure,
+            actionable=role in _PRESSABLE or "AXPress" in self._native.ax_actions(handle),
+            owner=self._native.ax_pid(handle),
+        )
+
+    def _bounds(self, handle: object) -> tuple[int, int, int, int] | None:
+        position, size = self._get(handle, "AXPosition"), self._get(handle, "AXSize")
+        if position is None or size is None:
+            return None
+        point, extent = self._native.ax_point(position), self._native.ax_size(size)
+        if point is None or extent is None:
+            return None
+        return round(point[0]), round(point[1]), round(extent[0]), round(extent[1])
+
+    def children(self, handle: object, limit: int) -> Sequence[object]:
+        found = list(self._get(handle, "AXChildren") or ())
+        if found and self._get(handle, "AXRole") == "AXApplication":
+            # The menu bar: its Apple menu names other applications and their documents, and no
+            # click reaches it anyway.
+            found = [child for child in found if self._get(child, "AXRole") != "AXMenuBar"]
+        return found[:limit]
+
+    def focused(self, root: object) -> object | None:
+        found: object | None = self._get(root, "AXFocusedUIElement")
+        return found
+
+    def same(self, one: object, other: object) -> bool:
+        return bool(self._native.ax_same(one, other))
+
+    def focus(self, handle: object) -> None:
+        self._native.ax_focus(handle)
+
+
 class MacBackend:
     exact_capture = False
     threaded_lookups = False
@@ -369,6 +534,7 @@ class MacBackend:
 
     def __init__(self, native: Any = None) -> None:
         self._native: Any = native if native is not None else PyObjCNative()
+        self.elements = MacElements(self._native)
 
     def frontmost_app(self) -> AppInfo:
         name, bundle_id = self._native.frontmost_application()

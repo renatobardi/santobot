@@ -1,0 +1,242 @@
+"""The macOS accessibility reader over a fake native layer: no application is ever read."""
+
+from __future__ import annotations
+
+import sys
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from santobot.computer import macos
+from santobot.computer.backend import ComputerUnavailable, Element, ElementGone
+
+from .test_macos import FakeNative
+
+NO_VALUE, UNSUPPORTED, INVALID, CANNOT, FAILURE = -25212, -25205, -25202, -25204, -25200
+
+
+class AXNative(FakeNative):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.app_element: dict[str, Any] = {"AXRole": "AXApplication", "AXTitle": "TextEdit"}
+        self.asked: list[str] = []
+        self.errors: dict[str, int] = {}
+        self.focused_on: list[object] = []
+        self.pid: int | None = 42
+
+    def front_pid(self) -> int | None:
+        return self.pid
+
+    def ax_application(self, pid: int) -> dict[str, Any]:
+        assert pid == 42
+        return self.app_element
+
+    def ax_get(self, element: dict[str, Any], attribute: str) -> tuple[int, Any]:
+        self.asked.append(attribute)
+        if attribute in self.errors:
+            return self.errors[attribute], None
+        if attribute not in element:
+            return NO_VALUE, None
+        return 0, element[attribute]
+
+    def ax_actions(self, element: dict[str, Any]) -> list[str]:
+        return list(element.get("actions", []))
+
+    def ax_pid(self, element: dict[str, Any]) -> int | None:
+        return 42
+
+    def ax_point(self, value: tuple[int, int]) -> tuple[float, float] | None:
+        return value
+
+    def ax_size(self, value: tuple[int, int]) -> tuple[float, float] | None:
+        return value
+
+    def ax_focus(self, element: object) -> None:
+        self.focused_on.append(element)
+
+    def ax_same(self, one: object, other: object) -> bool:
+        return one is other
+
+
+def reader(**kwargs: Any) -> tuple[Any, AXNative]:
+    native = AXNative(**kwargs)
+    return macos.MacBackend(native).elements, native
+
+
+def test_reads_an_element() -> None:
+    source, _ = reader()
+    button = {
+        "AXRole": "AXButton",
+        "AXTitle": "",
+        "AXDescription": "Salvar",
+        "AXEnabled": False,
+        "AXFocused": True,
+        "AXPosition": (10.4, 20.0),
+        "AXSize": (100.0, 30.0),
+    }
+    assert source.read(button) == Element(
+        "AXButton",
+        "Salvar",
+        states=("desativado", "focado"),
+        bounds=(10, 20, 100, 30),
+        actionable=True,
+        owner=42,
+    )
+
+
+@pytest.mark.parametrize(("value", "shown"), [("texto", "texto"), (1, "1"), (True, "1"), ([], "")])
+def test_reads_plain_values_only(value: object, shown: str) -> None:
+    source, _ = reader()
+    assert source.read({"AXRole": "AXStaticText", "AXValue": value}).value == shown
+
+
+def test_the_action_to_press_makes_anything_actionable() -> None:
+    source, _ = reader()
+    assert source.read({"AXRole": "AXImage", "actions": ["AXPress"]}).actionable
+    assert not source.read({"AXRole": "AXImage"}).actionable
+
+
+@pytest.mark.parametrize(
+    "element",
+    [
+        {"AXRole": "AXTextField", "AXSubrole": "AXSecureTextField", "AXValue": "•••"},
+        {"AXRole": "AXSecureTextField", "AXValue": "•••"},
+    ],
+)
+def test_the_value_of_a_password_field_is_never_asked_for(element: dict[str, Any]) -> None:
+    source, native = reader()
+    read = source.read(element)
+    assert read.secure and read.value == ""
+    assert "AXValue" not in native.asked
+
+
+def test_a_field_that_cannot_be_told_secure_or_not_is_not_read() -> None:
+    source, native = reader()
+    native.errors["AXSubrole"] = FAILURE
+    with pytest.raises(ElementGone):
+        source.read({"AXRole": "AXTextField", "AXValue": "x"})
+    assert "AXValue" not in native.asked
+
+
+@pytest.mark.parametrize(
+    ("error", "raised"), [(INVALID, ElementGone), (CANNOT, ComputerUnavailable)]
+)
+def test_a_vanished_element_and_a_silent_app_are_told_apart(
+    error: int, raised: type[Exception]
+) -> None:
+    source, native = reader()
+    native.errors["AXRole"] = error
+    with pytest.raises(raised):
+        source.read({"AXRole": "AXButton"})
+
+
+def test_an_attribute_that_fails_is_left_empty() -> None:
+    source, native = reader()
+    native.errors["AXTitle"] = FAILURE
+    native.errors["AXValue"] = UNSUPPORTED
+    assert source.read({"AXRole": "AXButton", "AXDescription": "Ok"}).name == "Ok"
+
+
+def test_the_menu_bar_is_not_part_of_the_tree() -> None:
+    # Its Apple menu names other applications and their documents, and no click reaches it.
+    source, native = reader()
+    window, bar = {"AXRole": "AXWindow"}, {"AXRole": "AXMenuBar"}
+    native.app_element["AXChildren"] = [bar, window]
+    assert source.children(source.root(source.target()), 10) == [window]
+    assert source.children({"AXRole": "AXGroup", "AXChildren": [window, bar]}, 1) == [window]
+
+
+def test_the_focused_element_and_focusing() -> None:
+    source, native = reader()
+    field: dict[str, Any] = {"AXRole": "AXTextField"}
+    root = source.root(source.target())
+    assert source.focused(root) is None
+    native.app_element["AXFocusedUIElement"] = field
+    assert source.focused(root) is field
+    source.focus(field)
+    assert native.focused_on == [field]
+    assert source.same(field, field) and not source.same(field, root)
+
+
+def test_needs_accessibility_and_a_front_application() -> None:
+    source, _ = reader(trusted=False)
+    with pytest.raises(ComputerUnavailable, match="Acessibilidade"):
+        source.target()
+    source, native = reader()
+    native.pid = None
+    with pytest.raises(ComputerUnavailable):
+        source.target()
+
+
+class Services:
+    """The signatures of ApplicationServices, as pyobjc exposes them."""
+
+    kAXValueCGPointType, kAXValueCGSizeType = 1, 2
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+
+    def AXUIElementCreateSystemWide(self) -> str:
+        return "system"
+
+    def AXUIElementCreateApplication(self, pid: int) -> str:
+        return f"app {pid}"
+
+    def AXUIElementSetMessagingTimeout(self, element: str, seconds: float) -> int:
+        self.calls.append(("timeout", element, seconds))
+        return 0
+
+    def AXUIElementCopyAttributeValue(self, element: str, name: str, _: None) -> tuple[int, str]:
+        return 0, f"{element}.{name}"
+
+    def AXUIElementCopyActionNames(self, element: str, _: None) -> tuple[int, list[str] | None]:
+        return (0, ["AXPress"]) if element == "button" else (FAILURE, None)
+
+    def AXUIElementGetPid(self, element: str, _: None) -> tuple[int, int]:
+        return (0, 7) if element == "button" else (INVALID, 0)
+
+    def AXValueGetValue(self, value: str, kind: int, _: None) -> tuple[bool, Any]:
+        if kind == 1:
+            return value == "point", SimpleNamespace(x=1.0, y=2.0)
+        return value == "size", SimpleNamespace(width=3.0, height=4.0)
+
+    def AXUIElementSetAttributeValue(self, element: str, name: str, value: bool) -> int:
+        self.calls.append(("set", element, name, value))
+        return 0
+
+
+def test_the_system_calls() -> None:
+    native = object.__new__(macos.PyObjCNative)
+    services = Services()
+    native._services = services
+    assert native.ax_application(7) == "app 7"
+    assert services.calls == [("timeout", "system", macos.AX_TIMEOUT_S)]
+    assert native.ax_get("app", "AXRole") == (0, "app.AXRole")
+    assert native.ax_actions("button") == ["AXPress"]
+    assert native.ax_actions("other") == []
+    assert native.ax_pid("button") == 7
+    assert native.ax_pid("other") is None
+    assert native.ax_point("point") == (1.0, 2.0)
+    assert native.ax_size("size") == (3.0, 4.0)
+    assert native.ax_point("size") is None
+    native.ax_focus("field")
+    assert services.calls[-1] == ("set", "field", "AXFocused", True)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs pyobjc")
+def test_the_constants_match_the_framework() -> None:
+    services = pytest.importorskip("ApplicationServices")
+    assert (
+        services.kAXErrorNoValue,
+        services.kAXErrorAttributeUnsupported,
+        services.kAXErrorInvalidUIElement,
+        services.kAXErrorCannotComplete,
+    ) == (NO_VALUE, UNSUPPORTED, INVALID, CANNOT)
+    # Only values made here: no element of any application is touched.
+    native = object.__new__(macos.PyObjCNative)
+    native._services = services
+    point = services.AXValueCreate(services.kAXValueCGPointType, (3, 4))
+    size = services.AXValueCreate(services.kAXValueCGSizeType, (5, 6))
+    assert native.ax_point(point) == (3.0, 4.0)
+    assert native.ax_size(size) == (5.0, 6.0)
