@@ -193,6 +193,13 @@ def site() -> Iterator[Site]:
             pages["/signin-away"] = (
                 f"<iframe src='{state.other('/signin')}'></iframe><button id=b>Go</button>"
             )
+            pages["/many"] = (
+                "<title>Many</title><button id=b>Go</button><div id=d></div><script>"
+                "for(let i=0;i<1000;i++){const p=document.createElement('p');"
+                "p.textContent='paragraph '+i;d.appendChild(p)}"
+                "for(let i=0;i<1500;i++){const f=document.createElement('input');"
+                "f.type='password';f.value='secret-number-'+i;d.appendChild(f)}</script>"
+            )
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
@@ -1651,4 +1658,48 @@ async def test_a_field_in_a_frame_outside_the_scope_is_not_looked_at(
     await session.goto(site.ok("/signin-away"))
     assert session._page is not None
     await session._page.frames[-1].fill("#pw", "hunter2")
+    await session.click("#b")
+
+
+# --- a page cannot keep the program busy with its passwords -----------------------------------
+
+
+async def _longest_stall(task: asyncio.Task[object]) -> float:
+    """How long the event loop went without turning while ``task`` ran."""
+    worst, last = 0.0, time.monotonic()
+    while not task.done():
+        await asyncio.sleep(0.01)
+        now = time.monotonic()
+        worst, last = max(worst, now - last), now
+    return worst
+
+
+async def test_a_page_full_of_passwords_does_not_block_anything(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/many"))
+    task = asyncio.ensure_future(session.accessibility_tree())
+    stall = await _longest_stall(task)
+    assert "secret-number" not in task.result().text  # type: ignore[attr-defined]
+    assert stall < 0.5
+    with pytest.raises(BrowserError, match=_WAITS):
+        await session.click("#b")
+    assert session._page is not None
+    await session._page.evaluate(
+        "() => document.querySelectorAll('input').forEach(i => i.value='')"
+    )
+    with pytest.raises(BrowserError, match=_WAITS):  # too many to keep track of: for good
+        await session.click("#b")
+    await session.goto(site.ok("/signin"))
+    await session.click("#b")
+
+
+async def test_a_password_being_typed_is_one_password(site: Site, session: BrowserSession) -> None:
+    refs = await _signin(site, session)
+    typed = "a-rather-long-password-typed-slowly"
+    for length in range(4, len(typed) + 1):
+        await _person_types(session, typed[:length])
+        with pytest.raises(BrowserError, match=_WAITS):
+            await session.click_ref(refs["Go"])
+    await _person_types(session, "")
     await session.click("#b")

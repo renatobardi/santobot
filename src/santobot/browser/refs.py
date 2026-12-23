@@ -6,6 +6,7 @@ reach it, and the little script that touches an element runs in an isolated worl
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import itertools
@@ -67,6 +68,10 @@ WAITS = (
 )
 _MASK = "[password]"
 _MIN_MASKED = 4  # characters: hiding every "a" or "12" would blank the page
+# A page decides how many password fields it has and how long their values are.
+_MAX_PASSWORDS = 20  # remembered in a session; a page that brings more stays off limits
+_MAX_PASSWORD = 1000  # characters remembered of each
+_YIELD_EVERY = 200  # nodes: a long loop lets the event loop turn, so that the deadline can fire
 # A field with one of these, or of type password, holds what only the person may type and see.
 _AUTOCOMPLETE = frozenset(("current-password", "new-password"))
 # Never by tag name: a prefix (``x:input``) or an XHTML document changes how it reads.
@@ -315,28 +320,59 @@ class References:
         # (loader, "id" or "name", value) of those: a field put in the place of one is one.
         self._names: set[tuple[str, str, str]] = set()
         self._values: set[str] = set()  # what they held; never logged, never handed out
+        self._last: dict[tuple[str, int], str] = {}  # field -> what it was last seen holding
+        self._mask: re.Pattern[str] | None = None  # all of ``_values``, in every spelling
+        self._flooded: set[str] = set()  # loaders of top documents with more than fit
         self._document = ""  # the top page's loader when those were last dropped
         self._sessions: list[Any] = []  # one per out-of-process frame
 
     def redact(self, text: str) -> str:
         """``text`` without any password seen on the page, however it is capitalised."""
-        for value in sorted(self._values, key=len, reverse=True):  # longest first
-            text = re.sub(re.escape(value), _MASK, text, flags=re.IGNORECASE)
-        return text
+        return text if self._mask is None else self._mask.sub(_MASK, text)
 
-    def _remember(self, value: str) -> None:
-        """Keep a password, in memory only, as it may come back: page text, address, title."""
+    def _remember(self, value: str, field: tuple[str, int] | None = None) -> bool:
+        """Keep a password, in memory only, as it may come back: page text, address, title.
+
+        Returns whether there was room for it. What a ``field`` held before is replaced when
+        this continues it: a password being typed is one password.
+        """
         if len(value) < _MIN_MASKED:
-            return
-        spellings = (" ".join(value.split()), urllib.parse.quote(value, safe=""))
-        forms = (value, *spellings, urllib.parse.quote_plus(value))
-        self._values.update(form for form in forms if len(form) >= _MIN_MASKED)
+            return True
+        fits = len(value) <= _MAX_PASSWORD
+        value = value[:_MAX_PASSWORD]
+        if value in self._values:
+            return fits
+        before = self._last.get(field) if field else None
+        if before is not None and value.startswith(before):
+            self._values.discard(before)
+        if len(self._values) >= _MAX_PASSWORDS:
+            return False
+        self._values.add(value)
+        if field:
+            self._last[field] = value
+        forms = {
+            form
+            for one in self._values
+            for form in (
+                one,
+                " ".join(one.split()),
+                urllib.parse.quote(one, safe=""),
+                urllib.parse.quote_plus(one),
+            )
+            if len(form) >= _MIN_MASKED
+        }
+        longest = sorted(forms, key=len, reverse=True)  # the first alternative that fits wins
+        self._mask = re.compile("|".join(map(re.escape, longest)), re.IGNORECASE)
+        return fits
 
     def forget(self) -> None:
         """Drop everything about passwords: the browser is closing."""
         self._secrets.clear()
         self._names.clear()
         self._values.clear()
+        self._last.clear()
+        self._flooded.clear()
+        self._mask = None
         self._document = ""
 
     def clear(self) -> None:
@@ -375,7 +411,11 @@ class References:
             return [(frame_id, nodes, node, depth, inside, "") for node in reversed(roots)]
 
         stack = await document(main, 0, selected is None)
+        seen = 0
         while stack:
+            seen += 1
+            if seen % _YIELD_EVERY == 0:
+                await asyncio.sleep(0)
             frame_id, nodes, node, depth, inside, said = stack.pop()
             session, frame = frames[frame_id]
             backend = node.get("backendDOMNodeId")
@@ -573,11 +613,15 @@ class References:
             main = next(iter(frames))
             if starting and frames[main][1]["loaderId"] != self._document:
                 self._values.clear()
+                self._last.clear()
+                self._mask = None
                 self._document = frames[main][1]["loaderId"]
             roots: dict[Any, str] = {}  # one process each, and the frame at its root
             for frame, (session, _) in frames.items():
                 roots.setdefault(session, frame)
+            top = frames[main][1]["loaderId"]
             filled = False
+            seen = 0
             for session, root in roots.items():
                 nodes = await _nodes(session)
                 parents = _parents(nodes)
@@ -587,14 +631,22 @@ class References:
                     if "contentDocument" in n and "frameId" in n
                 }
                 for node in nodes:
+                    seen += 1
+                    if seen % _YIELD_EVERY == 0:
+                        await asyncio.sleep(0)
                     frame = _nearest(node["nodeId"], parents, documents, root)
                     if node.get("localName") != "input" or frame not in frames:
                         continue
                     if frame != main and not self._in_scope(frames[frame][1]):
                         continue  # nothing is read from it
                     loader = frames[frame][1]["loaderId"]
-                    filled |= await self._is_filled(session, frame, loader, node)
-            return filled
+                    if not self._note(loader, node) or top in self._flooded:
+                        continue
+                    held = await self._held_by(session, frame, loader, node)
+                    filled |= bool(held)
+                    if not self._remember(held, (loader, node["backendNodeId"])):
+                        self._flooded.add(top)
+            return filled or top in self._flooded
         finally:
             await _detach(sessions)
 
@@ -634,7 +686,9 @@ class References:
         """Whether any text, name or value the page exposes holds a remembered password."""
         for frame, (session, _) in frames.items():
             tree = await session.send("Accessibility.getFullAXTree", {"frameId": frame})
-            for node in tree["nodes"]:
+            for number, node in enumerate(tree["nodes"]):
+                if number % _YIELD_EVERY == 0:
+                    await asyncio.sleep(0)
                 for text in (_value(node, "name"), _value(node, "value")):
                     if not node.get("ignored") and self.redact(text) != text:
                         return True
@@ -664,16 +718,11 @@ class References:
         self._names |= called
         return True
 
-    async def _is_filled(self, cdp: Any, frame: str, loader: str, node: dict[str, Any]) -> bool:
-        """Note a password field, remember what it holds and tell whether it holds anything."""
-        if not self._note(loader, node):
-            return False
+    async def _held_by(self, cdp: Any, frame: str, loader: str, node: dict[str, Any]) -> str:
         world = await _world(cdp, frame)
         target = _Target(cdp, frame, loader, node["backendNodeId"], "", "")
         element = await self._object(target, target.node, world)
-        value = str(await self._call(target, element, "function () { return this.value; }") or "")
-        self._remember(value)
-        return bool(value)
+        return str(await self._call(target, element, "function () { return this.value; }") or "")
 
     async def is_secret(self, cdp: Any, element: Any) -> bool:
         """Whether the Playwright element is a field whose value only the person may see."""
