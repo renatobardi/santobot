@@ -62,28 +62,40 @@ _DOUBT = (
     "an earlier press may have landed elsewhere than on its element: take a new "
     "santo_browser_snapshot first"
 )
-# What a press reached, as the document it was meant for saw it. Pointer events, as a page may
-# cancel the mouse ones; they are not heard if the press went into a frame.
-_HEAR_PRESS = """function () {
+# Whether the events of a press reached the element, noted as each one happens: a handler may
+# redraw what is inside right after. The window hears what a handler on the way stops; the
+# element hears what a closed shadow root hides from the window. Only the browser's own events
+# count, as a page can dispatch as many of its own as it likes.
+_HEAR = """
+  const listen = EventTarget.prototype.addEventListener;  // a <form> may hide its own
+  const hear = (type, note) => {
+    listen.call(window, type, note, true);
+    listen.call(this, type, note, true);
+  };
+  const reached = event => event.isTrusted && event.composedPath().includes(this);
+"""
+# Pointer events, as a page may cancel the mouse ones; none are heard if the press went into a
+# frame. The release only has to stay in the document.
+_HEAR_PRESS = (
+    "function () {"
+    + _HEAR
+    + """
   const heard = globalThis.santoPress = {};
-  // Only the browser's own events: a page can dispatch as many of its own as it likes.
-  addEventListener('pointerdown', event => {
-    if (event.isTrusted) heard.down ??= event.composedPath()[0];
-  }, true);
-  addEventListener('pointerup', event => { if (event.isTrusted) heard.up = true; }, true);
+  hear('pointerdown', event => { if (reached(event)) heard.down = true; });
+  hear('pointerup', event => { if (event.isTrusted) heard.up = true; });
 }"""
-# Where the keys of one press went, as the document they were meant for saw it.
-_HEAR_KEYS = """function () {
-  const heard = globalThis.santoKeys = [];
-  addEventListener('keydown', event => {
-    if (event.isTrusted) heard.push(event.composedPath()[0]);
-  }, true);
+)
+_HEARD_PRESS = "function () { const h = globalThis.santoPress; return !!(h.down && h.up); }"
+_HEAR_KEYS = (
+    "function () {"
+    + _HEAR
+    + """
+  const heard = globalThis.santoKeys = new Set();
+  hear('keydown', event => { if (reached(event)) heard.add(event); });
 }"""
+)
 _FOCUSED = "function () { return this.getRootNode().activeElement === this; }"
-_HEARD_KEYS = """function (count) {
-  const heard = globalThis.santoKeys;
-  return heard.length >= count && heard.slice(0, count).every(target => target === this);
-}"""
+_HEARD_KEYS = "function (count) { return globalThis.santoKeys.size >= count; }"
 # While the person signs in the page is sealed: whatever the agent could read, do or ask with the
 # password on it is a way to learn it.
 WAITS = (
@@ -124,17 +136,6 @@ _FIELD_OF = """const fieldOf = element => {
   return field;
 };"""
 _FIELD = "function () {" + _FIELD_OF + " return fieldOf(this); }"
-# Native methods taken from the prototype: a <form> hands out its inputs under their names, so
-# ``form.parentNode`` can be made to point back inside and walking it would never end.
-_CONTAINS = """function (node) {
-  const { contains, getRootNode } = Node.prototype;
-  while (node) {
-    if (contains.call(this, node)) return true;
-    const root = getRootNode.call(node);
-    node = root instanceof ShadowRoot ? root.host : null;  // one step out of each shadow tree
-  }
-  return false;
-}"""
 _VISIBLE = """function () {
   const box = this.getBoundingClientRect();
   return box.width > 0 && box.height > 0 && getComputedStyle(this).visibility === 'visible';
@@ -840,13 +841,7 @@ class References:
             cdp.send("Input.dispatchMouseEvent", {"type": "mousePressed", **click}),
             cdp.send("Input.dispatchMouseEvent", {"type": "mouseReleased", **click}),
         )
-        await self._require_heard(
-            target,
-            element,
-            "function () { const heard = globalThis.santoPress; "
-            f"return heard.up === true && ({_CONTAINS}).call(this, heard.down); }}",
-            name,
-        )
+        await self._require_heard(target, element, _HEARD_PRESS, name)
 
     async def _require_heard(
         self, target: _Target, element: str, script: str, name: str, *values: object
@@ -858,7 +853,8 @@ class References:
         if heard is False:
             self._doubtful = True
             raise RefError(
-                f"the press may have landed elsewhere than on {name}: nothing more is pressed "
+                f"the press may have landed elsewhere than on {name}. What it was meant to do "
+                "may already have happened: do not repeat it blindly. Nothing more is pressed "
                 "until a new santo_browser_snapshot"
             )
 

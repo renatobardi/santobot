@@ -253,6 +253,21 @@ def site() -> Iterator[Site]:
                 "<title>Prefilled</title><p>words</p><input type=password value=hunter2>"
             )
             pages["/?access_token=abc123&q=hunter2"] = "<title>Callback</title>"
+            pages["/rerender"] = (  # the button's content is replaced as it is pressed
+                "<title>Rerender</title><p id=n>0</p>"
+                "<button id=click onclick=\"this.innerHTML='<b>done</b>';n.textContent++\">"
+                "<span>Buy</span></button>"
+                "<button id=down onmousedown=\"this.innerHTML='<b>done</b>'\""
+                " onmouseup=n.textContent++><span>Pay</span></button>"
+                "<button id=key onkeydown=\"this.innerHTML='<b>done</b>'\""
+                " onclick=n.textContent++><span>Send</span></button>"
+            )
+            pages["/closed"] = (
+                "<title>Closed</title><p id=n>0</p><div id=h></div><script>"
+                "const root=h.attachShadow({mode:'closed'});"
+                "root.innerHTML='<button><span>Hidden</span></button>';"
+                "root.querySelector('button').onclick=()=>n.textContent++</script>"
+            )
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
@@ -2004,3 +2019,50 @@ async def test_the_address_answered_hides_credentials_by_name(
     page = await session.goto(site.ok("/?access_token=abc123&q=hunter2#token=xyz"))
     assert page.url == site.ok("/?access_token=[REDACTED]&q=hunter2#token=[REDACTED]")
     assert session._page is not None and "abc123" in session._page.url  # only what is shown
+
+
+# --- a press that did its work is not reported as lost ----------------------------------------
+
+
+@pytest.mark.parametrize("by", ["selector", "ref"])
+@pytest.mark.parametrize("name", ["Buy", "Pay"])
+async def test_a_button_that_redraws_itself_is_pressed_without_complaint(
+    site: Site, session: BrowserSession, name: str, by: str
+) -> None:
+    await session.goto(site.ok("/rerender"))
+    if by == "ref":
+        tree = (await session.accessibility_tree()).text
+        page = await session.click_ref(_ref(tree, "button", name))
+    else:
+        page = await session.click({"Buy": "#click", "Pay": "#down"}[name])
+    assert "1" in page.text.split()
+
+
+async def test_a_key_that_redraws_its_button_is_pressed_without_complaint(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/rerender"))
+    assert session._page is not None
+    await session._page.focus("#key")
+    assert "1" in (await session.press_key("Enter")).text.split()
+
+
+@pytest.mark.parametrize("by", ["click", "key"])
+async def test_a_button_in_a_closed_shadow_root_is_pressed_without_complaint(
+    site: Site, session: BrowserSession, by: str
+) -> None:
+    await session.goto(site.ok("/closed"))
+    ref = _ref((await session.accessibility_tree()).text, "button", "Hidden")
+    page = await session.click_ref(ref)
+    if by == "key":  # the click left the focus on it
+        page = await session.press_key("Enter")
+    assert str(1 if by == "click" else 2) in page.text.split()
+
+
+async def test_a_doubtful_press_says_it_may_have_happened(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/jumps"))
+    _after_the_hit_test(session, "f.style.display = 'block'")
+    with pytest.raises(BrowserError, match=r"may already have happened.*do not repeat it blindly"):
+        await session.click("#b")
