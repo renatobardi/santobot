@@ -9,13 +9,14 @@ import re
 import sys
 import time
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, cast
 
 from santobot.computer.backend import (
     MISSING_EXTRA,
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    Resolved,
     WindowInfo,
     matches_shortcut,
     validate_button,
@@ -348,39 +349,32 @@ class WindowsBackend:
         action = self._native.double_click if double else self._native.click
         action(button, (x, y))
 
-    def find_app(self, identifier: str) -> AppInfo:
+    def resolve_app(self, identifier: str) -> Resolved:
         _require_exe_name(identifier)
         path = self._native.executable(identifier)
         if path is None:
             raise ValueError(f"app não encontrado: {identifier}")
-        return _app(ntpath.basename(path))
+        return Resolved(_app(ntpath.basename(path)), path=path)
 
-    def open_app(self, app: AppInfo) -> None:
-        path = self._native.executable(app.name)
-        if path is None:
-            raise ComputerUnavailable(f"O app {app.name} não está mais disponível.")
+    def launch_app(self, resolved: Resolved) -> None:
         try:
-            self._native.start(path)
+            self._native.start(resolved.path)
         except OSError as error:
-            raise ComputerUnavailable(f"O Windows não abriu {app.name}.") from error
+            raise ComputerUnavailable(f"O Windows não abriu {resolved.app.name}.") from error
 
-    def running_app(self, identifier: str) -> AppInfo:
+    def running_app(self, identifier: str) -> Resolved:
         _require_exe_name(identifier)
-        found = self._window_of(identifier)
-        if found is None:
-            raise ValueError(f"o app não está aberto: {identifier}")
-        return _app(found[1])
-
-    def focus_app(self, app: AppInfo) -> None:
-        found = self._window_of(app.name)
-        if found is None or not self._native.activate(found[0]):
-            raise ComputerUnavailable(f"O Windows não deixou trazer {app.name} para a frente.")
-
-    def _window_of(self, process: str) -> tuple[int, str] | None:
         for window, name, _ in self._native.windows():
-            if name.casefold() == process.casefold():
-                return int(window), str(name)
-        return None
+            if name.casefold() == identifier.casefold():
+                return Resolved(_app(str(name)), handle=(window, name))
+        raise ValueError(f"o app não está aberto: {identifier}")
+
+    def focus_app(self, resolved: Resolved) -> None:
+        window, name = cast("tuple[int, str]", resolved.handle)
+        # Handles are reused: the window approved must still be the same program's.
+        mine = any(w == window and n == name for w, n, _ in self._native.windows())
+        if not (mine and self._native.activate(window)):
+            raise ComputerUnavailable(f"O Windows não deixou trazer {name} para a frente.")
 
     def move(self, x: int, y: int) -> None:
         self._native.move((x, y))

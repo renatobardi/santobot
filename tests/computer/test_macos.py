@@ -39,6 +39,9 @@ class FakeNative:
     def other_names(self, bundle_id: str) -> tuple[str, ...]:
         return self.files.get(bundle_id, ())
 
+    def path_of(self, url: str) -> str:
+        return url.removeprefix("file://")
+
     def launch(self, url: str) -> None:
         self.launched.append(url)
 
@@ -470,17 +473,19 @@ def test_pointer_actions_need_accessibility() -> None:
 
 def test_open_an_installed_app_by_bundle_id() -> None:
     backend, native = make()
-    app = backend.find_app("com.apple.notes")
-    assert app == AppInfo("Notes", "com.apple.Notes")  # as the system spells it
-    backend.open_app(app)
+    notes = backend.resolve_app("com.apple.notes")
+    assert notes.app == AppInfo("Notes", "com.apple.Notes")  # as the system spells it
+    native.installed = {}  # nothing is looked up again
+    backend.launch_app(notes)
     assert native.launched == ["file:///System/Applications/Notes.app"]
+    assert notes.path == "/System/Applications/Notes.app"
     assert native.posted == []
 
 
 @pytest.mark.parametrize("identifier", ["Notes", "com..apple", "com.apple.", "com_apple.x"])
 def test_only_bundle_ids(identifier: str) -> None:
     backend, _ = make()
-    for find in (backend.find_app, backend.running_app):
+    for find in (backend.resolve_app, backend.running_app):
         with pytest.raises(ValueError, match="bundle id"):
             find(identifier)
 
@@ -490,20 +495,21 @@ def test_focus_needs_a_running_app() -> None:
     with pytest.raises(ValueError, match="não está aberto"):
         backend.running_app("com.apple.Notes")
     with pytest.raises(ValueError, match="não encontrado"):
-        backend.find_app("com.apple.Nope")
+        backend.resolve_app("com.apple.Nope")
     native.opened = {"com.apple.notes": ("Notes", "com.apple.Notes", "file:///running")}
-    app = backend.running_app("com.apple.Notes")
-    assert app == AppInfo("Notes", "com.apple.Notes")
-    backend.focus_app(app)
+    notes = backend.running_app("com.apple.Notes")
+    assert notes.app == AppInfo("Notes", "com.apple.Notes")
+    backend.focus_app(notes)
     assert native.launched == ["file:///running"]
 
 
-def test_app_gone_between_approval_and_launch() -> None:
+def test_an_app_that_quit_is_not_started_by_focusing() -> None:
     backend, native = make()
-    app = AppInfo("Gone", "com.example.gone")
-    for act in (backend.open_app, backend.focus_app):
-        with pytest.raises(ComputerUnavailable):
-            act(app)
+    native.opened = {"com.apple.notes": ("Notes", "com.apple.Notes", "file:///running")}
+    notes = backend.running_app("com.apple.Notes")
+    native.opened = {}
+    with pytest.raises(ComputerUnavailable):
+        backend.focus_app(notes)
     assert native.launched == []
 
 
@@ -530,7 +536,7 @@ def test_every_app_carries_the_names_of_its_files() -> None:
     native.apps = {1: "com.apple.TextEdit"}
     native.window_list = [window(1, SCREEN, owner="Editor de Texto")]
     assert backend.list_windows()[0].app.aliases == ("TextEdit",)
-    assert backend.find_app("com.apple.Notes").aliases == ("Notes",)
+    assert backend.resolve_app("com.apple.Notes").app.aliases == ("Notes",)
 
 
 def test_native_names_of_an_application_on_disk() -> None:

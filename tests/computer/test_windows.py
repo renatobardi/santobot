@@ -218,44 +218,52 @@ def test_drag_releases_the_button_if_it_fails_midway() -> None:
 def test_open_a_resolved_executable() -> None:
     native = FakeNative()
     backend = windows.WindowsBackend(native)
-    app = backend.find_app("NotePad.exe")
-    assert app == AppInfo("notepad.exe", None)
-    backend.open_app(app)
+    notepad = backend.resolve_app("NotePad.exe")
+    assert notepad.app == AppInfo("notepad.exe", None)
+    assert notepad.path == r"C:\Windows\System32\notepad.exe"
+    native.installed = {}  # nothing is looked up again
+    backend.launch_app(notepad)
     assert native.calls == [("start", r"C:\Windows\System32\notepad.exe")]
 
 
 @pytest.mark.parametrize("identifier", ["notepad", "report.pdf", "run.bat", "a.exe.lnk", ".exe"])
 def test_only_executable_names(identifier: str) -> None:
     backend = windows.WindowsBackend(FakeNative())
-    for find in (backend.find_app, backend.running_app):
+    for find in (backend.resolve_app, backend.running_app):
         with pytest.raises(ValueError, match=r"\.exe"):
             find(identifier)
 
 
-def test_unknown_or_gone_executable() -> None:
+def test_unknown_executable() -> None:
     native = FakeNative()
     backend = windows.WindowsBackend(native)
     with pytest.raises(ValueError, match="não encontrado"):
-        backend.find_app("nope.exe")
+        backend.resolve_app("nope.exe")
     with pytest.raises(ValueError, match="não está aberto"):
         backend.running_app("nope.exe")
-    with pytest.raises(ComputerUnavailable):
-        backend.open_app(AppInfo("nope.exe", None))
-    with pytest.raises(ComputerUnavailable):
-        backend.focus_app(AppInfo("nope.exe", None))
     assert native.calls == []
 
 
 def test_focus_a_running_app() -> None:
     native = FakeNative()
     backend = windows.WindowsBackend(native)
-    app = backend.running_app("NOTEPAD.EXE")
-    assert app == AppInfo("notepad.exe", None)
-    backend.focus_app(app)
+    notepad = backend.running_app("NOTEPAD.EXE")
+    assert notepad.app == AppInfo("notepad.exe", None)
+    backend.focus_app(notepad)
     assert native.calls == [("activate", 9)]
     native.may_activate = False
     with pytest.raises(ComputerUnavailable, match="não deixou"):
-        backend.focus_app(app)
+        backend.focus_app(notepad)
+
+
+def test_a_window_handle_reused_by_another_process_is_not_focused() -> None:
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    notepad = backend.running_app("notepad.exe")
+    native.window_list = [(9, "other.exe", "x"), (10, "notepad.exe", "y")]
+    with pytest.raises(ComputerUnavailable):
+        backend.focus_app(notepad)
+    assert native.calls == []
 
 
 def resolve(
@@ -300,8 +308,8 @@ def test_the_name_without_the_extension_is_an_alias() -> None:
     backend = windows.WindowsBackend(FakeNative())
     for app in (
         backend.frontmost_app(),
-        backend.find_app("notepad.exe"),
-        backend.running_app("notepad.exe"),
+        backend.resolve_app("notepad.exe").app,
+        backend.running_app("notepad.exe").app,
         backend.list_windows()[1].app,
     ):
         assert app.aliases == ("notepad",)

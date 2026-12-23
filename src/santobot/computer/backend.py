@@ -63,6 +63,24 @@ class AppInfo:
 
 
 @dataclass(frozen=True)
+class Resolved:
+    """The one application a request is about.
+
+    It is looked up once: the gate is asked about it and exactly it is launched or focused.
+    """
+
+    app: AppInfo
+    path: str = ""  # what will be launched, shown to the person
+    handle: object = None  # the backend's own reference to it
+    ask_reason: str | None = None  # why no rule may release launching it
+    command: str = ""  # what that runs, where the system keeps it apart from the path
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", clean_name(self.path))
+        object.__setattr__(self, "command", clean_name(self.command))
+
+
+@dataclass(frozen=True)
 class WindowInfo:
     app: AppInfo
     title: str
@@ -88,22 +106,22 @@ class InputBackend(Protocol):
 
     def type_text(self, text: str) -> None: ...
     def press_key(self, key: str, modifiers: Sequence[str] = ()) -> None: ...
-    def find_app(self, identifier: str) -> AppInfo:
+    def resolve_app(self, identifier: str) -> Resolved:
         """The installed application ``identifier`` names, which is never a path or a document.
 
         Raises ``ValueError`` if there is none.
         """
         ...
 
-    def open_app(self, app: AppInfo) -> None:
-        """Start what ``find_app`` returned, without arguments."""
+    def launch_app(self, resolved: Resolved) -> None:
+        """Start what ``resolve_app`` returned, without arguments and without looking again."""
         ...
 
-    def running_app(self, identifier: str) -> AppInfo:
-        """Like ``find_app`` for an application that is open, named as ``frontmost_app`` does."""
+    def running_app(self, identifier: str) -> Resolved:
+        """Like ``resolve_app`` for an application that is open, named as ``frontmost_app`` does."""
         ...
 
-    def focus_app(self, app: AppInfo) -> None:
+    def focus_app(self, resolved: Resolved) -> None:
         """Bring to the front what ``running_app`` returned."""
         ...
 

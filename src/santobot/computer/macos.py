@@ -15,6 +15,7 @@ from santobot.computer.backend import (
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    Resolved,
     WindowInfo,
     matches_shortcut,
     validate_button,
@@ -166,6 +167,9 @@ class PyObjCNative:
         urls = (apps[0].bundleURL(), apps[0].executableURL())
         return tuple(str(u.lastPathComponent()).removesuffix(".app") for u in urls if u is not None)
 
+    def path_of(self, url: Any) -> str:
+        return str(url.path())
+
     def launch(self, url: Any) -> None:
         """Open the application bundle, which also brings an open one to the front."""
         appkit = self._appkit
@@ -316,36 +320,32 @@ class MacBackend:
                 self._native.set_click_state(event, count)
                 self._native.post(event)
 
-    def find_app(self, identifier: str) -> AppInfo:
-        name, bundle_id, _ = self._installed(self._native.application, identifier, "encontrado")
-        return self._app(name, bundle_id)
+    def resolve_app(self, identifier: str) -> Resolved:
+        return self._installed(self._native.application, identifier, "encontrado")
 
-    def running_app(self, identifier: str) -> AppInfo:
-        name, bundle_id, _ = self._installed(self._native.running, identifier, "está aberto")
-        return self._app(name, bundle_id)
+    def running_app(self, identifier: str) -> Resolved:
+        return self._installed(self._native.running, identifier, "está aberto")
 
-    def open_app(self, app: AppInfo) -> None:
-        self._launch(self._native.application, app)
+    def launch_app(self, resolved: Resolved) -> None:
+        self._native.launch(resolved.handle)
 
-    def focus_app(self, app: AppInfo) -> None:
-        # Only the running copy: focusing must never start anything.
-        self._launch(self._native.running, app)
+    def focus_app(self, resolved: Resolved) -> None:
+        # Opening the bundle of one that has quit would start it: focusing never does.
+        app = resolved.app
+        if self._native.running(app.target) is None:
+            raise ComputerUnavailable(f"O app {app.name} não está mais aberto.")
+        self._native.launch(resolved.handle)
 
     def _installed(
         self, find: Callable[[str], tuple[str, str, Any] | None], identifier: str, state: str
-    ) -> tuple[str, str, Any]:
+    ) -> Resolved:
         if not _BUNDLE_ID.fullmatch(identifier):
             raise ValueError("no macOS, use o bundle id do app (ex.: com.apple.TextEdit)")
         found = find(identifier)
         if found is None:
             raise ValueError(f"app não {state}: {identifier}")
-        return found
-
-    def _launch(self, find: Callable[[str], tuple[str, str, Any] | None], app: AppInfo) -> None:
-        found = find(app.bundle_id or app.name)
-        if found is None:
-            raise ComputerUnavailable(f"O app {app.name} não está mais disponível.")
-        self._native.launch(found[2])
+        name, bundle_id, url = found
+        return Resolved(self._app(name, bundle_id), path=self._native.path_of(url), handle=url)
 
     def move(self, x: int, y: int) -> None:
         self._require_accessibility()

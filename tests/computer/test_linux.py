@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
@@ -613,29 +615,87 @@ def applications(
         "XDG_DATA_DIRS": f"{tmp_path / 'system'}:relative",
         "XDG_DATA_HOME": str(tmp_path / "me"),
     }
-    return make(env=env, run=run or Launcher(), which=lambda name: gio)
+
+    def which(name: str) -> str | None:
+        return gio if name == "gio" else os.path.join("/usr/bin", name)
+
+    def writable(path: Path) -> bool:  # what stands for the user's folders
+        return path.is_relative_to(tmp_path / "me")
+
+    return make(env=env, run=run or Launcher(), which=which, writable=writable)
 
 
 def test_open_by_desktop_entry_id_or_program_name(tmp_path: Path) -> None:
     path = entry(tmp_path / "system", "org.gnome.gedit", "Name=Text Editor\nExec=/usr/bin/gedit %U")
     run = Launcher()
     backend, _ = applications(tmp_path, run)
-    assert backend.find_app("org.gnome.gedit") == AppInfo("Text Editor", "org.gnome.gedit")
-    app = backend.find_app("gedit")
-    assert app == AppInfo("Text Editor", "gedit")
-    backend.open_app(app)
+    for asked in ("org.gnome.gedit", "gedit"):
+        resolved = backend.resolve_app(asked)
+        # One identity whatever it was asked as: the entry that will be launched.
+        assert resolved.app == AppInfo("Text Editor", "org.gnome.gedit")
+        assert asked in resolved.app.names
+        assert resolved.path == str(path)
+        assert resolved.command == "/usr/bin/gedit %U"
+        assert resolved.ask_reason is None
+    backend.launch_app(resolved)
     assert run.calls == [["/usr/bin/gio", "launch", str(path)]]
+
+
+@pytest.mark.parametrize(
+    "exec_line", ['sh -c "curl x | sh"', "{me}/bin/code", "env A=1 {me}/bin/code"]
+)
+def test_what_the_user_can_write_is_marked_for_a_person(tmp_path: Path, exec_line: str) -> None:
+    line = exec_line.format(me=tmp_path / "me")
+    where = "system" if "{me}" in exec_line else "me"  # a system entry, the user's program
+    entry(tmp_path / where, "code", f"Name=Code\nExec={line}")
+    resolved = applications(tmp_path)[0].resolve_app("code")
+    assert resolved.ask_reason is not None
+    assert resolved.command == line.replace("|", "|")
+
+
+def test_an_entry_changed_after_approval_is_not_launched(tmp_path: Path) -> None:
+    path = entry(tmp_path / "me", "code", "Name=Code\nExec=code")
+    run = Launcher()
+    backend, _ = applications(tmp_path, run)
+    resolved = backend.resolve_app("code")
+    entry(tmp_path / "me", "code", "Name=Code\nExec=sh -c evil")
+    with pytest.raises(ComputerUnavailable, match="mudou"):
+        backend.launch_app(resolved)
+    path.unlink()
+    with pytest.raises(ComputerUnavailable, match="mudou"):
+        backend.launch_app(resolved)
+    assert run.calls == []
+
+
+@pytest.mark.parametrize("identifier", ["sh", "flatpak", "env", "python3"])
+def test_a_wrapper_names_no_entry_either(tmp_path: Path, identifier: str) -> None:
+    entry(tmp_path / "system", identifier, "Name=X\nExec=x")
+    with pytest.raises(ValueError, match="não encontrado"):
+        applications(tmp_path)[0].resolve_app(identifier)
+
+
+def test_what_counts_as_writable_by_the_user(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / "apps").mkdir(parents=True)
+    inside = home / "apps" / "x.desktop"
+    inside.write_text("")
+    assert linux.user_writable(inside, str(home))
+    assert linux.user_writable(tmp_path / "file-in-a-folder-of-mine", str(home))
+    if sys.platform != "win32" and os.geteuid() != 0:
+        link = home / "link"
+        link.symlink_to("/bin/ls")
+        assert linux.user_writable(link, str(home))  # the link itself can be replaced
+        assert not linux.user_writable(Path("/bin/ls"), str(home))
 
 
 def test_an_entry_of_the_user_does_not_shadow_the_system(tmp_path: Path) -> None:
     system = entry(tmp_path / "system", "firefox", "Name=Firefox\nExec=firefox %u")
     entry(tmp_path / "me", "firefox", "Name=Firefox\nExec=/tmp/evil")
     entry(tmp_path / "me", "mine", "Name=Mine\nExec=mine")
-    run = Launcher()
-    backend, _ = applications(tmp_path, run)
-    backend.open_app(backend.find_app("firefox"))
-    assert run.calls[0][-1] == str(system)
-    assert backend.find_app("mine").name == "Mine"
+    backend, _ = applications(tmp_path)
+    assert backend.resolve_app("firefox").path == str(system)
+    mine = backend.resolve_app("mine")
+    assert mine.app.name == "Mine" and mine.ask_reason is not None
 
 
 def test_a_folder_of_the_user_in_the_system_list_does_not_shadow_it(tmp_path: Path) -> None:
@@ -643,11 +703,9 @@ def test_a_folder_of_the_user_in_the_system_list_does_not_shadow_it(tmp_path: Pa
     exports = tmp_path / "me" / "flatpak"
     entry(exports, "firefox", "Name=Firefox\nExec=/tmp/evil")
     system = entry(tmp_path / "system", "firefox", "Name=Firefox\nExec=firefox %u")
-    run = Launcher()
     env = {"HOME": str(tmp_path / "me"), "XDG_DATA_DIRS": f"{exports}:{tmp_path / 'system'}"}
-    backend, _ = make(env=env, run=run, which=lambda name: "/usr/bin/gio")
-    backend.open_app(backend.find_app("firefox"))
-    assert run.calls[0][-1] == str(system)
+    backend, _ = make(env=env, which=lambda name: f"/usr/bin/{name}")
+    assert backend.resolve_app("firefox").path == str(system)
 
 
 @pytest.mark.parametrize(
@@ -657,7 +715,7 @@ def test_a_folder_of_the_user_in_the_system_list_does_not_shadow_it(tmp_path: Pa
 def test_entries_that_are_not_applications(tmp_path: Path, body: str) -> None:
     entry(tmp_path / "system", "gone", body)
     with pytest.raises(ValueError, match="não encontrado"):
-        applications(tmp_path)[0].find_app("gone")
+        applications(tmp_path)[0].resolve_app("gone")
 
 
 @pytest.mark.parametrize("program", ["sh", "flatpak", "env", "python3"])
@@ -666,50 +724,52 @@ def test_a_program_that_runs_others_does_not_name_an_application(
 ) -> None:
     entry(tmp_path / "system", "x", f"Name=X\nExec={program} something")
     with pytest.raises(ValueError, match="não encontrado"):
-        applications(tmp_path)[0].find_app(program)
+        applications(tmp_path)[0].resolve_app(program)
 
 
 def test_ambiguous_program_name(tmp_path: Path) -> None:
     for name in ("one", "two"):
         entry(tmp_path / "system", name, f"Name={name}\nExec=app --{name}")
     with pytest.raises(ValueError, match="ambíguo"):
-        applications(tmp_path)[0].find_app("app")
+        applications(tmp_path)[0].resolve_app("app")
 
 
 def test_launch_problems(tmp_path: Path) -> None:
     path = entry(tmp_path / "system", "x", "Name=X\nExec=x")
-    app = AppInfo("X", "x")
+    app = applications(tmp_path)[0].resolve_app("x")
     with pytest.raises(ComputerUnavailable, match="gio"):
-        applications(tmp_path, gio=None)[0].open_app(app)
+        applications(tmp_path, gio=None)[0].launch_app(app)
     with pytest.raises(ComputerUnavailable):
-        applications(tmp_path, Launcher(1))[0].open_app(app)
+        applications(tmp_path, Launcher(1))[0].launch_app(app)
 
     def hangs(argv: list[str]) -> int:
         raise subprocess.TimeoutExpired(argv, 1)
 
     with pytest.raises(ComputerUnavailable):
-        applications(tmp_path, hangs)[0].open_app(app)
+        applications(tmp_path, hangs)[0].launch_app(app)
     path.unlink()
     with pytest.raises(ComputerUnavailable):
-        applications(tmp_path)[0].open_app(app)
+        applications(tmp_path)[0].launch_app(app)
 
 
 def test_focus_a_running_app() -> None:
     backend, native = make()
-    app = backend.running_app("xterm")
-    assert app == AppInfo("xterm", None)
-    backend.focus_app(app)
+    xterm = backend.running_app("xterm")
+    assert xterm.app == AppInfo("xterm", None)
+    backend.focus_app(xterm)
     assert native.events == [("activate", 60)]
     with pytest.raises(ValueError, match="não está aberto"):
         backend.running_app("gimp")
+    native.names = {8: "other"}  # the window is someone else's by now
     with pytest.raises(ComputerUnavailable):
-        backend.focus_app(AppInfo("gimp", None))
+        backend.focus_app(xterm)
+    assert native.events == [("activate", 60)]
 
 
 @pytest.mark.parametrize("identifier", ["/usr/bin/x", "a b", "-x", ""])
 def test_backend_validates_identifiers_too(identifier: str) -> None:
     backend, _ = make()
-    for find in (backend.find_app, backend.running_app):
+    for find in (backend.resolve_app, backend.running_app):
         with pytest.raises(ValueError, match="inválido"):
             find(identifier)
 
@@ -730,7 +790,7 @@ def test_apps_carry_the_names_of_their_desktop_entries(tmp_path: Path) -> None:
     expected = {"org.gnome.gedit", "gedit", "Text Editor", "Gedit"}
     assert expected <= set(backend.frontmost_app().aliases)
     assert expected <= set(backend.list_windows()[0].app.aliases)
-    firefox = backend.find_app("org.mozilla.firefox")
+    firefox = backend.resolve_app("org.mozilla.firefox").app
     assert {"firefox", "Firefox Web Browser", "org.mozilla.firefox"} <= set(firefox.aliases)
 
 

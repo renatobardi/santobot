@@ -9,6 +9,7 @@ from __future__ import annotations
 import configparser
 import contextlib
 import ctypes
+import functools
 import os
 import shlex
 import shutil
@@ -19,13 +20,14 @@ import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from santobot.computer.backend import (
     APP_ID,
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    Resolved,
     WindowInfo,
     matches_shortcut,
     validate_button,
@@ -423,6 +425,9 @@ class _Entry:
     program: str  # what Exec starts, past "env"
     wm_class: str
     command: str  # the program a Flatpak entry names
+    executable: str  # ``program`` as written: a name or a path
+    exec_line: str
+    text: str  # the whole file, as it was read
 
     def names(self, entry_id: str) -> tuple[str, ...]:
         last = entry_id.rsplit(".", 1)[-1]  # org.mozilla.firefox -> firefox
@@ -442,10 +447,20 @@ def _run(argv: list[str]) -> int:
     ).returncode
 
 
+def user_writable(path: Path, home: str) -> bool:
+    """Whether the user, and so an agent with a shell, can put something else at ``path``."""
+    mine = Path(home).resolve()
+    return any(
+        place.is_relative_to(mine) or os.access(place, os.W_OK) or os.access(place.parent, os.W_OK)
+        for place in (path, path.resolve())
+    )
+
+
 def _read_entry(path: Path) -> _Entry | None:
     parser = configparser.RawConfigParser(strict=False, delimiters=("=",))
     try:
-        parser.read_string(path.read_text(encoding="utf-8", errors="replace"))
+        text = path.read_text(encoding="utf-8", errors="replace")
+        parser.read_string(text)
         section = parser["Desktop Entry"]
         words = shlex.split(section.get("exec", ""))
     except (OSError, ValueError, KeyError, configparser.Error):
@@ -462,6 +477,9 @@ def _read_entry(path: Path) -> _Entry | None:
         os.path.basename(words[0]),
         section.get("startupwmclass", ""),
         os.path.basename(command),
+        words[0],
+        section.get("exec", ""),
+        text,
     )
 
 
@@ -475,11 +493,14 @@ class LinuxBackend:
         env: Mapping[str, str] = os.environ,
         run: Callable[[list[str]], int] = _run,
         which: Callable[[str], str | None] = shutil.which,
+        writable: Callable[[Path], bool] | None = None,
     ) -> None:
         self._native: Any = native if native is not None else X11Native()
         self._env = env
         self._run = run
         self._which = which
+        home = env.get("HOME") or os.path.expanduser("~")
+        self._writable = writable or functools.partial(user_writable, home=home)
         self._known: dict[str, _Entry] | None = None  # for the names of what is running
 
     def _name_of(self, window: int) -> str | None:
@@ -650,49 +671,68 @@ class LinuxBackend:
 
     def _entry(self, identifier: str) -> _Entry:
         entries = self._entries()
+        if identifier in _WRAPPERS:
+            raise ValueError(f"app não encontrado: {identifier}")
         if found := entries.get(identifier):
             return found
-        named = (
-            []
-            if identifier in _WRAPPERS
-            else [e for e in entries.values() if e.program == identifier]
-        )
+        named = [e for e in entries.values() if e.program == identifier]
         if len(named) > 1:
             raise ValueError(f"nome ambíguo: {identifier}; use o id da entrada .desktop")
         if not named:
             raise ValueError(f"app não encontrado: {identifier}")
         return named[0]
 
-    def find_app(self, identifier: str) -> AppInfo:
+    def resolve_app(self, identifier: str) -> Resolved:
         _require_identifier(identifier)
         entry = self._entry(identifier)
-        return AppInfo(entry.name, identifier, aliases=entry.names(entry.path.stem))
+        entry_id = entry.path.stem
+        program = entry.executable
+        if not os.path.isabs(program):
+            program = self._which(program) or ""
+        reason = None
+        if self._writable(entry.path) or (program and self._writable(Path(program))):
+            reason = "A entrada ou o programa estão numa pasta que você pode alterar: confira."
+        app = AppInfo(entry.name, entry_id, aliases=(*entry.names(entry_id), identifier))
+        return Resolved(
+            app,
+            path=str(entry.path),
+            handle=(entry.path, entry.text),
+            ask_reason=reason,
+            command=entry.exec_line,
+        )
 
-    def open_app(self, app: AppInfo) -> None:
+    def launch_app(self, resolved: Resolved) -> None:
+        path, approved = cast("tuple[Path, str]", resolved.handle)
+        name = resolved.app.name
+        current = _read_entry(path)
+        if current is None or current.text != approved:
+            raise ComputerUnavailable(f"A entrada de {name} mudou depois da aprovação.")
         gio = self._which("gio")
         if gio is None:
             raise ComputerUnavailable("Programa `gio` não encontrado (pacote libglib2.0-bin).")
         try:
-            code = self._run([gio, "launch", str(self._entry(app.bundle_id or app.name).path)])
+            code = self._run([gio, "launch", str(path)])
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-            raise ComputerUnavailable(f"Não foi possível abrir {app.name}.") from error
+            raise ComputerUnavailable(f"Não foi possível abrir {name}.") from error
         if code != 0:
-            raise ComputerUnavailable(f"Não foi possível abrir {app.name} (gio: {code}).")
+            raise ComputerUnavailable(f"Não foi possível abrir {name} (gio: {code}).")
 
     def _window_of(self, process: str) -> int | None:
         windows = self._native.clients()
         return next((int(w) for w in windows if self._name_of(w) == process), None)
 
-    def running_app(self, identifier: str) -> AppInfo:
+    def running_app(self, identifier: str) -> Resolved:
         _require_identifier(identifier)
-        if self._window_of(identifier) is None:
-            raise ValueError(f"o app não está aberto: {identifier}")
-        return self._running(identifier)
-
-    def focus_app(self, app: AppInfo) -> None:
-        window = self._window_of(app.name)
+        window = self._window_of(identifier)
         if window is None:
-            raise ComputerUnavailable(f"O app {app.name} não está mais aberto.")
+            raise ValueError(f"o app não está aberto: {identifier}")
+        return Resolved(self._running(identifier), handle=window)
+
+    def focus_app(self, resolved: Resolved) -> None:
+        window = cast("int", resolved.handle)
+        # The window approved, and only if it is still the same program's.
+        if window not in self._native.clients() or self._name_of(window) != resolved.app.name:
+            raise ComputerUnavailable(f"O app {resolved.app.name} não está mais aberto.")
         self._native.activate(window)
 
     def list_windows(self) -> list[WindowInfo]:

@@ -22,6 +22,7 @@ click its own requests through. The web layer refuses changes for a while after 
 from __future__ import annotations
 
 import asyncio
+import functools
 import itertools
 import json
 import math
@@ -39,6 +40,7 @@ from santobot.computer.backend import (
     AppInfo,
     ComputerUnavailable,
     InputBackend,
+    Resolved,
     clean_name,
     load_backend,
     validate_key,
@@ -206,29 +208,37 @@ class ComputerController:
 
     async def open_app(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
-        app = self._lookup(backend.find_app, arguments["app"])
+        resolved = self._lookup(backend.resolve_app, arguments["app"])
+        app = resolved.app
         target = app.target
         label = app.name if app.name == target else f"{app.name} ({target})"
+        detail = {"app": app.name, "bundle_id": app.bundle_id, "action": "santo_app_open"}
+        detail["caminho"] = resolved.path
+        if resolved.command:
+            detail["comando"] = resolved.command
         await self._require(
             agent_id,
             backend,
             app,
             _app_action(app, RuleKind.OPEN),
             title=f"Abrir o app {label}",
-            detail={"app": app.name, "bundle_id": app.bundle_id, "action": "santo_app_open"},
+            detail=detail,
+            ask_reason=resolved.ask_reason,
         )
-        await self._switch(agent_id, "santo_app_open", target, lambda: backend.open_app(app))
+        launch = functools.partial(backend.launch_app, resolved)
+        await self._switch(agent_id, "santo_app_open", target, launch)
         return f"Asked the system to open {app.name}."
 
     async def focus_app(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
-        app = self._lookup(backend.running_app, arguments["app"])
+        resolved = self._lookup(backend.running_app, arguments["app"])
+        app = resolved.app
         await self._approve(agent_id, backend, app, "santo_app_focus", {})
-        target = app.target
-        await self._switch(agent_id, "santo_app_focus", target, lambda: backend.focus_app(app))
+        focus = functools.partial(backend.focus_app, resolved)
+        await self._switch(agent_id, "santo_app_focus", app.target, focus)
         return f"Asked the system to bring {app.name} to the front."
 
-    def _lookup(self, find: Callable[[str], AppInfo], identifier: str) -> AppInfo:
+    def _lookup(self, find: Callable[[str], Resolved], identifier: str) -> Resolved:
         if not APP_ID.fullmatch(identifier):
             raise ToolError("identificador de app inválido: não use caminho, URL nem argumentos")
         try:
@@ -340,11 +350,15 @@ class ComputerController:
         *,
         title: str,
         detail: JsonDict,
+        ask_reason: str | None = None,
     ) -> None:
-        sensitive = _sensitive(backend, app)
-        if sensitive:
-            detail = {"aviso": _SHELL_WARNING, **detail}
-        await self._gate.require(agent_id, action, title=title, detail=detail, ask_always=sensitive)
+        warnings = [_SHELL_WARNING] if _sensitive(backend, app) else []
+        warnings += [ask_reason] if ask_reason else []
+        if warnings:
+            detail = {"aviso": " ".join(warnings), **detail}
+        await self._gate.require(
+            agent_id, action, title=title, detail=detail, ask_always=bool(warnings)
+        )
 
     def _require_front(self, backend: InputBackend, app: AppInfo) -> None:
         now = self._frontmost(backend)

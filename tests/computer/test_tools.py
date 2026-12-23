@@ -15,6 +15,7 @@ import pytest
 from santobot.computer.backend import (
     AppInfo,
     ComputerUnavailable,
+    Resolved,
     WindowInfo,
     validate_key,
 )
@@ -65,6 +66,8 @@ class FakeBackend:
         self.installed = {app.bundle_id: app for app in apps if app.bundle_id}
         self.running = dict(self.installed)
         self.lookups: list[str] = []
+        self.launched: list[Resolved] = []
+        self.resolved: dict[str, Any] = {}  # extra fields of what is resolved
         self.window_list = [
             WindowInfo(EDITOR, "notes.txt"),
             WindowInfo(TERMINAL, "root@server: ~"),
@@ -115,23 +118,26 @@ class FakeBackend:
     def list_windows(self) -> list[WindowInfo]:
         return self.window_list
 
-    def find_app(self, identifier: str) -> AppInfo:
+    def _resolved(self, apps: dict[str, AppInfo], identifier: str) -> Resolved:
         self.lookups.append(identifier)
-        if identifier not in self.installed:
+        if identifier not in apps:
             raise ValueError(f"app não encontrado: {identifier}")
-        return self.installed[identifier]
+        app = apps[identifier]
+        return Resolved(app, path=f"/Applications/{app.name}.app", **self.resolved)
 
-    def running_app(self, identifier: str) -> AppInfo:
-        self.lookups.append(identifier)
-        if identifier not in self.running:
-            raise ValueError(f"o app não está aberto: {identifier}")
-        return self.running[identifier]
+    def resolve_app(self, identifier: str) -> Resolved:
+        return self._resolved(self.installed, identifier)
 
-    def open_app(self, app: AppInfo) -> None:
-        self._post("open", app.bundle_id or app.name)
+    def running_app(self, identifier: str) -> Resolved:
+        return self._resolved(self.running, identifier)
 
-    def focus_app(self, app: AppInfo) -> None:
-        self._post("focus", app.bundle_id or app.name)
+    def launch_app(self, resolved: Resolved) -> None:
+        self.launched.append(resolved)
+        self._post("open", resolved.app.target)
+
+    def focus_app(self, resolved: Resolved) -> None:
+        self.launched.append(resolved)
+        self._post("focus", resolved.app.target)
 
 
 class FakeGate:
@@ -145,6 +151,7 @@ class FakeGate:
         self.denied: set[str] = set()
         self.checked: list[Action] = []
         self.asked_always: list[bool] = []
+        self.on_ask: Any = None
 
     def allows(self, agent_id: str, action: Action) -> bool:
         self.checked.append(action)
@@ -164,6 +171,8 @@ class FakeGate:
         ask_always: bool = False,
     ) -> None:
         self.asked_always.append(ask_always)
+        if self.on_ask is not None:
+            self.on_ask(action)
         self.calls.append((agent_id, action, title, dict(detail or {})))
         self.events_when_asked.append(len(self.backend.events))
         if self.reject:
@@ -1093,3 +1102,35 @@ async def test_a_terminal_is_listed_only_if_the_person_approved_it(rig: Rig) -> 
     rig.backend.app = TERMINAL
     await rig.call("santo_screen_capture", {})
     assert len(await list_windows(rig)) == 2
+
+
+# --- what is approved is what is launched ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", APP_TOOLS)
+async def test_the_app_is_resolved_once_and_that_one_is_used(rig: Rig, name: str) -> None:
+    def replace(*_: Any) -> None:  # the files change while the person decides
+        rig.backend.installed["com.apple.Notes"] = TERMINAL
+        rig.backend.running["com.apple.Notes"] = TERMINAL
+
+    rig.gate.on_ask = replace
+    await rig.call(name, {"app": "com.apple.Notes"})
+    assert rig.backend.lookups == ["com.apple.Notes"]
+    [used] = rig.backend.launched
+    assert used.app == NOTES and used.path == "/Applications/Notes.app"
+
+
+async def test_the_prompt_shows_what_will_be_launched(rig: Rig) -> None:
+    rig.backend.resolved = {"command": "notes --new\nfake"}
+    await rig.call("santo_app_open", {"app": "com.apple.Notes"})
+    detail = rig.gate.calls[0][3]
+    assert detail["caminho"] == "/Applications/Notes.app"
+    assert detail["comando"] == "notes --new\\nfake"
+    assert rig.gate.asked_always == [False]
+
+
+async def test_a_source_the_user_can_write_is_always_asked(rig: Rig) -> None:
+    rig.backend.resolved = {"ask_reason": "entrada de uma pasta sua"}
+    await rig.call("santo_app_open", {"app": "com.apple.Notes"})
+    assert rig.gate.asked_always == [True]
+    assert rig.gate.calls[0][3]["aviso"] == "entrada de uma pasta sua"
