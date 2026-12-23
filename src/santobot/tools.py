@@ -91,6 +91,10 @@ class ToolRegistry:
             for tool in self._tools.values()
         ]
 
+    def validate(self, name: str, arguments: JsonDict) -> None:
+        """Check ``arguments`` against the schema of the registered tool ``name``."""
+        _validate(self._tools[name].input_schema, arguments)
+
     async def call(self, agent_id: str, name: str, arguments: JsonDict) -> str | ToolResult:
         tool = self._tools.get(name)
         if tool is None:

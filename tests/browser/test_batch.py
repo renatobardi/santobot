@@ -1,0 +1,366 @@
+"""``santo_browser_batch``: several actions in one call, each exactly as if made alone."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from browser.test_tools import PNG, FakeSession, World
+from fakes.fake_provider import FakeDevin, FakeProvider
+from santobot.browser.driver import BrowserError, PageSnapshot
+from santobot.browser.refs import WAITS
+from santobot.core import Core, build_core
+from santobot.tools import ToolResult
+
+A = "https://a.example/"
+B = "https://b.example/landing"
+BATCH = "santo_browser_batch"
+SNAPSHOT = "santo_browser_snapshot"
+
+
+def step(tool: str, **arguments: Any) -> dict[str, Any]:
+    return {"tool": f"santo_browser_{tool}", "arguments": arguments}
+
+
+OPEN = step("open", url=A)
+
+
+@pytest.fixture
+def world(monkeypatch: pytest.MonkeyPatch) -> World:
+    click = FakeSession.click
+
+    async def clicking(self: FakeSession, selector: str) -> PageSnapshot:
+        if selector == "#missing":
+            raise BrowserError("no element matched the selector in time")
+        if selector == "#sealed":
+            raise BrowserError(WAITS)
+        return await click(self, selector)
+
+    monkeypatch.setattr(FakeSession, "click", clicking)
+    return World()
+
+
+@dataclass
+class App:
+    core: Core
+    devin: FakeDevin
+    world: World
+    agent: str
+
+    async def start(self, *steps: Any) -> asyncio.Task[tuple[str | ToolResult, bool]]:
+        """A batch during a turn, as the bridge makes it: the turn ending does not cancel it."""
+        started: asyncio.Future[asyncio.Task[tuple[str | ToolResult, bool]]]
+        started = asyncio.get_running_loop().create_future()
+
+        async def script(provider: FakeProvider, prompt: str) -> None:
+            arguments = {"steps": list(steps)}
+            call = asyncio.create_task(self.core.tools.invoke(self.agent, BATCH, arguments))
+            started.set_result(call)
+            await asyncio.shield(call)
+
+        self.devin.script = script
+        self.core.send(self.agent, "vai")
+        return await started
+
+    async def run(self, *steps: Any) -> str:
+        result, is_error = await (await self.start(*steps))
+        await self.core.supervisor.wait_idle(self.agent)
+        text = result.text if isinstance(result, ToolResult) else result
+        assert not is_error, text
+        return text
+
+    async def pending(self) -> Any:
+        async with asyncio.timeout(30):  # a real browser may be starting
+            while not self.core.approvals.pending():  # noqa: ASYNC110
+                await asyncio.sleep(0.005)
+        (row,) = self.core.approvals.pending()
+        return row
+
+    def answer(self, row: Any, approve: bool = True) -> None:
+        self.core.approvals.decide([row.id], approve=approve)
+
+    def trail(self) -> list[tuple[str, str, Any]]:
+        """(kind, tool, position in a batch) of the audit of tool calls, oldest first."""
+        return [
+            (e.kind, e.payload["tool"].removeprefix("santo_browser_"), e.payload.get("batch"))
+            for e in self.core.audit.list(agent_id=self.agent, limit=1000)
+            if e.kind in ("tool.invoked", "tool.returned")
+        ]
+
+
+@pytest.fixture
+async def app(tmp_path: Path, world: World) -> AsyncIterator[App]:
+    devin = FakeDevin()
+    core = build_core(
+        tmp_path / "home",
+        bridge_url="http://127.0.0.1:45678",
+        provider_factory=devin.factory,
+        env={},
+    )
+    core.browser._factory = world.factory
+    core.browser._channel = "chrome"  # nothing is launched
+    await core.start()
+    agent = core.create_agent("Ana").id
+    core.add_rule(agent, "allow", "Browser(domain:a.example)")
+    yield App(core, devin, world, agent)
+    await core.stop()
+
+
+async def test_the_steps_run_in_order_and_the_answer_ends_with_a_snapshot(app: App) -> None:
+    text = await app.run(
+        OPEN,
+        step("click", selector="#one"),
+        step("type", selector="#two", text="hi"),
+        step("key", key="Enter"),
+        step("scroll", direction="down"),
+    )
+    assert app.world.log == [
+        f"goto {A}",
+        "click #one",
+        "type #two hi",
+        "key Enter",
+        "scroll down 600 |",
+    ]
+    assert text == "\n".join(
+        [
+            "All 5 steps ran.",
+            "step 1 santo_browser_open: ok",
+            "  Title: Title",
+            f"  URL: {A}",
+            "step 2 santo_browser_click: ok",
+            "  Title: Title",
+            f"  URL: {A}",
+            "step 3 santo_browser_type: ok",
+            "  typed",
+            "step 4 santo_browser_key: ok",
+            "  Title: Title",
+            f"  URL: {A}",
+            "step 5 santo_browser_scroll: ok",
+            "  Title: Title",
+            f"  URL: {A}",
+            "snapshot of the selected tab:",
+            "  Title: Title",
+            f"  URL: {A}",
+            "  ",
+            "  - tree None",
+        ]
+    )
+
+
+async def test_the_first_failure_stops_the_batch(app: App) -> None:
+    text = await app.run(
+        OPEN,
+        step("read"),
+        step("click", selector="#missing"),
+        step("click", selector="#never"),
+        step("click", selector="#never"),
+    )
+    assert text.startswith("Stopped at step 3. 2 step(s) not run.\n")
+    assert "step 1 santo_browser_open: ok" in text
+    assert "step 2 santo_browser_read: ok" in text and "  body text" in text
+    assert (
+        "step 3 santo_browser_click: failed\n"
+        "  browser error: no element matched the selector in time\n"
+        "snapshot of the selected tab:" in text
+    )
+    assert "step 4" not in text
+    assert app.world.log == [f"goto {A}"]
+
+
+async def test_reading_steps_are_given_in_full_and_the_others_briefly(app: App) -> None:
+    text = await app.run(OPEN, step("tabs"), step("read", selector="h1"), step("reload"))
+    assert text.count("body text") == 0  # open and reload say only where the page is
+    assert "step 2 santo_browser_tabs: ok\n  t1 (selected)" in text
+    assert "step 3 santo_browser_read: ok\n  Title: Title\n  URL: " in text
+    assert "\n  h1\n" in text
+
+
+async def test_no_second_snapshot_after_a_snapshot(app: App) -> None:
+    text = await app.run(OPEN, step("snapshot"))
+    assert text.count("- tree") == 1 and "snapshot of the selected tab" not in text
+    assert [tool for kind, tool, _ in app.trail() if kind == "tool.invoked"] == [
+        "batch",
+        "open",
+        "snapshot",
+    ]
+
+
+async def test_a_snapshot_that_fails_does_not_fail_the_batch(app: App) -> None:
+    app.core.add_rule(app.agent, "deny", f"Mcp(mcp__santobot__{SNAPSHOT})")
+    text = await app.run(OPEN)
+    assert text.startswith("All 1 steps ran.")
+    assert "no snapshot of the selected tab: Bloqueado por regra do agente." in text
+
+
+async def test_a_sealed_page_stops_the_batch_without_a_snapshot(app: App) -> None:
+    text = await app.run(OPEN, step("click", selector="#sealed"), step("reload"))
+    assert "password is filled in" in text and "1 step(s) not run" in text
+    assert "snapshot of the selected tab" not in text
+    assert "snapshot" not in [tool for _, tool, _ in app.trail()]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"tool": "santo_browser_batch", "arguments": {"steps": [OPEN]}},
+        {"tool": "santo_memory_search", "arguments": {"query": "x"}},
+        {"tool": "evaluate", "arguments": {}},
+        {"arguments": {}},
+        {"tool": 1},
+        {"tool": "santo_browser_reload", "extra": 1},
+        {"tool": "santo_browser_reload", "arguments": []},
+        step("open"),
+        step("reload", url=A),
+        step("click"),
+        step("click", ref="e1", selector="a"),
+        step("type", ref="e1"),
+        step("select", ref="e1"),
+        step("wait", text="a", ref="e1"),
+        step("scroll", direction="sideways"),
+        step("screenshot", ref="e1", selector="a"),
+        step("fill", fields=[]),
+        step("fill", fields=[{"ref": "e1"}]),
+    ],
+)
+async def test_a_malformed_step_is_refused_before_anything_runs(app: App, bad: Any) -> None:
+    result, is_error = await (await app.start(OPEN, OPEN, OPEN, OPEN, bad))
+    assert is_error and str(result).startswith("step 5: ")
+    assert app.world.log == [] and app.world.sessions == []
+    assert [tool for _, tool, _ in app.trail()] == ["batch", "batch"]
+
+
+@pytest.mark.parametrize("count", [0, 21])
+async def test_one_to_twenty_steps(app: App, count: int) -> None:
+    result, is_error = await (await app.start(*[OPEN] * count))
+    assert is_error and ("20" in str(result))
+    assert app.world.log == []
+
+
+async def test_twenty_steps_are_taken(app: App) -> None:
+    assert (await app.run(*[OPEN] * 20)).startswith("All 20 steps ran.")
+
+
+async def test_each_step_has_its_own_audit_pair(app: App) -> None:
+    await app.run(OPEN, step("click", selector="#missing"), OPEN)
+    first, second = {"step": 1, "of": 3}, {"step": 2, "of": 3}
+    closing = {"step": "snapshot", "of": 3}
+    assert app.trail() == [
+        ("tool.invoked", "batch", None),
+        ("tool.invoked", "open", first),
+        ("tool.returned", "open", first),
+        ("tool.invoked", "click", second),
+        ("tool.returned", "click", second),
+        ("tool.invoked", "snapshot", closing),
+        ("tool.returned", "snapshot", closing),
+        ("tool.returned", "batch", None),
+    ]
+
+
+async def test_a_step_to_another_site_asks_with_the_earlier_ones_done(app: App) -> None:
+    call = await app.start(OPEN, step("open", url=B), step("reload"))
+    row = await app.pending()
+    assert row.detail["target"] == B
+    assert app.world.log == [f"goto {A}"]
+    assert [(k, t) for k, t, _ in app.trail()] == [
+        ("tool.invoked", "batch"),
+        ("tool.invoked", "open"),
+        ("tool.returned", "open"),
+        ("tool.invoked", "open"),
+    ]
+    app.answer(row)
+    result, _ = await call
+    assert str(result).startswith("All 3 steps ran.")
+    assert app.world.log == [f"goto {A}", f"goto {B}", "reload"]
+
+
+async def test_a_refusal_stops_the_batch(app: App) -> None:
+    call = await app.start(OPEN, step("open", url=B), step("reload"))
+    app.answer(await app.pending(), approve=False)
+    result, is_error = await call
+    assert not is_error
+    assert "step 2 santo_browser_open: failed\n  Ação não aprovada" in str(result)
+    assert "1 step(s) not run" in str(result)
+    assert app.world.log == [f"goto {A}"]
+
+
+async def test_a_deny_rule_for_one_tool_holds_for_it_as_a_step(app: App) -> None:
+    app.core.add_rule(app.agent, "deny", "Mcp(mcp__santobot__santo_browser_click)")
+    text = await app.run(OPEN, step("click", selector="#one"), step("reload"))
+    assert "step 2 santo_browser_click: failed\n  Bloqueado por regra do agente." in text
+    assert app.world.log == [f"goto {A}"]
+
+
+@pytest.mark.parametrize("approve", [True, False])
+async def test_an_ask_rule_for_one_tool_holds_for_it_as_a_step(app: App, approve: bool) -> None:
+    app.core.add_rule(app.agent, "ask", "Mcp(mcp__santobot__santo_browser_click)")
+    call = await app.start(OPEN, step("click", selector="#one"))
+    row = await app.pending()
+    assert row.title == "santo_browser_click" and row.detail["arguments"] == {"selector": "#one"}
+    app.answer(row, approve)
+    result, _ = await call
+    assert ("click #one" in app.world.log) is approve
+    assert str(result).startswith("All 2 steps ran." if approve else "Stopped at step 2.")
+
+
+async def test_a_deny_rule_naming_the_batch_refuses_it(app: App) -> None:
+    app.core.add_rule(app.agent, "deny", f"Mcp(mcp__santobot__{BATCH})")
+    result, is_error = await (await app.start(OPEN))
+    assert is_error and result == "Bloqueado por regra do agente."
+    assert app.world.log == []
+
+
+async def test_an_ask_rule_naming_the_batch_asks_once_about_it(app: App) -> None:
+    app.core.add_rule(app.agent, "ask", f"Mcp(mcp__santobot__{BATCH})")
+    call = await app.start(OPEN, step("reload"))
+    row = await app.pending()
+    assert row.title == BATCH
+    app.answer(row)
+    result, _ = await call
+    assert str(result).startswith("All 2 steps ran.")
+
+
+async def test_a_step_outside_a_turn_is_refused_like_any_call(app: App) -> None:
+    result, is_error = await app.core.tools.invoke(app.agent, BATCH, {"steps": [OPEN]})
+    assert is_error and "Nenhum pedido em execução" in str(result)
+
+
+async def test_news_of_a_step_is_kept_once(app: App, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def with_news(self: FakeSession) -> PageSnapshot:
+        return PageSnapshot(self.url, "Title", "body text", notes=("a popup was closed",))
+
+    async def typed(self: FakeSession, selector: str, text: str) -> PageSnapshot:
+        return PageSnapshot(self.url, "Title", "typed", notes=("a popup was closed",))
+
+    monkeypatch.setattr(FakeSession, "reload", with_news)
+    monkeypatch.setattr(FakeSession, "type", typed)
+    text = await app.run(OPEN, step("reload"), step("type", selector="a", text="x"))
+    assert text.count("  [a popup was closed]") == 2
+    assert "  typed\n  [a popup was closed]\n" in text
+
+
+async def test_pictures_follow_the_limit_of_a_result(app: App) -> None:
+    result, _ = await (await app.start(OPEN, *[step("screenshot")] * 3))
+    assert isinstance(result, ToolResult)
+    assert [image.png for image in result.images] == [PNG, PNG]
+    assert "1 image(s) not attached" in result.text
+    returned = app.core.audit.list(agent_id=app.agent, kind="tool.returned")
+    assert [len(e.payload.get("images", [])) for e in returned] == [0, 1, 1, 1, 0, 2]
+
+
+async def test_the_answer_has_a_size_limit_that_spares_outcomes_and_snapshot(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def long(self: FakeSession, selector: str | None = None) -> PageSnapshot:
+        return PageSnapshot(self.url, "Title", "x" * 20_000)
+
+    monkeypatch.setattr(FakeSession, "snapshot", long)
+    text = await app.run(OPEN, *[step("read")] * 6)
+    assert len(text) <= 60_000
+    assert "cut: the answer is at its size limit" in text
+    assert text.count("santo_browser_read: ok") == 6
+    assert text.endswith("- tree None")

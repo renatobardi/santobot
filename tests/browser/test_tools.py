@@ -251,6 +251,7 @@ def test_tool_definitions(registry: ToolRegistry) -> None:
         "santo_browser_tab_open",
         "santo_browser_tab_select",
         "santo_browser_tab_close",
+        "santo_browser_batch",
     }
     assert all(t.input_schema["additionalProperties"] is False for t in tools.values())
     assert [name for name, t in tools.items() if t.read_only] == [

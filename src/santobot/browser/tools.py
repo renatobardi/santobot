@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from santobot.agents import AgentStore
 from santobot.audit import Audit
+from santobot.browser.batch import news_of_step, register_batch
 from santobot.browser.channels import detect_channel
 from santobot.browser.driver import (
     TABS_FULL,
@@ -281,6 +282,15 @@ def _fields(arguments: JsonDict) -> list[dict[str, str]]:
     return list(fields)
 
 
+def _choice(arguments: JsonDict) -> tuple[str, str, JsonDict]:
+    """What ``select`` acts on, ``(ref, selector)``, and what it does there."""
+    ref, selector = _target(arguments)
+    given: JsonDict = {k: arguments[k] for k in ("value", "label", "checked") if k in arguments}
+    if len(given) != 1:
+        raise ToolError("give exactly one of 'value', 'label' or 'checked'")
+    return ref, selector, given
+
+
 def _shown(page: PageSnapshot) -> str:
     return f"Title: {page.title}\nURL: {page.url}\n\n{page.text}"
 
@@ -299,6 +309,8 @@ def _save_screenshot(folder: Path, png: bytes) -> Path:
 def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> None:
     text: JsonDict = {"type": "string", "minLength": 1}
     content: JsonDict = {"type": "string", "maxLength": _MAX_TYPED}
+    # What a step of a batch may be, and what its schema cannot say of its arguments.
+    checks: dict[str, Callable[[JsonDict], object]] = {}
 
     def tool(
         name: str,
@@ -308,6 +320,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         *,
         read_only: bool = False,
         show: Callable[[str, PageSnapshot], str | ToolResult] = lambda agent, page: _shown(page),
+        check: Callable[[JsonDict], object] = lambda arguments: None,
     ) -> None:
         async def handler(agent_id: str, arguments: JsonDict) -> str | ToolResult:
             try:
@@ -322,11 +335,14 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
             if not page.notes:
                 return shown
             news = "".join(f"\n[{note}]" for note in page.notes)
+            if (kept := news_of_step.get()) is not None:
+                kept.append(news)
             if isinstance(shown, ToolResult):
                 return replace(shown, text=shown.text + news)
             return shown + news
 
         registry.register(Tool(name, description, schema, handler, read_only))
+        checks[name] = check
 
     tool(
         "santo_browser_open",
@@ -378,6 +394,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         "first match of a selector, and return the page." + _REFUSED,
         _schema([], ref=text, selector=text),
         click,
+        check=_target,
     )
     tool(
         "santo_browser_type",
@@ -388,6 +405,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         _schema(["text"], ref=text, selector=text, text=content),
         type_text,
         show=lambda agent, page: page.text,
+        check=_target,
     )
 
     async def wait(agent: str, args: JsonDict) -> PageSnapshot:
@@ -416,6 +434,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         ),
         wait,
         read_only=True,
+        check=lambda arguments: _optional_target(arguments, "text"),
     )
     # Not read-only: scrolling makes pages load more, mark things as seen and so on.
     tool(
@@ -431,6 +450,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
             selector=text,
         ),
         scroll,
+        check=_optional_target,
     )
 
     tool(
@@ -446,10 +466,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
     )
 
     async def select(agent: str, args: JsonDict) -> PageSnapshot:
-        ref, selector = _target(args)
-        given: JsonDict = {k: args[k] for k in ("value", "label", "checked") if k in args}
-        if len(given) != 1:
-            raise ToolError("give exactly one of 'value', 'label' or 'checked'")
+        ref, selector, given = _choice(args)
         target: JsonDict = {"ref": ref} if ref else {"selector": selector}
         return await manager.on_page(agent, lambda s: s.select(**target, **given))
 
@@ -472,6 +489,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
             checked={"type": "boolean"},
         ),
         select,
+        check=_choice,
     )
     field: JsonDict = _schema(["text"], ref=text, selector=text, text=content)
     tool(
@@ -484,6 +502,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         _schema(["fields"], fields={"type": "array", "items": field, "maxItems": _MAX_FIELDS}),
         fill,
         show=lambda agent, page: page.text,
+        check=_fields,
     )
 
     async def screenshot(agent: str, args: JsonDict) -> PageSnapshot:
@@ -500,6 +519,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         screenshot,
         read_only=True,
         show=manager.save_screenshot,
+        check=_optional_target,
     )
 
     tool(
@@ -558,3 +578,5 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
             _schema([]),
             _history(manager, move),
         )
+
+    register_batch(registry, checks)

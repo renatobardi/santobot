@@ -17,6 +17,8 @@ from typing import Any
 
 import pytest
 
+from browser.test_batch import App, step
+from fakes.fake_provider import FakeDevin
 from santobot.agents import AgentStore
 from santobot.browser import driver, refs
 from santobot.browser.channels import detect_channel
@@ -29,6 +31,7 @@ from santobot.browser.driver import (
 )
 from santobot.browser.tools import BrowserManager, register_browser_tools
 from santobot.computer.capture import png_size
+from santobot.core import build_core
 from santobot.db import Database
 from santobot.tools import ToolError, ToolRegistry, ToolResult
 
@@ -120,6 +123,12 @@ def site() -> Iterator[Site]:
                 " style=height:100px;width:200px;overflow:auto>"
                 "<div style=height:2000px;width:2000px>inside</div></div>"
                 "<div style=height:3000px;width:3000px></div>"
+            )
+            pages["/seals"] = (
+                "<title>Seals</title><input id=pw type=password aria-label=Secret>"
+                "<button id=sign onclick=\"pw.value='hunter2-hunter2'\">Sign</button>"
+                "<button id=other onclick=\"out.textContent='pressed'\">Other</button>"
+                "<p id=out></p>"
             )
             pages["/leaves"] = (
                 "<title>Leaves</title><script>setTimeout(()=>"
@@ -2565,3 +2574,104 @@ async def test_the_tabs_of_one_agent_are_not_seen_by_another(
             await registry.call(second.id, "santo_browser_tab_select", {"id": "t2"})
     finally:
         await manager.close_all()
+
+
+# --- several actions in one call --------------------------------------------------------------
+
+
+@pytest.fixture
+async def batched(tmp_path: Path) -> AsyncIterator[App]:
+    """The whole app, with a headless browser and no Devin: gate, approvals and audit are real."""
+    if detect_channel() is None:
+        pytest.skip("no Chrome or Edge installed")
+    devin = FakeDevin()
+    core = build_core(
+        tmp_path / "home",
+        bridge_url="http://127.0.0.1:45678",
+        provider_factory=devin.factory,
+        env={},
+    )
+    core.browser._headless = True  # never open a visible window
+    await core.start()
+    agent = core.create_agent("Ana").id
+    core.add_rule(agent, "allow", "Browser(domain:127.0.0.1)")
+    yield App(core, devin, None, agent)  # type: ignore[arg-type]  # no fake browser here
+    await core.stop()
+
+
+async def test_a_batch_of_five_steps_on_a_page(site: Site, batched: App) -> None:
+    text = await batched.run(
+        step("open", url=site.ok("/form")),
+        step("type", selector="#name", text="Ana"),
+        step("select", selector="input[type=checkbox]", checked=False),
+        step("click", selector="text=Send"),
+        step("read", selector="#out"),
+    )
+    assert text.startswith("All 5 steps ran.")
+    assert "  sent Ana" in text
+    assert 'textbox "Name' in text.partition("snapshot of the selected tab:")[2]
+
+
+async def test_a_failing_step_of_a_batch_keeps_what_came_before(site: Site, batched: App) -> None:
+    text = await batched.run(
+        step("open", url=site.ok("/form")),
+        step("type", selector="#name", text="Ana"),
+        step("click", selector="#nothing-here"),
+        step("click", selector="text=Send"),
+    )
+    assert text.startswith("Stopped at step 3. 1 step(s) not run.")
+    assert "step 1 santo_browser_open: ok" in text and "step 2 santo_browser_type: ok" in text
+    assert "no element matched the selector" in text
+    snapshot = text.partition("snapshot of the selected tab:")[2]
+    assert "Ana" in snapshot and "sent Ana" not in snapshot  # typed, and never sent
+
+
+async def test_a_batch_step_to_another_site_waits_for_the_person(site: Site, batched: App) -> None:
+    call = await batched.start(
+        step("open", url=site.ok("/")),
+        step("click", selector="#out"),
+        step("read"),
+    )
+    row = await batched.pending()
+    assert row.detail["target"] == site.other("/landing")
+    assert site.off_scope_hits() == []
+    assert [(k, t) for k, t, _ in batched.trail()] == [
+        ("tool.invoked", "batch"),
+        ("tool.invoked", "open"),
+        ("tool.returned", "open"),
+        ("tool.invoked", "click"),
+    ]
+    batched.answer(row, approve=False)
+    result, _ = await call
+    assert "Stopped at step 2. 1 step(s) not run." in str(result)
+    assert site.off_scope_hits() == []
+
+
+async def test_a_page_sealed_in_the_middle_stops_the_batch(site: Site, batched: App) -> None:
+    text = await batched.run(
+        step("open", url=site.ok("/seals")),
+        step("click", selector="#sign"),
+        step("click", selector="#other"),
+        step("read"),
+    )
+    assert text.startswith("Stopped at step 3. 1 step(s) not run.")
+    assert _WAITS in text.partition("step 2")[2].partition("step 3")[0]
+    assert "hunter2" not in text and "snapshot of the selected tab" not in text
+
+
+async def test_a_reference_gone_stale_in_the_middle_stops_the_batch(
+    site: Site, batched: App
+) -> None:
+    async def before() -> str:
+        await batched.run(step("open", url=site.ok("/form")))
+        return str(batched.core.audit.list(kind="tool.returned")[-2].payload["text"])
+
+    send = _ref(await before(), "button", "Send")
+    text = await batched.run(
+        step("click", ref=send),
+        step("reload"),
+        step("click", ref=send),
+        step("read"),
+    )
+    assert text.startswith("Stopped at step 3. 1 step(s) not run.")
+    assert f"stale or unknown reference {send}" in text

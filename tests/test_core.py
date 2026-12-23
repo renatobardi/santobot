@@ -88,6 +88,7 @@ async def test_every_santo_read_tool_of_the_category_is_registered(core: Core) -
         "santo_send_message",
         "santo_task_delegate",
         "santo_browser_open",
+        "santo_browser_batch",
         "santo_screen_capture",
     } <= names
     read_only = {tool.name for tool in core.tools.list() if tool.read_only}
