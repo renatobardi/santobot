@@ -689,10 +689,14 @@ class Scheduler:
             routine = replace(routine, prompt=f"{routine.prompt}\n\n{context}")
         inherited = {key: cause[key] for key in _WAKE_FIELDS if key in cause} if cause else {}
         woken = json.dumps(inherited) if inherited else None
+        # A follow-up of a work item's turn is one more turn of that item.
+        item = cause.get("work_item_id") if cause else None
         if routine.runner == "queue":
             # Together: the wake rule is read from this event when the turn starts.
             with self._store.transaction():
-                queued = self._enqueue(agent.id, routine.prompt, source=f"routine:{routine.id}")
+                queued = self._enqueue(
+                    agent.id, routine.prompt, source=f"routine:{routine.id}", work_item_id=item
+                )
                 self._store.add_run(
                     routine.id, "queued", task_id=queued.id, chain=chain, origin=woken
                 )

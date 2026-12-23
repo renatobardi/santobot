@@ -452,6 +452,41 @@ async def test_a_follow_up_fires_no_followers(box: Box, status: str) -> None:
     assert [t.source for t in box.enqueued] == [f"routine:{followup.id}"]
 
 
+def on_a_work_item(box: Box) -> int:
+    """Ana is working on a work item she owns; its id."""
+    channel = box.messaging.create_channel("obra", ["ana", "bob"])
+    box.idle("ana")
+    item = box.messaging.create_work_item(channel.id, title="t", owner="ana", created_by="user")
+    box.run_next("ana")
+    return item.id
+
+
+@pytest.mark.parametrize(("then", "why"), [("delegate", "outro dono"), ("complete", "concluída")])
+async def test_a_follow_up_goes_stale_with_its_work_item(box: Box, then: str, why: str) -> None:
+    item = on_a_work_item(box)
+    await box.create()
+    await follow(box)  # its own follow-up is still about the item
+    await box.create(later(box))
+    if then == "delegate":
+        box.messaging.delegate(item, to_agent="bob", by="user")
+    else:
+        box.messaging.complete(item, by="user")
+    await box.fire()
+
+    task = box.enqueued[-1]
+    assert (task.agent_id, task.work_item_id) == ("ana", item)
+    reason = box.messaging.may_run(task)
+    assert reason is not None and why in reason
+
+
+async def test_a_follow_up_of_an_open_work_item_runs(box: Box) -> None:
+    item = on_a_work_item(box)
+    await box.create()
+    await box.fire()
+    assert box.enqueued[-1].work_item_id == item
+    assert box.messaging.may_run(box.enqueued[-1]) is None
+
+
 # --- through the whole app ---------------------------------------------------------------------
 
 

@@ -246,10 +246,12 @@ class Messaging:
     def turn_origin(self, agent_id: str) -> dict[str, Any] | None:
         """What something scheduled now must carry from the running turn; None without one.
 
-        The sender keeps the wake rule on it, and depth, root and follow-up count keep the limits.
+        The sender keeps the wake rule on it, depth, root and follow-up count keep the limits,
+        and the work item keeps it from outliving the agent's ownership.
         """
         row = self._db.query_opt(
-            "SELECT id, source FROM tasks WHERE agent_id = ? AND status = 'running'", (agent_id,)
+            "SELECT id, source, work_item_id FROM tasks WHERE agent_id = ? AND status = 'running'",
+            (agent_id,),
         )
         if row is None:
             return None
@@ -260,6 +262,8 @@ class Messaging:
         sender = name if kind == "agent" else wake.get("by")
         if sender and sender != _HUMAN:
             origin["by"] = sender
+        if row["work_item_id"] is not None:
+            origin["work_item_id"] = row["work_item_id"]
         return origin
 
     def may_run(self, task: Task) -> str | None:
