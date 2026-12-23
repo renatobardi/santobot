@@ -115,7 +115,10 @@ navegar, recarregar, voltar ou fechar a aba. Numa página com campo de senha o t
 `confirm`/`prompt` só podem ser recusados, mesmo com o campo vazio.
 
 **Downloads.** Vão para `downloads/` na pasta de trabalho do agente, com nome saneado, sem
-sobrescrever e sem permissão de execução; o SantoBot nunca abre, executa nem descompacta. Só
+sobrescrever e sem permissão de execução. Site aprovado salva sem perguntar, mesmo nos modos que
+pedem aprovação para escrever (é a exceção documentada): um deny de `Write` recusa, e uma regra ask
+de `Write`, sua ou da organização, pergunta antes de o arquivo entrar na pasta (se o pedido
+terminar sem resposta, ele é descartado). Além disso, o SantoBot nunca abre, executa nem descompacta. Só
 documentos, imagens, áudio, vídeo, compactados, `csv`, `json`, `txt` e afins mantêm o nome; o resto
 (sem extensão inclusive) e nomes que ferramentas carregam sozinhas (`package.json`,
 `requirements.txt`, `CLAUDE.md`…) ganham `.download` no fim. Só de

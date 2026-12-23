@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import ctypes
 import hashlib
 import os
@@ -151,12 +152,22 @@ def _used(folder: Path) -> int:
     return total
 
 
-def save_into(workspace: Path, name: str, source: Path) -> Saved:
-    """Copy ``source`` into the folder, under ``name`` or, if taken, ``name`` with a number."""
-    folder = _folder(workspace)
+def _numbered(name: str, number: int) -> str:
     stem, dot, extension = name.rpartition(".")
     if not stem:
         stem, dot, extension = name, "", ""
+    return name if number == 1 else f"{stem} ({number}){dot}{extension}"
+
+
+def _free(folder: Path, name: str) -> Path:
+    """Where ``name`` would be saved."""
+    taken = (folder / _numbered(name, number) for number in range(1, 10_000))
+    return next(path for path in taken if not os.path.lexists(path))
+
+
+def save_into(workspace: Path, name: str, source: Path) -> Saved:
+    """Copy ``source`` into the folder, under ``name`` or, if taken, ``name`` with a number."""
+    folder = _folder(workspace)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     # Held open, so that swapping the folder for a link meanwhile changes nothing.
     held = None
@@ -165,7 +176,7 @@ def save_into(workspace: Path, name: str, source: Path) -> Saved:
         held = os.open(folder, os.O_RDONLY | only)
     try:
         for number in range(1, 10_000):
-            taken = name if number == 1 else f"{stem} ({number}){dot}{extension}"
+            taken = _numbered(name, number)
             try:
                 descriptor = os.open(
                     taken if held is not None else folder / taken, flags, 0o600, dir_fd=held
@@ -244,16 +255,21 @@ class Downloads:
         workspace: Callable[[], Path],
         record: Callable[[str, dict[str, Any]], None],
         denied: Callable[[Path], bool],
+        confirm: Callable[[Path, int, str], Awaitable[str]] | None = None,
     ) -> None:
         """``partial``: a private folder of its own, emptied; ``denied``: a path that the
-        agent's rules do not let be written.
+        agent's rules do not let be written; ``confirm``: called with a file's place, size and
+        host before it is written there, answers why it may not be, or nothing.
         """
         self._partial = partial
         self._workspace = workspace
         self._audit = record
         self._denied = denied
+        self._confirm = confirm
         self._records: deque[_Record] = deque(maxlen=_LISTED)
         self._running: dict[str, _Running] = {}
+        self._asking = asyncio.Event()  # clear while a person is asked about one
+        self._asking.set()
         self._busy = ""  # the guid of the one being taken
         self._tasks: set[asyncio.Task[None]] = set()
         # request id -> address and the request it was redirected from
@@ -301,7 +317,11 @@ class Downloads:
         for running in self._running.values():
             running.end("canceled")
         if self._tasks:
-            await asyncio.wait(set(self._tasks), timeout=_CANCEL_S)
+            _, waiting = await asyncio.wait(set(self._tasks), timeout=_CANCEL_S)
+            for task in waiting:  # a question nobody answered
+                task.cancel()
+            if waiting:
+                await asyncio.wait(waiting, timeout=_CANCEL_S)
         shutil.rmtree(self._partial, ignore_errors=True)
 
     async def _paused(self, watched: _Watched, event: Any) -> None:
@@ -356,7 +376,10 @@ class Downloads:
         first = not self._busy
         if first:
             self._busy = guid
-        task = asyncio.ensure_future(self._take(watched, event, running, record, first))
+        # A context of its own: this is no part of whatever call started the browser.
+        task = asyncio.get_running_loop().create_task(
+            self._take(watched, event, running, record, first), context=contextvars.Context()
+        )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
@@ -399,6 +422,8 @@ class Downloads:
                 return
             if partial.stat().st_size > running.limit:
                 return await self._refuse(watched, guid, url, record, running, limit)
+            if why := await self._confirmed(record, partial.stat().st_size, url):
+                return await self._refuse(watched, guid, url, record, running, why)
             saved = await asyncio.to_thread(save_into, self._workspace(), record.name, partial)
             record.state, record.name = "saved", saved.name
             record.detail = f"{saved.size} bytes, sha256 {saved.sha256}, in {_FOLDER}/"
@@ -416,9 +441,26 @@ class Downloads:
             record.state, record.detail = "failed", f"not saved: {error.strerror or error}"
         finally:
             partial.unlink(missing_ok=True)
+            self._asking.set()
             self._running.pop(guid, None)
             if self._busy == guid:
                 self._busy = ""
+
+    async def _confirmed(self, record: _Record, size: int, url: str) -> str:
+        """Why the file may not be written after all, if so."""
+        if self._confirm is None:
+            return ""
+        path = _free(_folder(self._workspace()), record.name)
+        host = urlsplit(url.removeprefix("blob:")).hostname or "data:"
+        record.state = "waiting for the person"
+        self._asking.clear()  # until what becomes of the file is known
+        why = await self._confirm(path, size, host)
+        record.state = "downloading"
+        return why
+
+    async def answered(self) -> None:
+        """Return once no download waits for a person."""
+        await self._asking.wait()
 
     def _no_room(self, running: _Running, name: str) -> str:
         try:

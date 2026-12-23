@@ -252,3 +252,39 @@ async def test_a_file_saved_with_no_click_is_not_run_by_pytest(web: Web, saved: 
     assert not marker.exists()
     assert saved.files() == ["conftest.py.download"]
     assert '"conftest.py.download"' in listing and 'the site called it "conftest.py"' in listing
+
+
+@pytest.mark.parametrize("approve", [True, False], ids=["approved", "rejected"])
+async def test_an_ask_rule_on_the_folder_asks_before_a_download_is_kept(
+    web: Web, whole: App, approve: bool
+) -> None:
+    web.pages["/"] = _LINKS
+    web.pages["/file"] = attachment()
+    whole.core.add_rule(whole.agent, "ask", "Write(downloads/**)")
+    folder = whole.core.agents.get(whole.agent).workspace / "downloads"
+    task = await whole.start(
+        step("open", url=web.ok()), step("click", selector="#att"), step("downloads")
+    )
+    row = await whole.pending()
+    assert "report.txt" in row.title and "5 bytes" in row.title and "127.0.0.1" in row.title
+    await asyncio.sleep(1)  # the listing waits for the answer: so the request goes on
+    assert not task.done() and not (folder / "report.txt").exists()
+    whole.answer(row, approve)
+    result, is_error = await task
+    assert not is_error
+    assert ('saved "report.txt"' if approve else 'refused "report.txt"') in str(result), result
+    assert (folder / "report.txt").exists() is approve
+
+
+async def test_a_download_nobody_approved_before_the_request_ended_is_not_saved(
+    web: Web, whole: App
+) -> None:
+    web.pages["/"] = _LINKS
+    web.pages["/file"] = attachment()
+    whole.core.add_rule(whole.agent, "ask", "Write(downloads/**)")
+    await whole.run(step("open", url=web.ok()), step("click", selector="#att"))
+    async with asyncio.timeout(10):
+        while "refused" not in whole.core.browser.downloads(whole.agent):  # noqa: ASYNC110
+            await asyncio.sleep(0.05)
+    assert not whole.core.approvals.pending()
+    assert not (whole.core.agents.get(whole.agent).workspace / "downloads" / "report.txt").exists()

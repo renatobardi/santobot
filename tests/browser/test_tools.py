@@ -44,6 +44,9 @@ class FakeGate:
     def unattended(self, agent_id: str) -> bool:
         return False
 
+    def asks_by_rule(self, agent_id: str, action: Action) -> bool:
+        return False
+
     async def require(
         self,
         agent_id: str,
