@@ -331,7 +331,7 @@ async def test_click_and_type(registry: ToolRegistry, world: World) -> None:
     assert f"URL: {C}" in clicked
     assert world.log[-3:] == ["click a", f"gate {C}", f"goto {C}"]
     typed = await registry.call("alpha", "santo_browser_type", {"selector": "i", "text": "hi"})
-    assert typed.endswith("typed")
+    assert typed == "typed"  # what was said, without title or address
     assert world.log[-1] == "type i hi"
     with pytest.raises(ToolError):
         await registry.call("alpha", "santo_browser_type", {"selector": "i", "text": "x" * 2001})

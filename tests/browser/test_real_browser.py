@@ -873,9 +873,9 @@ async def test_fill_several_fields_and_report_what_stayed(
     page = await session.fill(
         [{"ref": ref, "text": "ada"}, {"selector": "[aria-label=Notes]", "text": 'a"b'}]
     )
-    assert page.text.splitlines() == [
-        f'1. ref {ref}: "ADA"',
-        '2. selector "[aria-label=Notes]": "a\\"b"',
+    assert page.text.splitlines() == [  # what was typed is never said back
+        f"1. ref {ref}: written",
+        '2. selector "[aria-label=Notes]": written',
     ]
 
 
@@ -892,7 +892,8 @@ async def test_fill_stops_at_the_first_error_and_reports_the_earlier_fields(
         await session.fill(fields)
     message = str(error.value)
     assert "field 2" in message and _PASSWORD in message
-    assert '1. selector "#user": "ada"' in message
+    assert f"refused: {_PASSWORD}" in message
+    assert '1. selector "#user": written' in message and "ada" not in message
     assert "guess" not in message
     assert await _values(session) == ["ada", "", ""]
 
@@ -908,14 +909,15 @@ async def test_fill_refuses_a_password_field_by_reference(
     assert await _values(session) == ["", "", ""]
 
 
-async def test_fill_never_returns_a_password(site: Site, session: BrowserSession) -> None:
-    await session.goto(site.ok("/login"))
-    assert session._page is not None
-    await session._page.evaluate(  # a field that becomes a password one after being typed in
-        "() => { user.oninput = () => { user.type = 'password'; user.value = 'kept-private' } }"
-    )
-    page = await session.fill([{"selector": "#user", "text": "ada"}])
-    assert "kept-private" not in page.text and "password field" in page.text
+@pytest.mark.parametrize("by", ["selector", "ref"])
+async def test_typing_says_only_that_it_wrote(site: Site, session: BrowserSession, by: str) -> None:
+    await session.goto(site.ok("/form"))
+    tree = (await session.accessibility_tree()).text
+    if by == "selector":
+        page = await session.type("[aria-label=Notes]", "echo me")
+    else:
+        page = await session.type_ref(_ref(tree, "textbox", "Notes"), "echo me")
+    assert page.text == "written"
 
 
 async def test_fill_stays_out_of_frames_outside_the_scope(
@@ -1447,7 +1449,7 @@ async def test_a_password_shown_elsewhere_on_the_page_never_reaches_the_agent(
         await session.wait(text="hunter2", timeout_s=1)  # a guess is not confirmed
     assert _MARK not in str(waited.value)
     report = await session.fill([{"selector": "#user", "text": "hunter2"}])
-    assert "hunter2" not in report.text
+    assert report.text == '1. selector "#user": written'
     with pytest.raises(BrowserError, match="password"):
         await session.screenshot()
 
@@ -1777,3 +1779,28 @@ async def test_every_selector_works_again_where_no_password_shows(
     await session.goto(site.ok("/shows"))
     with pytest.raises(BrowserError, match=_PLAIN_ONLY):
         await session.accessibility_tree("p[title]")
+
+
+# --- after a password, only so much can be typed: each guess costs characters ------------------
+
+
+async def test_typing_is_capped_once_a_password_was_seen(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/form"))
+    for _ in range(3):  # without a password, as much as the form takes
+        await session.type("[aria-label=Notes]", "x" * 2000)
+    await _remember_hunter2(site, session)
+    await session.goto(site.ok("/form"))
+    await session.type("#name", "n" * 300)
+    tree = (await session.accessibility_tree()).text
+    await session.type_ref(_ref(tree, "textbox", "Notes"), "m" * 200)
+    for attempt in (
+        session.type("#name", "y"),
+        session.fill([{"selector": "#name", "text": "y"}]),
+    ):
+        with pytest.raises(BrowserError, match="at most 500 characters"):
+            await attempt
+    await session.close()
+    await session.goto(site.ok("/form"))
+    await session.type("#name", "n" * 600)  # a new browser remembers nothing

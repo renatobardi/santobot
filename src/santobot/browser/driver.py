@@ -62,7 +62,7 @@ _NO_FRAMES = (
     "a selector does not reach into a frame: take a santo_browser_snapshot and use the "
     "element's reference"
 )
-_MAX_HELD = 500
+_WRITTEN = "written"  # all that typing says: what a field holds is not read back
 # Where a password seen earlier is on the page, a selector that matches by text or by attribute
 # tells what it is, guess by guess. Only CSS that names elements by tag, class, id and position
 # is taken then: no quotes, no ``[``, no ``=``, no engine and no other pseudo-class.
@@ -209,6 +209,10 @@ def _locate(page: Any, selector: str) -> Any:
     return page.locator(selector)
 
 
+async def _written(page: Any) -> str:
+    return _WRITTEN
+
+
 async def _bounded(operation: Awaitable[_T]) -> _T:
     """Raw CDP calls have no timeout of their own."""
     return await asyncio.wait_for(operation, _ACTION_TIMEOUT_MS / 1000)
@@ -272,13 +276,13 @@ class BrowserSession:
         return await self._locked(lambda page: _bounded(self._refs.click(ref)))
 
     async def type_ref(self, ref: str, text: str) -> PageSnapshot:
-        return await self._locked(lambda page: _bounded(self._refs.type(ref, text)))
+        return await self._locked(lambda page: _bounded(self._refs.type(ref, text)), read=_written)
 
     async def click(self, selector: str) -> PageSnapshot:
         return await self._locked(lambda page: self._click(page, selector))
 
     async def type(self, selector: str, text: str) -> PageSnapshot:
-        return await self._locked(lambda page: self._fill(page, selector, text))
+        return await self._locked(lambda page: self._fill(page, selector, text), read=_written)
 
     async def back(self) -> PageSnapshot:
         return await self._move(lambda page: page.go_back(wait_until="commit"))
@@ -376,11 +380,11 @@ class BrowserSession:
         return await self._locked(act)
 
     async def fill(self, fields: Sequence[Mapping[str, str]]) -> PageSnapshot:
-        """Type into several fields in order; the text returned says what each one holds.
+        """Type into several fields in order; the text returned says which were written.
 
         Stops at the first field that fails, with a ``BrowserError`` that also says it.
         """
-        filled: list[tuple[str, Callable[[], Awaitable[str | None]]]] = []
+        filled: list[str] = []
         failure = ""
 
         async def act(page: Any) -> None:
@@ -389,37 +393,23 @@ class BrowserSession:
             for number, field in enumerate(fields, 1):
                 await self._check_scope()  # the previous field may have moved the page
                 if number > 1 and await self._survey():  # the person may be typing by now
-                    failure = f"stopped at field {number}: {WAITS}"
+                    failure = f"stopped at field {number}: refused: {WAITS}"
                     return
                 ref, selector = field.get("ref", ""), field.get("selector", "")
                 name = f"ref {ref}" if ref else f"selector {json.dumps(selector)}"
                 try:
                     if ref:
-                        held = await _bounded(self._refs.type(ref, field["text"]))
+                        await _bounded(self._refs.type(ref, field["text"]))
                     else:
-                        held = await self._fill(page, selector, field["text"])
+                        await self._fill(page, selector, field["text"])
                 except (self._browser.error, RefError, BrowserError, TimeoutError) as error:
                     reason = str(error).partition("\n")[0] or "the page did not answer in time"
-                    failure = f"stopped at field {number} ({name}): {reason}"
+                    failure = f"stopped at field {number} ({name}): refused: {reason}"
                     return
-                filled.append((name, held))
+                filled.append(name)
 
         async def report(page: Any) -> str:
-            assert self._browser is not None
-            lines = []
-            for number, (name, held) in enumerate(filled, 1):
-                try:
-                    value = await _bounded(held())
-                except (self._browser.error, TimeoutError):
-                    shown = "(no longer on the page)"
-                else:
-                    if value is None:
-                        shown = "(password field: not shown)"
-                    else:
-                        value = self.redact(value)
-                        cut = "…" if len(value) > _MAX_HELD else ""
-                        shown = json.dumps(value[:_MAX_HELD] + cut, ensure_ascii=False)
-                lines.append(f"{number}. {name}: {shown}")
+            lines = [f"{number}. {name}: {_WRITTEN}" for number, name in enumerate(filled, 1)]
             if failure:
                 earlier = "\n".join(["Filled before it:", *lines]) if lines else "Nothing filled."
                 raise BrowserError(f"{failure}\n{earlier}")
@@ -636,11 +626,9 @@ class BrowserSession:
         await self._blank()
         raise NavigationBlocked(url)
 
-    async def _fill(
-        self, page: Any, selector: str, text: str
-    ) -> Callable[[], Awaitable[str | None]]:
+    async def _fill(self, page: Any, selector: str, text: str) -> None:
         element = await self._element(page, selector)
-        return await _bounded(self._refs.type_element(self._cdp, element, text))
+        await _bounded(self._refs.type_element(self._cdp, element, text))
 
     async def _click(self, page: Any, selector: str) -> None:
         element = await self._pressable(page, selector)

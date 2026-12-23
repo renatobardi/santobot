@@ -14,7 +14,7 @@ import json
 import re
 import secrets
 import urllib.parse
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
@@ -71,6 +71,9 @@ _MIN_MASKED = 4  # characters: hiding every "a" or "12" would blank the page
 # A page decides how many password fields it has and how long their values are.
 _MAX_PASSWORDS = 20  # remembered in a session; a page that brings more stays off limits
 _MAX_PASSWORD = 1000  # characters remembered of each
+# Characters the agent may type once a password was seen: enough for ordinary forms. Masking says
+# whether a guess put on the page was right, so guesses must not be free.
+_MAX_TYPED_AFTER = 500
 _TEXT_NODE = 3
 _YIELD_EVERY = 200  # nodes: a long loop lets the event loop turn, so that the deadline can fire
 # A field with one of these, or of type password, holds what only the person may type and see.
@@ -108,11 +111,6 @@ _VISIBLE = """function () {
   const box = this.getBoundingClientRect();
   return box.width > 0 && box.height > 0 && getComputedStyle(this).visibility === 'visible';
 }"""
-_HELD = (
-    "function () {"
-    + _ONLY_THEIRS
-    + " return secret(this) ? null : (this.value ?? this.innerText); }"
-)
 _CHECKED = """function () {
   if (this.matches('input[type=checkbox], input[type=radio]')) return this.checked;
   const state = this.getAttribute('aria-checked');
@@ -325,6 +323,7 @@ class References:
         self._mask: re.Pattern[str] | None = None  # all of ``_values``, in every spelling
         self._flooded: set[str] = set()  # loaders of top documents with more than fit
         self.shows = False  # whether the page, at the last look, held one of ``_values``
+        self._typed = 0  # characters written since a password was first seen
         self._sessions: list[Any] = []  # one per out-of-process frame
 
     def redact(self, text: str) -> str:
@@ -373,6 +372,7 @@ class References:
         self._values.clear()
         self._last.clear()
         self._flooded.clear()
+        self._typed = 0
         self._mask = None
         self.shows = False
 
@@ -805,15 +805,13 @@ class References:
         node = (await cdp.send("DOM.describeNode", {"objectId": found}))["node"]
         return _Target(cdp, frame, info["loaderId"], node["backendNodeId"], "", ""), found, world
 
-    async def type_element(
-        self, cdp: Any, element: Any, text: str
-    ) -> Callable[[], Awaitable[str | None]]:
+    async def type_element(self, cdp: Any, element: Any, text: str) -> None:
         """Type by a Playwright element, as ``type`` does by reference."""
         target, found, _ = await self._adopt(cdp, element)
         field = await self._field(target, found)
         node = (await cdp.send("DOM.describeNode", {"objectId": field}))["node"]
         target = replace(target, node=node["backendNodeId"])
-        return await self._write(target, field, text, "the element")
+        await self._write(target, field, text, "the element")
 
     async def _field(self, target: _Target, element: str) -> str:
         """The field a label stands for, or else the element itself."""
@@ -821,15 +819,6 @@ class References:
             "Runtime.callFunctionOn", {"objectId": element, "functionDeclaration": _FIELD}
         )
         return str(answer["result"]["objectId"])
-
-    def _reader(self, target: _Target, element: str) -> Callable[[], Awaitable[str | None]]:
-        async def held() -> str | None:
-            if (target.loader, target.node) in self._secrets:
-                return None
-            value = await self._call(target, element, _HELD)
-            return None if value is None else str(value)
-
-        return held
 
     async def click(self, ref: str) -> None:
         """A real mouse click on the middle of the element, if nothing is on top of it."""
@@ -915,24 +904,25 @@ class References:
         if await self._call(target, box, _CHECKED) is not checked:
             raise RefError(f"clicking {name} did not change it")
 
-    async def type(self, ref: str, text: str) -> Callable[[], Awaitable[str | None]]:
-        """Replace the content of a text field or editable element.
-
-        Returns how to read what it holds afterwards: ``None`` for a password field.
-        """
+    async def type(self, ref: str, text: str) -> None:
+        """Replace the content of a text field or editable element."""
         target, element, _, _ = await self._resolve(ref)
-        return await self._write(target, element, text, ref)
+        await self._write(target, element, text, ref)
 
-    async def _write(
-        self, target: _Target, element: str, text: str, name: str
-    ) -> Callable[[], Awaitable[str | None]]:
+    async def _write(self, target: _Target, element: str, text: str, name: str) -> None:
         secret = (target.loader, target.node)
         if secret in self._secrets:
             raise RefError(TYPED_BY_PERSON)
+        if self._values and self._typed + len(text) > _MAX_TYPED_AFTER:
+            raise RefError(
+                f"typing limit: at most {_MAX_TYPED_AFTER} characters once a password has been "
+                "seen in this browser; the person types the rest"
+            )
         problem = await self._call(target, element, _WRITE, values=(text,))
         if problem == "password":
             self._secrets.add(secret)
             raise RefError(TYPED_BY_PERSON)
         if problem:
             raise RefError(f"cannot type into {name}: {problem}")
-        return self._reader(target, element)
+        if self._values:
+            self._typed += len(text)
