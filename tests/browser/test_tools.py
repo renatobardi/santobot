@@ -156,7 +156,7 @@ class FakeSession:
         return PageSnapshot(self.url, "Title", "", png=PNG)
 
     def redact(self, text: str) -> str:
-        return text
+        return text.replace("hunter2", "[password]")
 
     async def close(self) -> None:
         self.closed = True
@@ -292,6 +292,19 @@ async def test_rejected_redirect_is_not_followed(registry: ToolRegistry, world: 
     assert world.log == [f"gate {A}", f"goto {A}", f"gate {B}"]
 
 
+async def test_a_blocked_address_is_stored_and_shown_without_secrets(
+    registry: ToolRegistry, world: World
+) -> None:
+    led = "https://ann:letmein@b.example/landing?pw=hunter2#hunter2"
+    world.redirects[A] = led
+    await _open(registry, A)
+    _, action, title, detail = world.gate.calls[1]
+    shown = "https://b.example/landing?pw=[password]#[password]"
+    assert (action.target, detail, title) == (shown, {"url": shown}, "Navegar para b.example")
+    assert world.log[-1] == f"goto {led}"  # the address itself is only used to go there
+    assert "letmein" not in str(world.gate.calls)
+
+
 async def test_second_block_is_an_error(registry: ToolRegistry, world: World) -> None:
     world.redirects = {A: B, B: C}
     with pytest.raises(ToolError, match=r"c\.example"):
@@ -331,7 +344,7 @@ async def test_click_and_type(registry: ToolRegistry, world: World) -> None:
     assert f"URL: {C}" in clicked
     assert world.log[-3:] == ["click a", f"gate {C}", f"goto {C}"]
     typed = await registry.call("alpha", "santo_browser_type", {"selector": "i", "text": "hi"})
-    assert typed.endswith("typed")
+    assert typed == "typed"  # what was said, without title or address
     assert world.log[-1] == "type i hi"
     with pytest.raises(ToolError):
         await registry.call("alpha", "santo_browser_type", {"selector": "i", "text": "x" * 2001})
@@ -512,12 +525,19 @@ def test_the_screenshot_tool_says_what_a_picture_can_hold(registry: ToolRegistry
     assert "return the picture and the path of the file" in tool.description
 
 
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "the picture would show a password that the page displays",
+        "a password is filled in on this page: the person finishes signing in",
+    ],
+)
 async def test_a_picture_that_would_show_a_password_is_not_taken(
-    registry: ToolRegistry, world: World, agents: AgentStore
+    registry: ToolRegistry, world: World, agents: AgentStore, refusal: str
 ) -> None:
     await _open(registry, A)
-    world.failure = BrowserError("the picture would show a password that the page displays")
-    with pytest.raises(ToolError, match="would show a password"):
+    world.failure = BrowserError(refusal)
+    with pytest.raises(ToolError, match=refusal):
         await registry.call("alpha", "santo_browser_screenshot", {})
     assert not (agents.agent_dir("alpha") / "screenshots").exists()
 

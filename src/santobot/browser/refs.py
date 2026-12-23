@@ -6,6 +6,7 @@ reach it, and the little script that touches an element runs in an isolated worl
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import itertools
@@ -58,8 +59,62 @@ _STATES = (
 
 TYPED_BY_PERSON = "password fields are typed by the person, not by the agent"
 OUTSIDE = "a frame outside the approved sites"
+# While the person signs in the agent only watches: whatever it could do or ask with the
+# password on the page is a way to learn it.
+_THREW = "the element could not be acted on: the page does not let it be"
+_DOUBT = (
+    "an earlier press may have landed elsewhere than on its element: take a new "
+    "santo_browser_snapshot first"
+)
+# What a press reached, as the document it was meant for saw it. Pointer events, as a page may
+# cancel the mouse ones; they are not heard if the press went into a frame.
+_HEAR_PRESS = """function () {
+  const heard = globalThis.santoPress = {};
+  // Only the browser's own events: a page can dispatch as many of its own as it likes.
+  addEventListener('pointerdown', event => {
+    if (event.isTrusted) heard.down ??= event.composedPath()[0];
+  }, true);
+  addEventListener('pointerup', event => { if (event.isTrusted) heard.up = true; }, true);
+}"""
+# Where the keys of one press went, as the document they were meant for saw it.
+_HEAR_KEYS = """function () {
+  const heard = globalThis.santoKeys = [];
+  addEventListener('keydown', event => {
+    if (event.isTrusted) heard.push(event.composedPath()[0]);
+  }, true);
+}"""
+_FOCUSED = "function () { return this.getRootNode().activeElement === this; }"
+_HEARD_KEYS = """function (count) {
+  const heard = globalThis.santoKeys;
+  return heard.length >= count && heard.slice(0, count).every(target => target === this);
+}"""
+WAITS = (
+    "a password is filled in on this page: the person finishes signing in. You can only look "
+    "(santo_browser_snapshot without a selector) or leave the page (santo_browser_open, back, "
+    "forward, reload)"
+)
 _MASK = "[password]"
 _MIN_MASKED = 4  # characters: hiding every "a" or "12" would blank the page
+# A page decides how many password fields it has and how long their values are.
+_MAX_PASSWORDS = 20  # remembered in a session; a page that brings more stays off limits
+_MAX_PASSWORD = 1000  # characters remembered of each
+# Characters the agent may type once a password was seen: enough for ordinary forms. Masking says
+# whether a guess put on the page was right, so guesses must not be free.
+_MAX_TYPED_AFTER = 500
+_TEXT_NODE = 3
+# DOM nodes a page may have to be looked through: past it, memory and time grow out of hand.
+_MAX_NODES = 50_000
+_TOO_LARGE = (
+    f"page too large to be looked through (over {_MAX_NODES} DOM nodes), so it is neither read "
+    "nor acted on: open another page"
+)
+# Cheap enough for every poll of a wait; the full look is the survey's.
+_COUNT = "document.getElementsByTagName('*').length"
+_FILLED_NOW = (
+    "[...document.querySelectorAll('input[type=password], input[autocomplete$=-password i]')]"
+    ".some(field => field.value !== '')"
+)
+_YIELD_EVERY = 200  # nodes: a long loop lets the event loop turn, so that the deadline can fire
 # A field with one of these, or of type password, holds what only the person may type and see.
 _AUTOCOMPLETE = frozenset(("current-password", "new-password"))
 # Never by tag name: a prefix (``x:input``) or an XHTML document changes how it reads.
@@ -95,11 +150,6 @@ _VISIBLE = """function () {
   const box = this.getBoundingClientRect();
   return box.width > 0 && box.height > 0 && getComputedStyle(this).visibility === 'visible';
 }"""
-_HELD = (
-    "function () {"
-    + _ONLY_THEIRS
-    + " return secret(this) ? null : (this.value ?? this.innerText); }"
-)
 _CHECKED = """function () {
   if (this.matches('input[type=checkbox], input[type=radio]')) return this.checked;
   const state = this.getAttribute('aria-checked');
@@ -257,6 +307,8 @@ async def _nodes(cdp: Any) -> list[dict[str, Any]]:
     await cdp.send("DOM.getDocument", {"depth": 0})  # the flat list needs the DOM to be known
     whole = {"depth": -1, "pierce": True}
     nodes: list[dict[str, Any]] = (await cdp.send("DOM.getFlattenedDocument", whole))["nodes"]
+    if len(nodes) > _MAX_NODES:
+        raise RefError(_TOO_LARGE)
     return nodes
 
 
@@ -308,29 +360,64 @@ class References:
         # (loader, "id" or "name", value) of those: a field put in the place of one is one.
         self._names: set[tuple[str, str, str]] = set()
         self._values: set[str] = set()  # what they held; never logged, never handed out
-        self._document = ""  # the top page's loader when those were last dropped
+        self._last: dict[tuple[str, int], str] = {}  # field -> what it was last seen holding
+        self._mask: re.Pattern[str] | None = None  # all of ``_values``, in every spelling
+        self._flooded: set[str] = set()  # loaders of top documents with more than fit
+        self.shows = False  # whether the page, at the last look, held one of ``_values``
+        self._typed = 0  # characters written since a password was first seen
+        self._doubtful = False  # a press may have landed elsewhere since the last snapshot
         self._sessions: list[Any] = []  # one per out-of-process frame
 
     def redact(self, text: str) -> str:
         """``text`` without any password seen on the page, however it is capitalised."""
-        for value in sorted(self._values, key=len, reverse=True):  # longest first
-            text = re.sub(re.escape(value), _MASK, text, flags=re.IGNORECASE)
-        return text
+        return text if self._mask is None else self._mask.sub(_MASK, text)
 
-    def _remember(self, value: str) -> None:
-        """Keep a password, in memory only, as it may come back: page text, address, title."""
+    def _remember(self, value: str, field: tuple[str, int] | None = None) -> bool:
+        """Keep a password, in memory only, as it may come back: page text, address, title.
+
+        Returns whether there was room for it. What a ``field`` held before is replaced when
+        this continues it: a password being typed is one password.
+        """
         if len(value) < _MIN_MASKED:
-            return
-        spellings = (" ".join(value.split()), urllib.parse.quote(value, safe=""))
-        forms = (value, *spellings, urllib.parse.quote_plus(value))
-        self._values.update(form for form in forms if len(form) >= _MIN_MASKED)
+            return True
+        fits = len(value) <= _MAX_PASSWORD
+        value = value[:_MAX_PASSWORD]
+        if value in self._values:
+            return fits
+        before = self._last.get(field) if field else None
+        if before is not None and value.startswith(before):
+            self._values.discard(before)
+        if len(self._values) >= _MAX_PASSWORDS:
+            return False
+        self._values.add(value)
+        if field:
+            self._last[field] = value
+        forms = {
+            form
+            for one in self._values
+            for form in (
+                one,
+                " ".join(one.split()),
+                urllib.parse.quote(one, safe=""),
+                urllib.parse.quote_plus(one),
+            )
+            if len(form) >= _MIN_MASKED
+        }
+        longest = sorted(forms, key=len, reverse=True)  # the first alternative that fits wins
+        self._mask = re.compile("|".join(map(re.escape, longest)), re.IGNORECASE)
+        return fits
 
     def forget(self) -> None:
         """Drop everything about passwords: the browser is closing."""
         self._secrets.clear()
         self._names.clear()
         self._values.clear()
-        self._document = ""
+        self._last.clear()
+        self._flooded.clear()
+        self._typed = 0
+        self._doubtful = False
+        self._mask = None
+        self.shows = False
 
     def clear(self) -> None:
         self._targets = {}
@@ -345,6 +432,7 @@ class References:
     async def snapshot(self, context: Any, page: Any, cdp: Any, selector: str | None) -> str:
         """Render the tree and replace the reference table with its elements."""
         self.clear()
+        self._doubtful = False
         sessions, self._sessions = self._sessions, []
         await _detach(sessions)
         self._main = cdp
@@ -368,7 +456,11 @@ class References:
             return [(frame_id, nodes, node, depth, inside, "") for node in reversed(roots)]
 
         stack = await document(main, 0, selected is None)
+        seen = 0
         while stack:
+            seen += 1
+            if seen % _YIELD_EVERY == 0:
+                await asyncio.sleep(0)
             frame_id, nodes, node, depth, inside, said = stack.pop()
             session, frame = frames[frame_id]
             backend = node.get("backendDOMNodeId")
@@ -514,6 +606,8 @@ class References:
                 "returnByValue": True,
             },
         )
+        if "exceptionDetails" in answer:  # a script that threw did not do its work
+            raise RefError(_THREW)
         return answer["result"].get("value")
 
     async def visible(self, ref: str) -> bool:
@@ -551,27 +645,29 @@ class References:
             left, top, cdp = left + content[0], top + content[1], parent
         return left, top
 
-    async def survey(self, context: Any, page: Any, cdp: Any, *, starting: bool = False) -> bool:
+    async def survey(self, context: Any, page: Any, cdp: Any) -> bool:
         """Look through the documents in scope, closed shadow roots included.
 
         Remembers their password fields, and what they hold: a "show password" button cannot
-        change what they are, and the value is masked wherever the page puts it. ``starting``
-        marks the look before an action: on a new top document the values are dropped then, so
-        the action that led there is still masked.
-        Returns whether one of them is showing its content as text.
+        change what they are, and the value is masked wherever the page puts it, for as long as
+        the browser runs: a later page may well repeat it.
+        Returns whether one of them is filled in.
         """
         sessions: list[Any] = []
         try:
             frames = await self._every_frame(context, page, cdp, sessions)
             main = next(iter(frames))
-            if starting and frames[main][1]["loaderId"] != self._document:
-                self._values.clear()
-                self._document = frames[main][1]["loaderId"]
             roots: dict[Any, str] = {}  # one process each, and the frame at its root
             for frame, (session, _) in frames.items():
                 roots.setdefault(session, frame)
-            revealed = False
+            top = frames[main][1]["loaderId"]
+            written: list[str] = []  # the text and attributes of each document
+            filled = False
+            seen = 0
             for session, root in roots.items():
+                # Counted first: asking for the nodes of a huge page is what takes the memory.
+                if await self._evaluate_in(session, root, _COUNT) > _MAX_NODES:
+                    raise RefError(_TOO_LARGE)
                 nodes = await _nodes(session)
                 parents = _parents(nodes)
                 documents = {  # each frame's document -> the frame
@@ -579,15 +675,32 @@ class References:
                     for n in nodes
                     if "contentDocument" in n and "frameId" in n
                 }
+                texts: dict[str, list[str]] = {}
                 for node in nodes:
+                    seen += 1
+                    if seen % _YIELD_EVERY == 0:
+                        await asyncio.sleep(0)
                     frame = _nearest(node["nodeId"], parents, documents, root)
-                    if node.get("localName") != "input" or frame not in frames:
+                    if frame not in frames:
                         continue
                     if frame != main and not self._in_scope(frames[frame][1]):
                         continue  # nothing is read from it
+                    if node.get("nodeType") == _TEXT_NODE:
+                        texts.setdefault(frame, []).append(node["nodeValue"])
+                    written.extend(node.get("attributes", [])[1::2])
+                    if node.get("localName") != "input":
+                        continue
                     loader = frames[frame][1]["loaderId"]
-                    revealed |= await self._shows_secret(session, frame, loader, node)
-            return revealed
+                    if not self._note(loader, node) or top in self._flooded:
+                        continue
+                    held = await self._held_by(session, frame, loader, node)
+                    filled |= bool(held)
+                    if not self._remember(held, (loader, node["backendNodeId"])):
+                        self._flooded.add(top)
+                # Joined as a selector reads them: an element's text runs across its children.
+                written.extend("".join(pieces) for pieces in texts.values())
+            self.shows = any(self.redact(text) != text for text in (page.url, *written))
+            return filled or top in self._flooded
         finally:
             await _detach(sessions)
 
@@ -606,7 +719,7 @@ class References:
 
     async def _require_no_password(self, context: Any, page: Any, cdp: Any) -> None:
         if await self.survey(context, page, cdp):
-            raise RefError("the picture would show a password field that was revealed")
+            raise RefError(WAITS)
         if not self._values:
             return
         sessions: list[Any] = []
@@ -627,7 +740,9 @@ class References:
         """Whether any text, name or value the page exposes holds a remembered password."""
         for frame, (session, _) in frames.items():
             tree = await session.send("Accessibility.getFullAXTree", {"frameId": frame})
-            for node in tree["nodes"]:
+            for number, node in enumerate(tree["nodes"]):
+                if number % _YIELD_EVERY == 0:
+                    await asyncio.sleep(0)
                 for text in (_value(node, "name"), _value(node, "value")):
                     if not node.get("ignored") and self.redact(text) != text:
                         return True
@@ -657,16 +772,28 @@ class References:
         self._names |= called
         return True
 
-    async def _shows_secret(self, cdp: Any, frame: str, loader: str, node: dict[str, Any]) -> bool:
-        """Note a password field, and tell whether what it holds is on the screen."""
-        if not self._note(loader, node):
-            return False
+    async def filled_now(self, cdp: Any) -> bool:
+        """Whether a password field of the top document holds something, cheaply."""
+        frame = next(iter(await _frames(cdp)))
+        return await self._evaluate_in(cdp, frame, _FILLED_NOW) is True
+
+    async def _evaluate_in(self, cdp: Any, frame: str, expression: str) -> Any:
+        """The value of ``expression`` in a world of our own in ``frame``."""
+        answer = await cdp.send(
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "contextId": await _world(cdp, frame),
+                "returnByValue": True,
+            },
+        )
+        return answer["result"].get("value")
+
+    async def _held_by(self, cdp: Any, frame: str, loader: str, node: dict[str, Any]) -> str:
         world = await _world(cdp, frame)
         target = _Target(cdp, frame, loader, node["backendNodeId"], "", "")
         element = await self._object(target, target.node, world)
-        value = str(await self._call(target, element, "function () { return this.value; }") or "")
-        self._remember(value)
-        return bool(value) and _attributes(node).get("type") != "password"
+        return str(await self._call(target, element, "function () { return this.value; }") or "")
 
     async def is_secret(self, cdp: Any, element: Any) -> bool:
         """Whether the Playwright element is a field whose value only the person may see."""
@@ -675,28 +802,54 @@ class References:
             return True
         return await self._call(target, found, _IS_SECRET) is True
 
-    async def focus_takes_secret(self, context: Any, page: Any, cdp: Any) -> bool:
-        """Whether the focus, where keys go, is on a password field.
+    async def press_key(
+        self,
+        context: Any,
+        page: Any,
+        cdp: Any,
+        key: str,
+        send: Callable[[], Awaitable[object]],
+        leaving: frozenset[str],
+    ) -> None:
+        """Send ``key`` to the focused element, which may be inside a frame.
 
-        Raises if it is in a frame outside the scope.
+        Refused if that is in a frame outside the scope, or is a password field and the key is
+        not one of ``leaving``. The focus check is the last thing before the key, with nothing
+        awaited in between, and where the key went is checked after it.
         """
+        if self._doubtful:
+            raise RefError(_DOUBT)
         frames = await _frames(cdp)
         sessions: list[Any] = []
         frame = next(iter(frames))
         try:
             while True:
-                node = await self._focused(frames[frame][0], frame)
+                session = frames[frame][0]
+                node, element = await self._focused(session, frame)
                 if not _holds_frame(node, frame):
-                    return self._note(frames[frame][1]["loaderId"], node)
+                    break
                 frame = node.get("frameId", "")
                 if frame not in frames:
                     frames |= await self._remote_frames(context, page, sessions)
                 if frame not in frames or not self._in_scope(frames[frame][1]):
                     raise RefError(f"the focus is in {OUTSIDE}")
+            if element is None:
+                raise RefError("nothing on the page has the focus: click an element first")
+            loader = frames[frame][1]["loaderId"]
+            if self._note(loader, node) and key not in leaving:
+                only = ", ".join(sorted(leaving))
+                raise RefError(f"{TYPED_BY_PERSON}: only {only} there")
+            target = _Target(session, frame, loader, node["backendNodeId"], "", "")
+            await self._call(target, element, _HEAR_KEYS)
+            if not await self._call(target, element, _FOCUSED):
+                raise RefError("the focus moved: try again")
+            await send()
+            count = len(key.split("+"))  # the modifiers are keys too
+            await self._require_heard(target, element, _HEARD_KEYS, "the focused element", count)
         finally:
             await _detach(sessions)
 
-    async def _focused(self, cdp: Any, frame: str) -> dict[str, Any]:
+    async def _focused(self, cdp: Any, frame: str) -> tuple[dict[str, Any], str | None]:
         """The focused node of ``frame``'s document, through any shadow root."""
         world = await _world(cdp, frame)
         element = await _evaluate(cdp, world, "document.activeElement")
@@ -720,7 +873,7 @@ class References:
                 },
             )
             element = answer["result"].get("objectId")
-        return node
+        return node, element
 
     async def _adopt(self, cdp: Any, element: Any) -> tuple[_Target, str, int]:
         """The node behind a Playwright element of the top document, in a world of our own.
@@ -744,15 +897,13 @@ class References:
         node = (await cdp.send("DOM.describeNode", {"objectId": found}))["node"]
         return _Target(cdp, frame, info["loaderId"], node["backendNodeId"], "", ""), found, world
 
-    async def type_element(
-        self, cdp: Any, element: Any, text: str
-    ) -> Callable[[], Awaitable[str | None]]:
+    async def type_element(self, cdp: Any, element: Any, text: str) -> None:
         """Type by a Playwright element, as ``type`` does by reference."""
         target, found, _ = await self._adopt(cdp, element)
         field = await self._field(target, found)
         node = (await cdp.send("DOM.describeNode", {"objectId": field}))["node"]
         target = replace(target, node=node["backendNodeId"])
-        return await self._write(target, field, text, "the element")
+        await self._write(target, field, text, "the element")
 
     async def _field(self, target: _Target, element: str) -> str:
         """The field a label stands for, or else the element itself."""
@@ -760,15 +911,6 @@ class References:
             "Runtime.callFunctionOn", {"objectId": element, "functionDeclaration": _FIELD}
         )
         return str(answer["result"]["objectId"])
-
-    def _reader(self, target: _Target, element: str) -> Callable[[], Awaitable[str | None]]:
-        async def held() -> str | None:
-            if (target.loader, target.node) in self._secrets:
-                return None
-            value = await self._call(target, element, _HELD)
-            return None if value is None else str(value)
-
-        return held
 
     async def click(self, ref: str) -> None:
         """A real mouse click on the middle of the element, if nothing is on top of it."""
@@ -786,7 +928,11 @@ class References:
         """Press the mouse on the middle of the element, only if it is what is there.
 
         Never on a frame, or an element owning one: the press would go to the frame's document.
+        The hit test is the last thing before the press, with nothing awaited in between, and
+        what the press reached is checked after it.
         """
+        if self._doubtful:
+            raise RefError(_DOUBT)
         cdp = target.cdp
         node = {"backendNodeId": target.node}
         if await self._is_frame(target, target.node):
@@ -796,29 +942,55 @@ class References:
             quad = (await cdp.send("DOM.getContentQuads", node))["quads"]
             x, y = sum(quad[0][0::2]) / 4, sum(quad[0][1::2]) / 4
             view = (await cdp.send("Page.getLayoutMetrics"))["cssVisualViewport"]
-            hit = await cdp.send(
-                "DOM.getNodeForLocation",
-                {"x": int(x + view["pageX"]), "y": int(y + view["pageY"])},
-            )
-            covered = (
-                hit["frameId"] != target.frame
-                or await self._is_frame(target, hit["backendNodeId"])
-                or not await self._call(
-                    target,
-                    element,
-                    _CONTAINS,
-                    await self._object(target, hit["backendNodeId"], world),
-                )
-            )
+            point = {"x": int(x + view["pageX"]), "y": int(y + view["pageY"])}
+            within = await self._within(target)
+            await self._call(target, element, _HEAR_PRESS)
+            hit = await cdp.send("DOM.getNodeForLocation", point)
         except Exception as error:
             raise RefError(f"{name} is not visible on the page") from error
-        if covered:
+        if hit["frameId"] != target.frame or hit["backendNodeId"] not in within:
             raise RefError(f"{name} is covered by another element")
-        for kind in ("mousePressed", "mouseReleased"):
-            await cdp.send(
-                "Input.dispatchMouseEvent",
-                {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1},
+        click = {"x": x, "y": y, "button": "left", "clickCount": 1}
+        await asyncio.gather(  # both sent at once
+            cdp.send("Input.dispatchMouseEvent", {"type": "mousePressed", **click}),
+            cdp.send("Input.dispatchMouseEvent", {"type": "mouseReleased", **click}),
+        )
+        await self._require_heard(
+            target,
+            element,
+            "function () { const heard = globalThis.santoPress; "
+            f"return heard.up === true && ({_CONTAINS}).call(this, heard.down); }}",
+            name,
+        )
+
+    async def _require_heard(
+        self, target: _Target, element: str, script: str, name: str, *values: object
+    ) -> None:
+        try:
+            heard = await self._call(target, element, script, values=values)
+        except Exception:  # the press took the page somewhere else, its documents with it
+            return
+        if heard is False:
+            self._doubtful = True
+            raise RefError(
+                f"the press may have landed elsewhere than on {name}: nothing more is pressed "
+                "until a new santo_browser_snapshot"
             )
+
+    async def _within(self, target: _Target) -> set[int]:
+        """The element and what is inside it, frames and what hangs from them left out."""
+        nodes = await _nodes(target.cdp)
+        parents = _parents(nodes)
+        start = next(node["nodeId"] for node in nodes if node["backendNodeId"] == target.node)
+        under = {start: True}
+        within: set[int] = set()
+        for node in nodes:
+            if _nearest(node["nodeId"], parents, under, False) and not _holds_frame(
+                node, target.frame
+            ):
+                inner = [node, *node.get("pseudoElements", [])]
+                within.update(one["backendNodeId"] for one in inner)
+        return within
 
     async def _is_frame(self, target: _Target, node: int) -> bool:
         described = await target.cdp.send("DOM.describeNode", {"backendNodeId": node})
@@ -854,24 +1026,25 @@ class References:
         if await self._call(target, box, _CHECKED) is not checked:
             raise RefError(f"clicking {name} did not change it")
 
-    async def type(self, ref: str, text: str) -> Callable[[], Awaitable[str | None]]:
-        """Replace the content of a text field or editable element.
-
-        Returns how to read what it holds afterwards: ``None`` for a password field.
-        """
+    async def type(self, ref: str, text: str) -> None:
+        """Replace the content of a text field or editable element."""
         target, element, _, _ = await self._resolve(ref)
-        return await self._write(target, element, text, ref)
+        await self._write(target, element, text, ref)
 
-    async def _write(
-        self, target: _Target, element: str, text: str, name: str
-    ) -> Callable[[], Awaitable[str | None]]:
+    async def _write(self, target: _Target, element: str, text: str, name: str) -> None:
         secret = (target.loader, target.node)
         if secret in self._secrets:
             raise RefError(TYPED_BY_PERSON)
+        if self._values and self._typed + len(text) > _MAX_TYPED_AFTER:
+            raise RefError(
+                f"typing limit: at most {_MAX_TYPED_AFTER} characters once a password has been "
+                "seen in this browser; the person types the rest"
+            )
         problem = await self._call(target, element, _WRITE, values=(text,))
         if problem == "password":
             self._secrets.add(secret)
             raise RefError(TYPED_BY_PERSON)
         if problem:
             raise RefError(f"cannot type into {name}: {problem}")
-        return self._reader(target, element)
+        if self._values:
+            self._typed += len(text)
