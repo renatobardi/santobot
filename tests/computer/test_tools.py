@@ -1284,3 +1284,34 @@ async def test_slow_lookups_run_outside_the_event_loop(rig: Rig, threaded: bool)
     await rig.call("santo_window_list", {})
     await rig.call("santo_app_open", {"app": "com.apple.Notes"})
     assert seen == dict.fromkeys(seen, threaded) and len(seen) == 4
+
+
+# --- the older actions are audited too ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "payload"),
+    [
+        ("santo_screen_capture", {}, {}),
+        (
+            "santo_screen_click",
+            {"x": 10, "y": 20},
+            {"x": 10, "y": 20, "button": "left", "double": False},
+        ),
+        ("santo_screen_type", {"text": "senha"}, {"text_length": 5}),
+        ("santo_screen_key", {"key": "enter"}, {"key": "enter", "modifiers": []}),
+        (
+            "santo_screen_key",
+            {"key": "s", "modifiers": ["ctrl"]},
+            {"key": "s", "modifiers": ["ctrl"]},
+        ),
+        # A password may be typed key by key: the character is not kept.
+        ("santo_screen_key", {"key": "s"}, {"key": "(caractere)", "modifiers": []}),
+    ],
+)
+async def test_each_older_action_has_one_audit_event(
+    rig: Rig, name: str, arguments: dict[str, Any], payload: dict[str, Any]
+) -> None:
+    await rig.call(name, arguments)
+    expected = {"tool": name, "app": "com.apple.TextEdit", **payload}
+    assert rig.audit.events == [("computer.action", "bot", expected)]

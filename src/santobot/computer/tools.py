@@ -39,6 +39,7 @@ from santobot.computer.backend import (
     BUTTONS,
     DIRECTIONS,
     MODIFIERS,
+    SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
     InputBackend,
@@ -166,6 +167,7 @@ class ComputerController:
     async def capture(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
         app = await self._authorize(agent_id, backend, "santo_screen_capture", {})
+        self._record(agent_id, {"tool": "santo_screen_capture", "app": app.target})
         try:
             png = await asyncio.to_thread(self._capture)
             width, height = png_size(png)
@@ -183,7 +185,11 @@ class ComputerController:
         detail = {"x": x, "y": y, "button": button, "double": double}
         app = await self._authorize(agent_id, backend, "santo_screen_click", detail)
         await self._send(
-            backend, app, lambda: backend.click(x, y, button=button, double=double), [(x, y)]
+            backend,
+            app,
+            lambda: backend.click(x, y, button=button, double=double),
+            [(x, y)],
+            record=(agent_id, {"tool": "santo_screen_click", "app": app.target, **detail}),
         )
         return f"Clicked at screen position ({x}, {y})."
 
@@ -410,7 +416,8 @@ class ComputerController:
         text = arguments["text"]
         detail = {"text": text[:_PREVIEW], "text_length": len(text)}
         app = await self._authorize(agent_id, backend, "santo_screen_type", detail)
-        await self._send(backend, app, lambda: backend.type_text(text))
+        record = {"tool": "santo_screen_type", "app": app.target, "text_length": len(text)}
+        await self._send(backend, app, lambda: backend.type_text(text), record=(agent_id, record))
         return f"Typed {len(text)} characters."
 
     async def press_key(self, agent_id: str, arguments: JsonDict) -> str:
@@ -423,7 +430,12 @@ class ComputerController:
             raise ToolError("atalho de sistema não permitido")
         detail = {"key": key, "modifiers": list(modifiers)}
         app = await self._authorize(agent_id, backend, "santo_screen_key", detail)
-        await self._send(backend, app, lambda: backend.press_key(key, modifiers))
+        # A lone character may be part of a password typed key by key.
+        shown = key if key in SPECIAL_KEYS or modifiers else "(caractere)"
+        record = {"tool": "santo_screen_key", "app": app.target, **detail, "key": shown}
+        await self._send(
+            backend, app, lambda: backend.press_key(key, modifiers), record=(agent_id, record)
+        )
         return f"Pressed {'+'.join([*modifiers, key])}."
 
     def _load(self) -> InputBackend:
