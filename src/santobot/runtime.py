@@ -235,6 +235,11 @@ class AgentRuntime:
         return self._effective
 
     @property
+    def turn(self) -> int | None:
+        """The task under way, unless it is being cancelled."""
+        return None if self._task is None or self._cancelling else self._task.id
+
+    @property
     def sees_no_images(self) -> bool:
         """Whether the open session, of the model the agent has now, says it takes no picture."""
         return (

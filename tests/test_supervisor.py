@@ -553,3 +553,23 @@ async def test_over_the_real_acp_adapter(tmp_path: Path, devin: FakeDevin) -> No
     assert chosen == {"outcome": "selected", "optionId": "allow_once"}
     assert "error" in answers["fs/write_text_file"]
     await app.close()
+
+
+async def test_a_turn_under_way_is_told_apart_from_a_cancelled_one(
+    app: App, devin: FakeDevin
+) -> None:
+    seen: list[int | None] = []
+    gate = Gate()
+    devin.script = gate
+    await app.supervisor.start()
+    assert app.supervisor.turn("ana") is None
+    task = app.supervisor.enqueue("ana", "um")
+    await gate.wait_turn()
+    seen.append(app.supervisor.turn("ana"))
+    cancel = asyncio.create_task(app.supervisor.cancel(task.id))
+    await asyncio.sleep(0.01)
+    seen.append(app.supervisor.turn("ana"))  # cancelled, though the turn is not over yet
+    gate.go.set()
+    await cancel
+    assert seen == [task.id, None]
+    assert app.supervisor.turn("zé") is None
