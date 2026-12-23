@@ -152,7 +152,7 @@ class FakePage(Emitter):
                 return
             url = self.redirects[url]
 
-    async def goto(self, url: str) -> None:
+    async def goto(self, url: str, wait_until: str = "load") -> None:
         if url == "about:blank":
             self.url = url
             return
@@ -169,7 +169,7 @@ class FakePage(Emitter):
     async def wait_for_timeout(self, ms: float) -> None:
         pass
 
-    async def wait_for_load_state(self, state: str) -> None:
+    async def wait_for_load_state(self, state: str, timeout: float = 0) -> None:
         pass
 
     def set_default_timeout(self, ms: float) -> None:
@@ -203,6 +203,9 @@ class Element:
 
     async def owner_frame(self) -> Frame:
         return self.page.main_frame
+
+    async def count(self) -> int:
+        return 1
 
     async def wait_for_element_state(self, state: str) -> None:
         pass
@@ -319,7 +322,7 @@ async def test_start_is_lazy_and_intercepts_documents(session: FakeSession) -> N
     snapshot = await session.goto(OK)
     assert (snapshot.url, snapshot.title, snapshot.text) == (OK, "Title", "hello world")
     assert session.profile_dir.is_dir()
-    assert session.page.navigation_timeout == 30_000
+    assert session.page.navigation_timeout == 15_000
     assert session.context.route_handler is not None
     enable = dict(session.context.cdp.sent)["Fetch.enable"]
     assert enable["patterns"][0]["resourceType"] == "Document"

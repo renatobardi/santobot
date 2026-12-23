@@ -27,7 +27,11 @@ from santobot.browser.refs import TYPED_BY_PERSON, References, RefError
 from santobot.paths import ensure_private_dir
 
 _MAX_TEXT = 20_000
-_NAVIGATION_TIMEOUT_MS = 30_000
+# Both well under the deadline, which is for a page that does not answer at all: one stalled
+# sub-resource must not cost the session.
+_NAVIGATION_TIMEOUT_MS = 15_000  # for the server to answer
+_LOAD_TIMEOUT_MS = 8_000  # for the load event; without it the page is returned as it is
+_STILL_LOADING = "[the page is still loading]"
 _ACTION_TIMEOUT_MS = 10_000
 # Everything one action may take, a whole ``fill`` included: it holds the agent's page meanwhile.
 _DEADLINE_S = 30.0
@@ -184,6 +188,7 @@ class BrowserSession:
 
     settle_ms = 500  # time for a click or script to start a navigation
     deadline_s = _DEADLINE_S
+    load_ms = _LOAD_TIMEOUT_MS
 
     def __init__(
         self,
@@ -210,7 +215,7 @@ class BrowserSession:
 
     async def goto(self, url: str) -> PageSnapshot:
         url_host(url)
-        return await self._locked(lambda page: page.goto(url), leaving=True)
+        return await self._locked(lambda page: page.goto(url, wait_until="commit"), leaving=True)
 
     async def snapshot(self, selector: str | None = None) -> PageSnapshot:
         """Visible text of the page, or of the first element matching ``selector``."""
@@ -242,13 +247,13 @@ class BrowserSession:
         return await self._locked(lambda page: self._fill(page, selector, text))
 
     async def back(self) -> PageSnapshot:
-        return await self._move(lambda page: page.go_back())
+        return await self._move(lambda page: page.go_back(wait_until="commit"))
 
     async def forward(self) -> PageSnapshot:
-        return await self._move(lambda page: page.go_forward())
+        return await self._move(lambda page: page.go_forward(wait_until="commit"))
 
     async def reload(self) -> PageSnapshot:
-        return await self._move(lambda page: page.reload())
+        return await self._move(lambda page: page.reload(wait_until="commit"))
 
     async def wait(
         self, *, text: str = "", ref: str = "", selector: str = "", timeout_s: float = 10
@@ -536,10 +541,12 @@ class BrowserSession:
             else:
                 await self._check_scope()  # something may have navigated since the last call
                 await self._survey(starting=True)  # before the agent can change the fields
+            loading = False
             if act is not None:
                 await act(page)
-                await page.wait_for_timeout(self.settle_ms)
-                await page.wait_for_load_state("load")
+                loading = not await self._loaded(page)
+                await page.wait_for_timeout(self.settle_ms)  # a script may navigate again
+                loading = loading or not await self._loaded(page)
                 await self._check_scope()
                 await self._survey()
             if read is not None:
@@ -548,6 +555,8 @@ class BrowserSession:
                 text = await self._read_element(page, selector)
             else:
                 text = await self._visible_text(page)
+            if loading:
+                text = f"{_STILL_LOADING}\n{text}".rstrip()
             title = await page.title()
             await self._check_scope()
         except self._browser.error as error:
@@ -559,6 +568,17 @@ class BrowserSession:
         except TimeoutError as error:
             raise BrowserError("the page did not answer in time") from error
         return PageSnapshot(self.redact(page.url), self.redact(title), self.redact(text))
+
+    async def _loaded(self, page: Any) -> bool:
+        """Wait for the load event, but not for ever."""
+        assert self._browser is not None
+        try:
+            await page.wait_for_load_state("load", timeout=self.load_ms)
+        except self._browser.error as error:
+            if "Timeout" not in str(error):
+                raise
+            return False
+        return True
 
     async def _check_scope(self) -> None:
         url = self._blocked
@@ -593,6 +613,8 @@ class BrowserSession:
         return element
 
     async def _visible_text(self, page: Any) -> str:
+        if not await page.locator("body").count():  # not there yet, or a document without one
+            return ""
         # Masked before anything is cut, so that no part of a password survives the cut.
         return clean_text(self.redact(await self._on_element(page, "body", "inner_text")))
 

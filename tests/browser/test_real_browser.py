@@ -57,6 +57,9 @@ def site() -> Iterator[Site]:
 
         def do_GET(self) -> None:
             state.hits.append(f"{self.headers['Host']}{self.path}")
+            if self.path == "/never":
+                time.sleep(120)  # a sub-resource that is never answered
+                return
             redirects = {
                 "/redirect": state.other("/landing"),
                 "/chain": state.ok("/redirect"),
@@ -156,6 +159,12 @@ def site() -> Iterator[Site]:
                 "<title>Slow</title><input id=a oninput="
                 "'const end=Date.now()+800;while(Date.now()<end);'>"
             )
+            pages["/stalled"] = (
+                "<title>Stalled</title><h1>Readable</h1><img src=/never>"
+                "<a id=again href=/stalled?again>again</a>"
+            )
+            pages["/stalled?again"] = "<title>Again</title><p>Second</p><img src=/never>"
+            pages["/blank-head"] = "<title>Head</title><script src=/never></script><p>late</p>"
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
@@ -1437,3 +1446,32 @@ async def test_a_revealed_password_still_stops_the_picture_of_a_page_with_frames
     await session.click("#eye")
     with pytest.raises(BrowserError, match="password"):
         await session.screenshot()
+
+
+# --- a page that never finishes loading is still a page ---------------------------------------
+
+_LOADING = "[the page is still loading]"
+
+
+def test_navigating_and_loading_end_well_before_the_deadline() -> None:
+    waits = driver._NAVIGATION_TIMEOUT_MS + driver._LOAD_TIMEOUT_MS
+    assert waits / 1000 < driver._DEADLINE_S - 3
+
+
+async def test_a_stalled_image_leaves_the_page_usable(site: Site, session: BrowserSession) -> None:
+    page = await session.goto(site.ok("/stalled"))  # with the real timeouts
+    assert page.title == "Stalled"
+    assert page.text.splitlines()[:2] == [_LOADING, "Readable"]
+    assert "Readable" in (await session.snapshot()).text  # the browser was not closed
+    session.load_ms = 1000
+    for action in (lambda: session.click("#again"), session.back, session.reload):
+        assert _LOADING in (await action()).text
+    assert "Readable" in (await session.snapshot()).text
+
+
+async def test_a_page_whose_body_never_comes_is_returned_too(
+    site: Site, session: BrowserSession
+) -> None:
+    session.load_ms = 1000
+    page = await session.goto(site.ok("/blank-head"))
+    assert (page.title, page.text) == ("Head", _LOADING)
