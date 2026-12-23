@@ -19,6 +19,7 @@ from santobot.computer.backend import (
     Resolved,
     ScreenWindow,
     WindowInfo,
+    file_identity,
     launch_environment,
     matches_shortcut,
     perform_drag,
@@ -197,11 +198,15 @@ def resolve_executable(
     registered: Callable[[str], str | None],
     directories: Sequence[str],
     isfile: Callable[[str], bool],
+    *,
+    trusted: Sequence[str],
+    realpath: Callable[[str], str],
 ) -> tuple[str, bool] | None:
     """Full path of the program ``name`` and whether only an administrator could put it there.
 
     Never the current directory or ``PATH``, where a file dropped by anyone would be found.
-    ``registered`` reads the "App Paths" entry of a registry hive.
+    ``registered`` reads the "App Paths" entry of a registry hive. Whoever registered it, a
+    program is trusted only if the file, links and junctions followed, is inside ``trusted``.
     """
 
     def app_path(hive: str) -> str | None:
@@ -210,11 +215,16 @@ def resolve_executable(
         same = ntpath.basename(path).casefold() == name.casefold()
         return path if local and same and isfile(path) else None
 
+    def protected(path: str) -> bool:
+        real = ntpath.normcase(ntpath.normpath(realpath(path)))
+        folders = (ntpath.normcase(ntpath.normpath(realpath(folder))) for folder in trusted)
+        return any(real.startswith(folder + "\\") for folder in folders)
+
     if found := app_path("HKLM"):
-        return found, True
+        return found, protected(found)
     for directory in directories:
         if isfile(path := ntpath.join(directory, name)):
-            return path, True
+            return path, protected(path)
     mine = app_path("HKCU")
     return None if mine is None else (mine, False)
 
@@ -363,7 +373,22 @@ class WindowsNative:
 
         root = os.environ.get("SYSTEMROOT", r"C:\Windows")
         directories = [ntpath.join(root, "System32"), root]
-        return resolve_executable(name, registered, directories, os.path.isfile)
+        programs = ("PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432")
+        protected = [root, *(os.environ[key] for key in programs if os.environ.get(key))]
+        return resolve_executable(
+            name,
+            registered,
+            directories,
+            os.path.isfile,
+            trusted=protected,
+            realpath=self.real_path,
+        )
+
+    def real_path(self, path: str) -> str:
+        return os.path.realpath(path)
+
+    def identity(self, path: str) -> tuple[int, ...]:
+        return file_identity(path)
 
     def start(self, path: str, environment: dict[str, str]) -> None:
         if sys.platform != "win32":
@@ -518,11 +543,26 @@ class WindowsBackend:
         path, trusted = found
         reason = None
         if not trusted:
-            reason = "Só o registro do seu usuário aponta este programa: confira o caminho."
+            reason = "O programa está fora das pastas protegidas do Windows: confira o caminho."
         app = _app(ntpath.basename(path))
-        return Resolved(app, path=path, ask_reason=reason, files=(path,))
+        try:
+            identity = self._identity(path)
+        except OSError as error:
+            raise ValueError(f"não foi possível ler o programa: {identifier}") from error
+        files = tuple(dict.fromkeys((path, identity[0])))
+        return Resolved(app, path=path, handle=identity, ask_reason=reason, files=files)
+
+    def _identity(self, path: str) -> tuple[str, tuple[int, ...]]:
+        real = self._native.real_path(path)
+        return str(real), self._native.identity(real)
 
     def launch_app(self, resolved: Resolved) -> None:
+        try:
+            unchanged = self._identity(resolved.path) == resolved.handle
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            raise ComputerUnavailable(f"O programa {resolved.app.name} mudou depois da aprovação.")
         try:
             environment = launch_environment(os.environ, LAUNCH_ENVIRONMENT)
             self._native.start(resolved.path, environment)

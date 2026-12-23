@@ -25,6 +25,9 @@ class FakeNative:
         ]
         self.may_activate = True
         self.trusted = True
+        self.version = 1
+        self.link = ""
+        self.gone = False
 
     def window_process_name_at(self, x: int, y: int) -> str | None:
         return self.under_pointer
@@ -53,6 +56,14 @@ class FakeNative:
     def executable(self, name: str) -> tuple[str, bool] | None:
         path = self.installed.get(name.casefold())
         return None if path is None else (path, self.trusted)
+
+    def real_path(self, path: str) -> str:
+        return self.link or path
+
+    def identity(self, path: str) -> tuple[int, ...]:
+        if self.gone:
+            raise FileNotFoundError(path)
+        return (1, self.version)
 
     def start(self, path: str, environment: dict[str, str]) -> None:
         self.calls.append(("start", path))
@@ -277,8 +288,16 @@ def test_a_window_handle_reused_by_another_process_is_not_focused() -> None:
     assert native.calls == []
 
 
+ROOTS = [r"C:\Windows", r"C:\Program Files", r"C:\Program Files (x86)"]
+
+
 def resolve(
-    name: str, *, machine: str | None = None, user: str | None = None, files: Sequence[str] = ()
+    name: str,
+    *,
+    machine: str | None = None,
+    user: str | None = None,
+    files: Sequence[str] = (),
+    links: dict[str, str] | None = None,
 ) -> tuple[str, bool] | None:
     registered = {"HKLM": machine, "HKCU": user}
     return windows.resolve_executable(
@@ -286,6 +305,8 @@ def resolve(
         lambda hive: registered[hive],
         [r"C:\Windows\System32", r"C:\Windows"],
         lambda path: path in files,
+        trusted=ROOTS,
+        realpath=lambda path: (links or {}).get(path, path),
     )
 
 
@@ -481,3 +502,49 @@ def test_a_window_whose_owner_is_unknown_is_not_nobody(
 ) -> None:
     """``None`` would let a click through."""
     assert windows.owner_of(window, process) == expected
+
+
+@pytest.mark.parametrize(
+    ("registered", "link", "trusted"),
+    [
+        (r"C:\Program Files\A\a.exe", None, True),
+        (r"c:\program files (x86)\a.exe", None, True),
+        (r"C:\Windows\a.exe", None, True),
+        (r"C:\Users\x\AppData\a.exe", None, False),
+        (r"C:\Program FilesX\a.exe", None, False),
+        (r"C:\Program Files\..\Users\x\a.exe", None, False),
+        (r"C:\Program Files\A\a.exe", r"C:\Users\x\a.exe", False),  # a junction
+        (r"D:\tools\a.exe", None, False),
+    ],
+)
+def test_the_machine_registry_is_trusted_only_into_protected_folders(
+    registered: str, link: str | None, trusted: bool
+) -> None:
+    links = {} if link is None else {registered: link}
+    assert resolve("a.exe", machine=registered, files=[registered], links=links) == (
+        registered,
+        trusted,
+    )
+
+
+@pytest.mark.parametrize("change", ["file", "link", "gone"])
+def test_a_program_replaced_after_approval_is_not_started(change: str) -> None:
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    resolved = backend.resolve_app("notepad.exe")
+    if change == "file":
+        native.version = 2
+    elif change == "link":
+        native.link = r"C:\Users\x\notepad.exe"
+    else:
+        native.gone = True
+    with pytest.raises(ComputerUnavailable, match="mudou"):
+        backend.launch_app(resolved)
+    assert native.calls == []
+
+
+def test_a_link_is_shown_with_what_it_points_to() -> None:
+    native = FakeNative()
+    native.link = r"C:\Users\x\notepad.exe"
+    resolved = windows.WindowsBackend(native).resolve_app("notepad.exe")
+    assert resolved.files == (resolved.path, native.link)
