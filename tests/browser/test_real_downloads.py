@@ -288,3 +288,30 @@ async def test_a_download_nobody_approved_before_the_request_ended_is_not_saved(
             await asyncio.sleep(0.05)
     assert not whole.core.approvals.pending()
     assert not (whole.core.agents.get(whole.agent).workspace / "downloads" / "report.txt").exists()
+
+
+async def test_a_download_that_stopped_coming_gives_up_its_place(web: Web, saved: Saved) -> None:
+    web.pages["/slow"] = attachment(_PLENTY, name="slow.bin")
+    web.stalled.add("/slow")
+    saved.session.downloads.stall_s = 1  # type: ignore[union-attr]
+    await saved.session.goto(web.ok())
+    await saved.session.click("#slow")
+    assert "no progress" in await saved.settled()
+    await saved.session.click("#att")
+    await saved.settled(2)
+    assert saved.files() == ["report.txt"] and not list(saved.partial.glob("*"))
+
+
+async def test_the_agent_cancels_its_running_download(web: Web, whole: App) -> None:
+    web.pages["/"] = _LINKS
+    web.pages["/slow"] = attachment(_PLENTY, name="slow.bin")
+    web.stalled.add("/slow")
+    text = await whole.run(
+        step("open", url=web.ok()),
+        step("click", selector="#slow"),
+        step("download_cancel"),
+        step("download_cancel"),
+        step("downloads"),
+    )
+    assert "All 5 steps ran" in text and "cancelled by the agent" in text, text
+    assert "no download is running" in text, text

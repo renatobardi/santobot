@@ -277,6 +277,7 @@ def test_tool_definitions(registry: ToolRegistry) -> None:
         "santo_browser_tab_close",
         "santo_browser_batch",
         "santo_browser_dialog",
+        "santo_browser_download_cancel",
         "santo_browser_upload",
         "santo_browser_downloads",
     }

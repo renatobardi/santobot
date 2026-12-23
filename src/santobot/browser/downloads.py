@@ -35,6 +35,7 @@ _MAX_EXTENSION = 20
 _MAX_SHOWN = 500  # of an address
 _LISTED = 20
 _MAX_REQUESTS = 500  # remembered to tell the way a download came
+_STALL_S = 60.0  # with nothing more arriving: it is cancelled, as only one runs at a time
 _CANCEL_S = 5.0  # for the browser to let go of a download it was told to cancel
 _CHUNK = 1024 * 1024
 _FOLDER = "downloads"
@@ -237,13 +238,28 @@ class _Running:
         self.size = 0  # the most it is known to have
         self.limit = _MAX_FILE
         self.ended: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self.gone = asyncio.Event()  # the browser said it is over with it
+        self.moved = asyncio.get_running_loop().time()  # when it last grew
 
     def end(self, state: str) -> None:
         if not self.ended.done():
             self.ended.set_result(state)
 
+    async def outcome(self, stall_s: float) -> str:
+        """How it ends; ``stalled`` once nothing more has arrived for ``stall_s``."""
+        loop = asyncio.get_running_loop()
+        self.moved = loop.time()
+        while not self.ended.done():
+            left = self.moved + stall_s - loop.time()
+            if left <= 0:
+                self.end("stalled")
+            else:
+                await asyncio.wait({self.ended}, timeout=left)
+        return self.ended.result()
+
     def grew(self, size: int) -> None:
-        self.size = max(self.size, size)
+        if size > self.size:
+            self.size, self.moved = size, asyncio.get_running_loop().time()
         if self.size > self.limit:
             self.end("over")
 
@@ -270,6 +286,7 @@ class Downloads:
 
     max_file = _MAX_FILE
     max_folder = _MAX_FOLDER
+    stall_s = _STALL_S
 
     def __init__(
         self,
@@ -338,6 +355,7 @@ class Downloads:
     async def closed(self) -> None:
         """The browser is gone: give up on what was coming."""
         for running in self._running.values():
+            running.gone.set()
             running.end("canceled")
         if self._tasks:
             _, waiting = await asyncio.wait(set(self._tasks), timeout=_CANCEL_S)
@@ -412,6 +430,7 @@ class Downloads:
             return
         running.grew(int(max(event.get("totalBytes", 0), event.get("receivedBytes", 0))))
         if event["state"] != "inProgress":
+            running.gone.set()
             running.end(str(event["state"]))
 
     async def _take(
@@ -437,7 +456,13 @@ class Downloads:
             known = f' (the site called it "{record.called}")' if record.called else ""
             self._say(watched, f'a download started: "{record.name}"{known}')
             running.grew(running.size)  # it may have outgrown the limit already
-            state = await running.ended
+            state = await running.outcome(self.stall_s)
+            if state == "stalled":
+                why = f"no progress for {self.stall_s:g} s: it was cancelled"
+                return await self._refuse(watched, guid, url, record, running, why)
+            if state == "by the agent":
+                why = "cancelled by the agent"
+                return await self._refuse(watched, guid, url, record, running, why)
             if state == "over":
                 return await self._refuse(watched, guid, url, record, running, limit)
             if state != "completed":
@@ -481,6 +506,16 @@ class Downloads:
         record.state = "downloading"
         return why
 
+    async def cancel(self) -> str:
+        """Give up on the download that is running; what became of it."""
+        running = self._running.get(self._busy)
+        if running is None or running.ended.done():
+            return "no download is running"
+        running.end("by the agent")
+        if self._tasks:
+            await asyncio.wait(set(self._tasks), timeout=_CANCEL_S)
+        return "the download was cancelled"
+
     async def answered(self) -> None:
         """Return once no download waits for a person."""
         await self._asking.wait()
@@ -510,10 +545,7 @@ class Downloads:
             await watched.cdp.send("Browser.cancelDownload", {"guid": guid})
         # Not before the browser let go, or it may write the file after it was removed.
         with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(_CANCEL_S):
-                while running.ended.done() and running.ended.result() == "over":
-                    running.ended = asyncio.get_running_loop().create_future()
-                await asyncio.shield(running.ended)
+            await asyncio.wait_for(running.gone.wait(), _CANCEL_S)
         record.state, record.detail = "refused", why
         self._say(watched, f'a download was refused, "{record.name}": {why}')
         self._audit(

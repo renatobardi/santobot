@@ -126,7 +126,8 @@ documentos, imagens, áudio, vídeo, compactados, `csv`, `json`, `txt` e afins m
 `requirements.txt`, `CLAUDE.md`…) ganham `.download` no fim. Só de
 página aprovada e de endereço (redirecionamentos incluídos) em site aprovado; `blob:` e `data:` só
 de página aprovada. Um por vez, 100 MB por arquivo e 500 MB na pasta; cada um é auditado com
-endereço, tamanho e SHA-256 (`santo_browser_downloads` lista os últimos). Vale também para o que
+endereço, tamanho e SHA-256 (`santo_browser_downloads` lista os últimos). O que ficar 60 s sem avançar é cancelado, e o agente
+cancela o seu com `santo_browser_download_cancel`. Vale também para o que
 você baixar na janela do agente. No macOS e no Windows o arquivo é marcado como vindo da internet;
 no Linux, não.
 

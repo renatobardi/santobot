@@ -475,6 +475,10 @@ class BrowserManager:
             await found.answered()
         return self.downloads(agent_id)
 
+    async def cancel_download(self, agent_id: str) -> str:
+        found = self._downloads.get(agent_id)
+        return await found.cancel() if found else "no download is running"
+
     def downloads(self, agent_id: str) -> str:
         found = self._downloads.get(agent_id)
         return (found.listing() if found else "") or "no downloads"
@@ -887,6 +891,18 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         show=lambda agent, page: page.text,
         check=_check_files,
         precheck=manager.check_upload,
+    )
+
+    async def download_cancel(agent: str, args: JsonDict) -> PageSnapshot:
+        return PageSnapshot("", "", await manager.cancel_download(agent))
+
+    tool(
+        "santo_browser_download_cancel",
+        "Cancel your download that is running, if there is one: only one runs at a time, and "
+        "one with nothing arriving for 60 s is cancelled by itself.",
+        _schema([]),
+        download_cancel,
+        show=lambda agent, page: page.text,
     )
 
     async def dialog(agent: str, args: JsonDict) -> PageSnapshot:
