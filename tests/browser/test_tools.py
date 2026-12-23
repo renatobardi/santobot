@@ -302,6 +302,27 @@ async def test_a_blocked_address_is_stored_and_shown_without_secrets(
     assert "letmein" not in str(world.gate.calls)
 
 
+async def test_an_address_the_agent_opens_is_stored_without_secrets(
+    registry: ToolRegistry, world: World
+) -> None:
+    led = "https://ann:letmein@a.example/?token=abc123&q=1"
+    await _open(registry, led)
+    _, action, _, detail = world.gate.calls[0]
+    shown = "https://a.example/?token=[REDACTED]&q=1"
+    assert (action.target, detail) == (shown, {"url": shown})
+    assert world.log[-1] == f"goto {led}"
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["ftp://ann:letmein@a.example/", "https://a.example/ ?token=abc123", "https:///?token=abc123"],
+)
+async def test_an_invalid_address_is_not_quoted_back(registry: ToolRegistry, url: str) -> None:
+    with pytest.raises(ToolError, match="URL") as refused:
+        await _open(registry, url)
+    assert "letmein" not in str(refused.value) and "abc123" not in str(refused.value)
+
+
 async def test_second_block_is_an_error(registry: ToolRegistry, world: World) -> None:
     world.redirects = {A: B, B: C}
     with pytest.raises(ToolError, match=r"c\.example"):
@@ -633,7 +654,7 @@ async def test_no_page_open(
     [
         (BrowserUnavailable("instale o Chrome"), "instale o Chrome"),
         (BrowserError("Timeout 30000ms exceeded."), "Timeout 30000ms"),
-        (ValueError("bad selector"), "bad selector"),
+        (ValueError("Port is not a number: bad"), "^invalid URL or selector$"),
     ],
 )
 async def test_driver_failures_become_tool_errors(

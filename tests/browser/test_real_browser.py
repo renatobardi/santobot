@@ -252,6 +252,7 @@ def site() -> Iterator[Site]:
             pages["/prefilled"] = (
                 "<title>Prefilled</title><p>words</p><input type=password value=hunter2>"
             )
+            pages["/?access_token=abc123&q=hunter2"] = "<title>Callback</title>"
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
@@ -1992,3 +1993,14 @@ async def test_a_page_that_fills_the_field_itself_is_sealed_from_the_start(
         await session.goto(site.ok("/sealed"))
         session._refs.snapshot = filling  # type: ignore[method-assign]
         _assert_sealed(await session.accessibility_tree(), site.ok("/sealed"))
+
+
+# --- an address is shown without what its parameters call a credential -----------------------
+
+
+async def test_the_address_answered_hides_credentials_by_name(
+    site: Site, session: BrowserSession
+) -> None:
+    page = await session.goto(site.ok("/?access_token=abc123&q=hunter2#token=xyz"))
+    assert page.url == site.ok("/?access_token=[REDACTED]&q=hunter2#token=[REDACTED]")
+    assert session._page is not None and "abc123" in session._page.url  # only what is shown

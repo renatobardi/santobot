@@ -9,7 +9,7 @@ import socket
 import time
 from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from santobot.agents import AgentStore
 from santobot.browser.channels import detect_channel
@@ -25,7 +25,7 @@ from santobot.computer.capture import png_size
 from santobot.gate import Gate
 from santobot.paths import ensure_private_dir
 from santobot.permissions.rules import Action, RuleKind
-from santobot.redact import redact
+from santobot.redact import redact_url
 from santobot.tools import Image, JsonDict, Tool, ToolError, ToolRegistry, ToolResult
 
 _Operation = Callable[[BrowserSession], Awaitable[PageSnapshot]]
@@ -58,14 +58,6 @@ def _port(url: str) -> int:
     if parts.port is not None:
         return parts.port
     return 443 if parts.scheme == "https" else 80
-
-
-def _without_secrets(url: str) -> str:
-    """``url`` as it may be stored or shown: a page chose it, and may have put a password in it."""
-    parts = urlsplit(url)
-    rest = urlunsplit(("", "", parts.path, parts.query, parts.fragment))
-    host = parts.netloc.rpartition("@")[2]  # never a user name or password before the host
-    return f"{parts.scheme}://{host}{redact(rest)}"
 
 
 def _scope(url: str) -> str:
@@ -141,14 +133,14 @@ class BrowserManager:
             if isinstance(result, BaseException):
                 raise result
 
-    async def _approve(self, agent_id: str, url: str, shown: str = "") -> None:
-        """Ask to let the agent into ``url``; ``shown`` is what is kept and displayed of it."""
-        shown = shown or url
+    async def _approve(self, agent_id: str, url: str) -> None:
+        """Ask to let the agent into ``url``; no credential in it is kept or displayed."""
         scope = _scope(url)  # reject before anyone is asked
         if self._is_forbidden(url):
             raise ToolError("Acesso ao painel do próprio SantoBot não é permitido.")
         # Held across the await: a forget_agent meanwhile orphans this set, so it stays forgotten.
         approved = self._hosts.setdefault(agent_id, set())
+        shown = redact_url(url)
         await self._gate.require(
             agent_id,
             Action(RuleKind.BROWSER, shown),
@@ -198,11 +190,11 @@ class BrowserManager:
         try:
             return await operation(session)
         except NavigationBlocked as blocked:
-            await self._approve(agent_id, blocked.url, _without_secrets(blocked.url))
+            await self._approve(agent_id, blocked.url)
             try:
                 return await session.goto(blocked.url)
             except NavigationBlocked as again:
-                shown = _without_secrets(again.url)
+                shown = redact_url(again.url)
                 raise ToolError(
                     f"navigation blocked again, on the way to {shown}; "
                     "open that URL with santo_browser_open if you need it"
@@ -294,7 +286,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
             except BrowserUnavailable as error:
                 raise ToolError(str(error)) from error
             except ValueError as error:
-                raise ToolError(f"invalid URL or selector: {error}") from error
+                raise ToolError("invalid URL or selector") from error
             except BrowserError as error:
                 raise ToolError(f"browser error: {error}") from error
             return show(agent_id, page)

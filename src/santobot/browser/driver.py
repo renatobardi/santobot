@@ -26,6 +26,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from santobot.browser.refs import WAITS, References, RefError
 from santobot.paths import ensure_private_dir
+from santobot.redact import redact_url
 
 _MAX_TEXT = 20_000
 # Both well under the deadline, which is for a page that does not answer at all: one stalled
@@ -118,14 +119,14 @@ class Launched:
 def url_host(url: str) -> str:
     """Host of a navigable URL; ``ValueError`` for anything a browser might read differently."""
     if any(c.isspace() or not c.isprintable() or c == "\\" for c in url):
-        raise ValueError(f"URL com espaços ou caracteres inválidos: {url!r}")
+        raise ValueError("URL com espaços ou caracteres inválidos")
     parts = urlsplit(url)
     _ = parts.port  # raises ValueError on a malformed port
     host = (parts.hostname or "").rstrip(".")
     if parts.scheme not in ("http", "https") or not parts.netloc.isascii():
-        raise ValueError(f"URL não permitida (só http/https, host em ASCII/punycode): {url!r}")
+        raise ValueError("URL não permitida (só http/https, host em ASCII/punycode)")
     if not _HOST.fullmatch(host):
-        raise ValueError(f"URL sem host válido: {url!r}")
+        raise ValueError("URL sem host válido")
     return host
 
 
@@ -579,7 +580,7 @@ class BrowserSession:
             raise BrowserError(str(error)) from error
         except TimeoutError as error:
             raise BrowserError("the page did not answer in time") from error
-        return PageSnapshot(page.url, title, text)
+        return PageSnapshot(redact_url(page.url), title, text)
 
     async def _loaded(self, page: Any) -> bool:
         """Wait for the load event, but not for ever."""
