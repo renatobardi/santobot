@@ -66,6 +66,8 @@ class AgentPolicy:
     deny: tuple[Rule, ...] = ()
     # SantoBot's own data: only a rule of the agent opens it. ``None`` skips the check.
     santobot_home: Path | None = None
+    # MCP tools the user has switched off: refused, so that nobody is asked about them.
+    off: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -243,6 +245,8 @@ def decide(
     is_exec = action.kind is RuleKind.EXEC
     words = _shell_arguments(action.target, workspace) if is_exec else set()
 
+    if action.kind is RuleKind.MCP and action.target in agent.off:
+        return Decision(Effect.DENY, "Proatividade desligada pelo usuário: nada foi agendado.")
     if rule := _blocking(org.deny, action, workspace, words, read):
         return Decision(Effect.DENY, "Bloqueado pela organização.", rule.text, org=True)
     if rule := _blocking(agent.deny, action, workspace, words, read):

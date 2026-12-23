@@ -484,6 +484,33 @@ async def test_the_follow_up_runs_with_the_mode_of_that_moment(
     assert core.memory.list("ana") == []
 
 
+@pytest.mark.parametrize("devin_asks", [False, True])
+@pytest.mark.parametrize("mode", ["ask", "accept_edits"])
+async def test_with_proactivity_off_nobody_is_asked_to_approve(
+    core: Core, devin: FakeDevin, mode: str, devin_asks: bool
+) -> None:
+    core.create_agent("Ana", permission_mode=mode)
+    core.set_proactive("ana", False)
+    refusals: list[str] = []
+
+    async def script(provider: FakeProvider, prompt: str) -> None:
+        if devin_asks:  # Devin's own question, before it ever reaches our bridge
+            await provider.permission("mcp__santobot__santo_followup_create")
+        try:
+            arguments = {"when": "2999-01-01T10:00", "request": "x"}
+            await core.tools.call("ana", "santo_followup_create", arguments)
+        except ToolError as exc:
+            refusals.append(str(exc))
+
+    devin.script = script
+    core.send("ana", "oi")
+    await core.supervisor.wait_idle("ana", timeout=2)
+
+    assert core.approvals.recent() == []
+    assert len(refusals) == 1 and "Proatividade desligada" in refusals[0]
+    assert core.routines.list() == []
+
+
 async def test_switching_proactivity_is_audited(core: Core) -> None:
     core.create_agent("Ana")
     assert core.agents.get("ana").proactive
