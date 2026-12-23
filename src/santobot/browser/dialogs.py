@@ -54,7 +54,7 @@ class Dialogs:
         cdp: Any,
         error: type[Exception],
         *,
-        numbers: Iterator[int],  # of the whole session: no id comes twice
+        numbers: Iterator[int],  # of the whole session
         answer_s: float,
         in_scope: Callable[[str], bool],
         may_hold_password: Callable[[], bool],

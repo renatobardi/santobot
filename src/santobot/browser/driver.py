@@ -22,6 +22,7 @@ import contextlib
 import itertools
 import json
 import re
+import secrets
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -377,7 +378,8 @@ class BrowserSession:
         self._notes: list[tuple[str, str]] = []
         self._tab_numbers = itertools.count(1)  # never reused, relaunches included
         self._ref_numbers = itertools.count(1)  # shared, so that no two tabs number alike
-        self._dialog_numbers = itertools.count(1)
+        # Not in order: a dialog can only be answered by who has read of it.
+        self._dialog_numbers = iter(lambda: 100_000 + secrets.randbelow(900_000), 0)
 
     # The selected tab, which the actions act on: it only changes between them.
     @property
