@@ -863,3 +863,21 @@ async def test_nothing_is_typed_into_another_applications_element(
     with pytest.raises(ToolError, match="o foco está em outro app"):
         await screen.call(name, arguments)
     assert screen.backend.events == []
+
+
+@pytest.mark.parametrize("where", ["name", "value"])
+async def test_a_secret_cut_by_the_scan_limit_does_not_show(screen: Screen, where: str) -> None:
+    # A long value redacted away pulls what comes after it into the shown part.
+    head = "token=" + "x" * (elements._SCANNED - len("token=") - 13) + " "
+    long = head + SECRET
+    assert long[: elements._SCANNED].endswith(SECRET[:12])
+    name, value = (long, "") if where == "name" else ("t", long)
+    screen.ui.field.element = Element("textfield", name, value=value, actionable=True)
+    text = await screen.tree()
+    assert SECRET[:4] not in text
+    assert "[REDACTED]" in text and "…" in text
+
+
+async def test_a_long_word_cut_by_the_scan_limit_is_dropped(screen: Screen) -> None:
+    screen.ui.field.element = Element("textfield", "t", value="y" * (elements._SCANNED + 1))
+    assert 'value="…"' in await screen.tree()
