@@ -39,16 +39,16 @@ santobot serve --open
 Sobe o servidor em `127.0.0.1` numa porta aleatória e imprime um link de uso único. O painel só
 aceita a sessão criada por esse link (precisa de JavaScript; se o navegador perder o armazenamento
 local, reinicie o `serve` para obter outro link). Depois que um agente usa mouse ou teclado, o
-painel recusa por 5 s tudo que amplia poderes (aprovar, subir modo, criar regra allow); pausar,
-cancelar e rejeitar funcionam sempre.
+painel recusa por 5 s tudo que amplia poderes (aprovar, subir modo, criar regra allow) e também
+desligar o aviso de aprovações; pausar, cancelar, rejeitar e desligar os outros avisos funcionam
+sempre.
 
 No painel: agentes (chat ao vivo, fila, permissões, memória), aprovações, rotinas, canais e
 tarefas delegadas, auditoria e o doctor.
 
 O título da aba conta as aprovações pendentes. Em Aprovações, "Ativar avisos" liga notificações do
 navegador (aprovação pendente, pedido seu concluído ou com falha, rotina que falhou), escolhidas por
-tipo e só com o nome do agente no texto; como cada `serve` usa outra porta, o navegador pede a
-permissão de novo.
+tipo e só com o nome do agente no texto.
 
 Dados ficam em `~/.santobot` (ou `SANTOBOT_HOME`): `santobot.db`, perfis de navegador, capturas de
 tela e a configuração do Devin de cada agente.

@@ -1,7 +1,7 @@
 """Changes in the UI while an agent may be the one clicking.
 
 They wait, except those that can only take power away from the agents, so that one that never stops
-clicking cannot keep its owner from stopping it, and turning notices off, which grants nothing.
+clicking cannot keep its owner from stopping it, and turning off the notices that no agent waits on.
 What is not listed here waits.
 """
 
@@ -53,9 +53,11 @@ def _only_removes_categories(request: Request, form: FormData) -> bool:
     return current.issuperset(form.getlist("categories"))
 
 
-def _only_turns_notices_off(request: Request, form: FormData) -> bool:
+def _only_turns_off_other_notices(request: Request, form: FormData) -> bool:
+    """Not the one of approvals: an agent could silence it right before asking for something."""
     core: Core = request.app.state.core
-    return core.notices.enabled().issuperset(form.getlist("kinds"))
+    on, kept = core.notices.enabled(), form.getlist("kinds")
+    return on.issuperset(kept) and ("approvals" in kept or "approvals" not in on)
 
 
 # By the function that serves the route. Each looks at what will really be done, in full: a field
@@ -70,9 +72,8 @@ _ONLY_REDUCES: dict[object, Callable[[Request, FormData], bool]] = {
     routes_ui.add_rule: _restricts,
     routes_ui.remove_rule: _removes_allow_rule,
     routes_ui.set_categories: _only_removes_categories,
-    # It grants nothing and hides no approval from the panel: the title and the badge have no
-    # switch. Stopping the pop-ups must not wait for an agent that keeps clicking.
-    routes_ui.save_notices: _only_turns_notices_off,
+    # Stopping pop-ups that nothing waits on must not wait for an agent that keeps clicking.
+    routes_ui.save_notices: _only_turns_off_other_notices,
 }
 
 
