@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from santobot.browser import driver
 from santobot.browser.channels import detect_channel
 from santobot.browser.driver import BrowserError, BrowserSession, NavigationBlocked, url_host
 from santobot.computer.capture import png_size
@@ -1373,3 +1374,34 @@ async def test_labels_and_boxes_are_still_clickable(site: Site, session: Browser
     assert not await session._page.evaluate(checked)
     await session.select(selector="#news", checked=True)
     assert await session._page.evaluate(checked)
+
+
+# --- a page that stopped answering does not keep the session --------------------------------
+
+
+def test_every_wait_on_the_way_is_shorter_than_the_deadline() -> None:
+    assert driver._ACTION_TIMEOUT_MS / 1000 < driver._DEADLINE_S
+
+
+@pytest.mark.parametrize("action", ["read", "screenshot", "click"])
+async def test_a_hung_page_is_closed_with_the_real_timeouts(
+    site: Site, session: BrowserSession, action: str
+) -> None:
+    await _hang(session, site)
+    session.deadline_s = driver._ACTION_TIMEOUT_MS / 1000 + 3  # above the others, as by default
+    actions = {
+        "read": session.snapshot,
+        "screenshot": session.screenshot,
+        "click": lambda: session.click("button"),
+    }
+    with pytest.raises(BrowserError, match=r"did not finish within .* the browser was closed"):
+        await actions[action]()
+    assert session._browser is None
+
+
+async def test_a_hung_page_can_be_left_at_once(site: Site, session: BrowserSession) -> None:
+    session.is_allowed = lambda url: True
+    await _hang(session, site)
+    started = time.monotonic()
+    assert (await session.goto(site.other("/landing"))).title == "Other"
+    assert time.monotonic() - started < 8

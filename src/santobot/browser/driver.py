@@ -373,7 +373,7 @@ class BrowserSession:
             if area is None:
                 raise BrowserError("the element is not visible on the page")
             context = self._browser_context()
-            png = await _bounded(self._refs.capture(context, page, self._cdp, area))
+            png = await self._refs.capture(context, page, self._cdp, area)
             return ""
 
         snapshot = await self._locked(read=read)
@@ -551,8 +551,9 @@ class BrowserSession:
         return element
 
     async def _survey(self) -> None:
-        context = self._browser_context()
-        await _bounded(self._refs.survey(context, self._page, self._cdp))
+        # No timeout of its own: only the deadline closes the browser, and a shorter one here
+        # would fail every action on a hung page for ever, never reaching it.
+        await self._refs.survey(self._browser_context(), self._page, self._cdp)
 
     async def _read_element(self, page: Any, selector: str) -> str:
         element = await self._element(page, selector)
