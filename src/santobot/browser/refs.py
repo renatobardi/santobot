@@ -343,7 +343,7 @@ def _nearest(node_id: int, parents: dict[int, int], known: dict[int, _T], defaul
     return answer
 
 
-async def _frames(cdp: Any) -> dict[str, tuple[Any, dict[str, Any]]]:
+async def frames_of(cdp: Any) -> dict[str, tuple[Any, dict[str, Any]]]:
     """Frame id -> (session, CDP frame) for every frame living in the session's process."""
     pending = [(await cdp.send("Page.getFrameTree"))["frameTree"]]
     frames = {}
@@ -393,7 +393,7 @@ class References:
     def saw_password(self) -> bool:
         return bool(self._secrets)
 
-    def _in_scope(self, frame: dict[str, Any]) -> bool:
+    def in_scope(self, frame: dict[str, Any]) -> bool:
         # The origin is what counts: about:blank and srcdoc inherit it, sandboxed and
         # data: documents have none. The URL is checked too, for path deny rules.
         url = frame["url"]
@@ -402,8 +402,8 @@ class References:
 
     async def document_in_scope(self, cdp: Any, frame: str) -> bool:
         """Whether ``frame``, of the session's process, holds a document in scope."""
-        found = (await _frames(cdp)).get(frame)
-        return found is not None and self._in_scope(found[1])
+        found = (await frames_of(cdp)).get(frame)
+        return found is not None and self.in_scope(found[1])
 
     async def snapshot(self, context: Any, page: Any, cdp: Any, selector: str | None) -> str:
         """Render the tree and replace the reference table with its elements."""
@@ -412,7 +412,7 @@ class References:
         sessions, self._sessions = self._sessions, []
         await _detach(sessions)
         self._main = cdp
-        frames = await _frames(cdp)
+        frames = await frames_of(cdp)
         main = next(iter(frames))  # the root comes first
         selected = None if selector is None else await self._subtree(cdp, selector)
         remote = False  # out-of-process frames are only looked for if there is an iframe
@@ -424,7 +424,7 @@ class References:
             """Stack entries for a frame's document, empty if it is not to be read."""
             session, frame = frames[frame_id]
             tree = await session.send("Accessibility.getFullAXTree", {"frameId": frame_id})
-            now = (await _frames(session)).get(frame_id)
+            now = (await frames_of(session)).get(frame_id)
             if now is None or now[1]["loaderId"] != frame["loaderId"]:
                 return []  # it navigated while being read
             nodes = {node["nodeId"]: node for node in tree["nodes"]}
@@ -453,7 +453,7 @@ class References:
                 if child not in frames and not remote:
                     remote = True
                     frames |= await self._remote_frames(context, page, self._sessions)
-                if child in frames and self._in_scope(frames[child][1]):
+                if child in frames and self.in_scope(frames[child][1]):
                     content = await document(child, depth + 1, True)
                     if content:
                         line, children = "- iframe", content
@@ -530,7 +530,7 @@ class References:
             except Exception:  # noqa: S112 - same process as its parent, or detached
                 continue
             sessions.append(session)
-            frames |= await _frames(session)
+            frames |= await frames_of(session)
         return frames
 
     async def _resolve(self, ref: str) -> tuple[_Target, str, int, dict[str, Any]]:
@@ -539,11 +539,11 @@ class References:
         if target is None:
             raise _stale(ref)
         try:
-            found = (await _frames(target.cdp)).get(target.frame)
+            found = (await frames_of(target.cdp)).get(target.frame)
             if found is None or found[1]["loaderId"] != target.loader:
                 raise _stale(ref)
             # A frame may have lost its scope since; the top page was checked by the caller.
-            if found[1].get("parentId") and not self._in_scope(found[1]):
+            if found[1].get("parentId") and not self.in_scope(found[1]):
                 raise _stale(ref)
             partial = await target.cdp.send(
                 "Accessibility.getPartialAXTree",
@@ -617,7 +617,7 @@ class References:
         while cdp is not main:  # out-of-process frames measure from their own corner
             root = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]
             for parent in (main, *sessions):
-                if parent is not cdp and root["parentId"] in await _frames(parent):
+                if parent is not cdp and root["parentId"] in await frames_of(parent):
                     break
             owner = await parent.send("DOM.getFrameOwner", {"frameId": root["id"]})
             node = {"backendNodeId": owner["backendNodeId"]}
@@ -647,7 +647,7 @@ class References:
             seen = 0
             for session, root in roots.items():
                 if not any(
-                    owner is session and (frame == main or self._in_scope(info))
+                    owner is session and (frame == main or self.in_scope(info))
                     for frame, (owner, info) in frames.items()
                 ):
                     continue  # another site's process: nothing in it is ours to look at
@@ -665,7 +665,7 @@ class References:
                     frame = _nearest(node["nodeId"], parents, documents, root)
                     if frame not in frames:
                         continue
-                    if frame != main and not self._in_scope(frames[frame][1]):
+                    if frame != main and not self.in_scope(frames[frame][1]):
                         continue  # nothing is read from it
                     if node.get("localName") != "input":
                         continue
@@ -684,7 +684,7 @@ class References:
         """Counted first: asking for the nodes of a huge page is what takes the memory."""
         total = 0
         for frame, (session, info) in frames.items():
-            if frame != main and not self._in_scope(info):
+            if frame != main and not self.in_scope(info):
                 continue
             total += await self._evaluate_in(session, frame, _COUNT)
             if total > _MAX_NODES:
@@ -706,7 +706,7 @@ class References:
         self, context: Any, page: Any, cdp: Any, sessions: list[Any]
     ) -> dict[str, tuple[Any, dict[str, Any]]]:
         """Every frame of the page as CDP reports it, processes of their own included."""
-        frames = await _frames(cdp)
+        frames = await frames_of(cdp)
         if len(page.frames) > 1:
             frames |= await self._remote_frames(context, page, sessions)
         return frames
@@ -728,7 +728,7 @@ class References:
 
     async def filled_now(self, cdp: Any) -> bool:
         """Whether a password field of the top document holds something, cheaply."""
-        frame = next(iter(await _frames(cdp)))
+        frame = next(iter(await frames_of(cdp)))
         return await self._evaluate_in(cdp, frame, _FILLED_NOW) is True
 
     async def _evaluate_in(self, cdp: Any, frame: str, expression: str) -> Any:
@@ -766,7 +766,7 @@ class References:
         """
         if self._doubtful:
             raise RefError(_DOUBT)
-        frames = await _frames(cdp)
+        frames = await frames_of(cdp)
         sessions: list[Any] = []
         frame = next(iter(frames))
         try:
@@ -778,7 +778,7 @@ class References:
                 frame = node.get("frameId", "")
                 if frame not in frames:
                     frames |= await self._remote_frames(context, page, sessions)
-                if frame not in frames or not self._in_scope(frames[frame][1]):
+                if frame not in frames or not self.in_scope(frames[frame][1]):
                     raise RefError(f"the focus is in {OUTSIDE}")
             if element is None:
                 raise RefError("nothing on the page has the focus: click an element first")
@@ -832,7 +832,7 @@ class References:
         meddles can at most point at another of its elements, and that one is then checked and
         acted on.
         """
-        frame, (_, info) = next(iter((await _frames(cdp)).items()))
+        frame, (_, info) = next(iter((await frames_of(cdp)).items()))
         world = await _world(cdp, frame)
         name = f"santo-{secrets.token_hex(16)}"
         listen = (
@@ -909,7 +909,7 @@ class References:
         await self._require_heard(target, element, _HEARD_PRESS, name, (main, top))
 
     async def _top_loader(self, main: Any) -> str:
-        return str(next(iter((await _frames(main)).values()))[1]["loaderId"])
+        return str(next(iter((await frames_of(main)).values()))[1]["loaderId"])
 
     async def _require_heard(
         self,
@@ -942,7 +942,7 @@ class References:
         try:
             if await self._top_loader(main) != loader:
                 return True
-            found = (await _frames(target.cdp)).get(target.frame)
+            found = (await frames_of(target.cdp)).get(target.frame)
         except Exception:  # nothing can be asked any more
             return False
         return found is not None and found[1]["loaderId"] != target.loader

@@ -27,6 +27,8 @@ class Web:
     # path -> an HTML page, or a status, headers and body; "{ok}" and "{other}" are the origins
     pages: dict[str, str | tuple[int, dict[str, str], bytes]] = field(default_factory=dict)
     hits: list[str] = field(default_factory=list)  # "<Host header><path>"
+    stalled: set[str] = field(default_factory=set)  # paths whose body never ends
+    released: threading.Event = field(default_factory=threading.Event)
 
     def ok(self, path: str = "/") -> str:
         return f"http://127.0.0.1:{self.port}{path}"
@@ -54,8 +56,13 @@ def serve() -> Iterator[Web]:
             self.send_response(status)
             for name, value in headers.items():
                 self.send_header(name, web.filled(value))
+            if self.path in web.stalled:
+                self.send_header("Content-Length", str(len(body) + 1000))
             self.end_headers()
             self.wfile.write(body)
+            if self.path in web.stalled:
+                self.wfile.flush()
+                web.released.wait(60)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
@@ -64,5 +71,20 @@ def serve() -> Iterator[Web]:
     try:
         yield web
     finally:
+        web.released.set()
         server.shutdown()
         server.server_close()
+
+
+def attachment(
+    body: bytes = b"hello", name: str = "report.txt"
+) -> tuple[int, dict[str, str], bytes]:
+    headers = {
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": f'attachment; filename="{name}"',
+    }
+    return 200, headers, body
+
+
+def redirect(to: str) -> tuple[int, dict[str, str], bytes]:
+    return 302, {"Location": to}, b""

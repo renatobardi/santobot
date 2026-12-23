@@ -32,7 +32,8 @@ from typing import Any, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
 from santobot.browser.dialogs import DialogError, Dialogs
-from santobot.browser.refs import WAITS, References, RefError
+from santobot.browser.downloads import Downloads
+from santobot.browser.refs import WAITS, References, RefError, frames_of
 from santobot.browser.site_permissions import refuse_site_permissions
 from santobot.paths import ensure_private_dir
 from santobot.redact import redact_url
@@ -322,6 +323,7 @@ class BrowserSession:
         self.is_allowed = is_allowed
         self.is_forbidden = is_forbidden
         self.on_popup_blocked = on_popup_blocked
+        self.downloads: Downloads | None = None  # without one, the browser denies every one
         self._lock = asyncio.Lock()
         self._running: asyncio.Future[PageSnapshot] | None = None  # the action holding the lock
         self._closes = 0  # how many times ``close`` was called: queued actions give up
@@ -399,7 +401,7 @@ class BrowserSession:
                 await self._front()
             assert self._selected is not None
             self._tell(f"now on tab {self._selected.id}")
-            move = self._departing(lambda page: page.goto(url, wait_until="commit"))
+            move = self._opening(url)
             return await self._run(move, None, leaving=True)
 
         return await self._exclusive(action)
@@ -443,7 +445,7 @@ class BrowserSession:
             await self._ensure_page()
             if tab and (self._selected is None or self._selected.id != tab):
                 raise BrowserError("another tab was selected meanwhile: nothing was opened")
-            move = self._departing(lambda page: page.goto(url, wait_until="commit"))
+            move = self._opening(url)
             return await self._run(move, None, leaving=True)
 
         return await self._exclusive(action)
@@ -759,6 +761,19 @@ class BrowserSession:
             if found:
                 return
             await page.wait_for_timeout(_POLL_MS)
+
+    def _opening(self, url: str) -> Callable[[Any], Awaitable[None]]:
+        """``url`` in the selected tab; one that is a download leaves the page as it was."""
+
+        async def move(page: Any) -> None:
+            assert self._browser is not None
+            try:
+                await page.goto(url, wait_until="commit")
+            except self._browser.error as error:
+                if "Download is starting" not in str(error):
+                    raise
+
+        return self._departing(move)
 
     def _departing(
         self, move: Callable[[Any], Awaitable[object]]
@@ -1316,6 +1331,38 @@ class BrowserSession:
         """What holds for the browser as a whole, told over a session of its own."""
         cdp = await _bounded(context.browser.new_browser_cdp_session())
         await _bounded(refuse_site_permissions(cdp, error))
+        if self.downloads is not None:
+            source = partial(self._shows_in_scope, cdp)
+            await _bounded(
+                self.downloads.watch(
+                    cdp,
+                    error=error,
+                    source=source,
+                    allowed=self.is_allowed,
+                    forbidden=self.is_forbidden,
+                    tell=self._tell,
+                )
+            )
+
+    async def _shows_in_scope(self, browser: Any, frame: str) -> bool:
+        """Whether ``frame`` holds a page in scope, or is a tab of ours with a blank one, which
+        only the tools take anywhere.
+        """
+        assert self._browser is not None
+        for tab in self._live():
+            frames: dict[str, Any] = {}
+            with contextlib.suppress(self._browser.error, TimeoutError):
+                frames = await asyncio.wait_for(frames_of(tab.cdp), self.tab_s)
+            if frame in frames:
+                info = frames[frame][1]
+                blank = frame == next(iter(frames)) and info["url"] == "about:blank"
+                return blank or tab.refs.in_scope(info)
+        with contextlib.suppress(self._browser.error, TimeoutError):  # a process of its own
+            targets = await _bounded(browser.send("Target.getTargets"))
+            for target in targets["targetInfos"]:
+                if target["targetId"] == frame and target["type"] == "iframe":
+                    return self._frame_allowed(target["url"])
+        return False
 
     async def _guard_context(self, context: Any) -> None:
         """Install what holds for every page: popups are inert, whatever they are asked to show."""
@@ -1441,3 +1488,5 @@ class BrowserSession:
         for close in (browser.context.close, browser.stop):
             with contextlib.suppress(browser.error, TimeoutError):
                 await asyncio.wait_for(close(), _STOP_S)
+        if self.downloads is not None:
+            await self.downloads.closed()

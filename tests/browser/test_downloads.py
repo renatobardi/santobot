@@ -1,0 +1,99 @@
+"""Names, places and records of downloads; no browser."""
+
+from __future__ import annotations
+
+import stat
+import sys
+from pathlib import Path
+
+import pytest
+
+from santobot.browser.downloads import mark_from_internet, safe_name, save_into
+
+
+@pytest.mark.parametrize(
+    ("suggested", "name"),
+    [
+        ("report.pdf", "report.pdf"),
+        ("../../etc/passwd", "passwd"),
+        ("..\\..\\boot.ini", "boot.ini"),
+        ("/abs/x.txt", "x.txt"),
+        ("..", "download"),
+        ("", "download"),
+        (".bashrc", "bashrc"),
+        (" . .env", "env"),
+        ("a\x00b\x1f\n.txt", "ab.txt"),
+        ("evil\u202egpj.exe", "evilgpj.exe"),  # a right-to-left override hides the extension
+        ("zero\u200bwidth.txt", "zerowidth.txt"),
+        ('a<b>c:d"e|f?g*.txt', "a_b_c_d_e_f_g_.txt"),
+        ("name.txt. . .", "name.txt"),
+        ("con", "_con"),
+        ("CON.txt", "_CON.txt"),
+        ("nul .tar.gz", "_nul .tar.gz"),
+        ("Com7.log", "_Com7.log"),
+        ("lpt¹", "_lpt¹"),
+        ("conin$", "_conin$"),
+        ("console.log", "console.log"),
+    ],
+)
+def test_the_name_a_site_gives_becomes_a_safe_base_name(suggested: str, name: str) -> None:
+    assert safe_name(suggested) == name
+
+
+def test_a_long_name_is_cut_and_keeps_its_extension() -> None:
+    name = safe_name("á" * 500 + ".pdf")
+    assert name.endswith(".pdf") and len(name.encode()) <= 200
+    assert len(safe_name("x" * 500).encode()) <= 200
+    assert len(safe_name("a." + "b" * 500).encode()) <= 200
+
+
+def _source(tmp_path: Path, content: bytes = b"hello") -> Path:
+    source = tmp_path / "partial"
+    source.write_bytes(content)
+    return source
+
+
+def test_saving_never_overwrites_and_gives_no_execute_permission(tmp_path: Path) -> None:
+    source = _source(tmp_path)
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    first = save_into(workspace, "a.txt", source)
+    source.write_bytes(b"other")
+    second = save_into(workspace, "a.txt", source)
+    assert (first.name, second.name) == ("a.txt", "a (2).txt")
+    assert (workspace / "downloads" / "a.txt").read_bytes() == b"hello"
+    assert (second.size, len(second.sha256)) == (5, 64)
+    if sys.platform != "win32":
+        mode = (workspace / "downloads" / "a.txt").stat().st_mode
+        assert not mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links need a privilege there")
+def test_a_downloads_folder_that_is_a_link_is_refused(tmp_path: Path) -> None:
+    workspace, outside = tmp_path / "work", tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    (workspace / "downloads").symlink_to(outside)
+    with pytest.raises(OSError, match="link"):
+        save_into(workspace, "a.txt", _source(tmp_path))
+    assert not list(outside.iterdir())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links need a privilege there")
+def test_a_name_taken_by_a_link_is_not_followed(tmp_path: Path) -> None:
+    workspace = tmp_path / "work"
+    (workspace / "downloads").mkdir(parents=True)
+    target = tmp_path / "target"
+    (workspace / "downloads" / "a.txt").symlink_to(target)
+    assert save_into(workspace, "a.txt", _source(tmp_path)).name == "a (2).txt"
+    assert not target.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the quarantine attribute is macOS'")
+def test_a_download_is_marked_as_coming_from_the_internet(tmp_path: Path) -> None:
+    path = _source(tmp_path)
+    assert mark_from_internet(path)
+
+
+def test_marking_is_not_claimed_where_it_is_not_done(tmp_path: Path) -> None:
+    assert not mark_from_internet(_source(tmp_path), "linux")

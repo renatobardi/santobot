@@ -1,0 +1,230 @@
+"""Downloads in the installed Chrome/Edge; opt in with SANTOBOT_BROWSER_TESTS=1."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from browser.test_batch import App, step
+from browser.web import REAL, Web, attachment, redirect
+from santobot.browser.downloads import Downloads
+from santobot.browser.driver import BrowserSession, NavigationBlocked
+
+pytestmark = REAL
+
+# Chrome waits for enough of a body before it takes a response for a download.
+_PLENTY = b"x" * 100_000
+
+_LINKS = (
+    "<title>Files</title>"
+    "<a id=att href=/file>a</a>"
+    "<a id=nasty download='../../CON.txt' href=/file>n</a>"
+    "<a id=away download href=/away>r</a>"
+    "<a id=blank target=_blank href=/file>b</a>"
+    "<a id=slow href=/slow>s</a>"
+    "<button id=blob onclick=\"const a=document.createElement('a');"
+    "a.href=window.URL.createObjectURL(new Blob(['blobby']));a.download='b.txt';a.click()\">"
+    "blob</button>"
+    "<a id=data download=d.txt href='data:text/plain,dataaa'>data</a>"
+)
+
+
+@dataclass
+class Saved:
+    session: BrowserSession
+    workspace: Path
+    partial: Path
+    audit: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+
+    @property
+    def folder(self) -> Path:
+        return self.workspace / "downloads"
+
+    def files(self) -> list[str]:
+        return sorted(p.name for p in self.folder.iterdir()) if self.folder.exists() else []
+
+    async def settled(self, count: int = 1) -> str:
+        """The list, once ``count`` downloads are in it and none is still running."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(10):
+                while True:
+                    listing = self.session.downloads.listing()  # type: ignore[union-attr]
+                    if len(listing.splitlines()) >= count and "downloading" not in listing:
+                        break
+                    await asyncio.sleep(0.05)
+        return self.session.downloads.listing()  # type: ignore[union-attr]
+
+
+@pytest.fixture
+def saved(real: BrowserSession, tmp_path: Path, web: Web) -> Iterator[Saved]:
+    web.pages["/"] = _LINKS
+    web.pages["/file"] = attachment()
+    web.pages["/away"] = redirect("{other}/file")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    state = Saved(real, workspace, tmp_path / "partial")
+    real.downloads = Downloads(
+        state.partial,
+        workspace=lambda: workspace,
+        record=lambda kind, payload: state.audit.append((kind, payload)),
+        denied=lambda path: False,
+    )
+    yield state
+
+
+async def test_a_download_is_saved_and_audited_with_its_hash(web: Web, saved: Saved) -> None:
+    await saved.session.goto(web.ok())
+    page = await saved.session.click("#att")
+    listing = await saved.settled()
+    digest = hashlib.sha256(b"hello").hexdigest()
+    assert "a download started" in "\n".join(page.notes)
+    assert (saved.folder / "report.txt").read_bytes() == b"hello"
+    assert "report.txt" in listing and digest in listing and "5 bytes" in listing
+    ((kind, payload),) = saved.audit
+    assert kind == "browser.download"
+    assert payload["url"] == web.ok("/file") and payload["sha256"] == digest
+    assert (payload["name"], payload["bytes"]) == ("report.txt", 5)
+    assert not list(saved.partial.glob("*"))
+
+
+async def test_a_second_download_of_a_name_takes_a_number(web: Web, saved: Saved) -> None:
+    await saved.session.goto(web.ok())
+    await saved.session.click("#att")
+    await saved.settled()
+    await saved.session.click("#att")
+    await saved.settled(2)
+    assert saved.files() == ["report (2).txt", "report.txt"]
+
+
+async def test_a_hostile_name_stays_inside_downloads(web: Web, saved: Saved) -> None:
+    web.pages["/file"] = attachment(name="../../escape.txt")
+    await saved.session.goto(web.ok())
+    await saved.session.click("#nasty")
+    await saved.settled()
+    await saved.session.click("#att")
+    await saved.settled(2)
+    assert all(path.parent == saved.folder for path in saved.workspace.rglob("*") if path.is_file())
+    assert len(saved.files()) == 2 and not any(n.startswith((".", "CON")) for n in saved.files())
+
+
+async def test_opening_an_attachment_downloads_it(web: Web, saved: Saved) -> None:
+    await saved.session.goto(web.ok("/file"))
+    await saved.settled()
+    assert saved.files() == ["report.txt"]
+
+
+@pytest.mark.parametrize("link", ["#blob", "#data"])
+async def test_blob_and_data_of_a_page_in_scope_are_saved(
+    web: Web, saved: Saved, link: str
+) -> None:
+    await saved.session.goto(web.ok())
+    await saved.session.click(link)
+    await saved.settled()
+    content = {"#blob": b"blobby", "#data": b"dataaa"}[link]
+    assert [path.read_bytes() for path in saved.folder.iterdir()] == [content]
+
+
+async def test_an_attachment_in_a_new_tab_is_saved(web: Web, saved: Saved) -> None:
+    await saved.session.goto(web.ok())
+    await saved.session.click("#blank")
+    await saved.settled()
+    assert saved.files() == ["report.txt"]
+
+
+async def test_a_redirect_off_scope_of_the_page_itself_is_asked_about(
+    web: Web, saved: Saved
+) -> None:
+    await saved.session.goto(web.ok())
+    with pytest.raises(NavigationBlocked) as blocked:
+        await saved.session.click("#away")
+    assert blocked.value.url == web.other("/file")
+    assert not saved.files() and f"localhost:{web.port}/file" not in web.hits
+
+
+async def test_a_redirect_off_scope_inside_a_frame_is_refused(web: Web, saved: Saved) -> None:
+    web.pages["/"] = "<title>Host</title><iframe src=/inner></iframe>"
+    web.pages["/inner"] = "<script>setTimeout(()=>location.href='/away',100)</script>"
+    await saved.session.goto(web.ok())
+    listing = await saved.settled()
+    assert "refused" in listing and f"http://localhost:{web.port}" in listing
+    assert not saved.files() and not list(saved.partial.glob("*"))
+    assert [kind for kind, _ in saved.audit] == ["browser.download_refused"]
+
+
+async def test_a_frame_outside_the_scope_downloads_nothing(web: Web, saved: Saved) -> None:
+    web.pages["/"] = "<title>Host</title><iframe src='{other}/ad'></iframe>"
+    web.pages["/ad"] = "<script>setTimeout(()=>location.href='{ok}/file',100)</script>"
+    await saved.session.goto(web.ok())
+    listing = await saved.settled()
+    assert "refused" in listing and not saved.files()
+
+
+async def test_a_download_over_the_limit_is_cancelled_and_leaves_nothing(
+    web: Web, saved: Saved
+) -> None:
+    web.pages["/file"] = attachment(b"x" * 5000)
+    saved.session.downloads.max_file = 1000  # type: ignore[union-attr]
+    await saved.session.goto(web.ok())
+    await saved.session.click("#att")
+    listing = await saved.settled()
+    assert "refused" in listing and "limit" in listing
+    assert not saved.files() and not list(saved.partial.glob("*"))
+
+
+async def test_a_full_folder_takes_no_more(web: Web, saved: Saved) -> None:
+    saved.folder.mkdir()
+    (saved.folder / "old").write_bytes(b"x" * 8)
+    saved.session.downloads.max_folder = 10  # type: ignore[union-attr]
+    await saved.session.goto(web.ok())
+    await saved.session.click("#att")
+    assert "limit" in await saved.settled()
+    assert saved.files() == ["old"]
+
+
+async def test_one_download_at_a_time(web: Web, saved: Saved) -> None:
+    web.pages["/slow"] = attachment(_PLENTY, name="slow.bin")
+    web.stalled.add("/slow")
+    await saved.session.goto(web.ok())
+    await saved.session.click("#slow")
+    await asyncio.sleep(0.5)
+    await saved.session.click("#att")
+    await asyncio.sleep(0.5)
+    listing = saved.session.downloads.listing()  # type: ignore[union-attr]
+    assert "one download at a time" in listing and "downloading" in listing
+    assert not saved.files()
+
+
+async def test_closing_the_browser_drops_a_running_download(web: Web, saved: Saved) -> None:
+    web.pages["/slow"] = attachment(_PLENTY, name="slow.bin")
+    web.stalled.add("/slow")
+    await saved.session.goto(web.ok())
+    await saved.session.click("#slow")
+    await asyncio.sleep(0.5)
+    await saved.session.close()
+    assert "failed" in saved.session.downloads.listing()  # type: ignore[union-attr]
+    assert not saved.files() and not saved.partial.exists()
+
+
+async def test_a_download_is_listed_and_audited_in_the_app(web: Web, whole: App) -> None:
+    web.pages["/"] = _LINKS
+    web.pages["/file"] = attachment()
+    text = await whole.run(
+        step("open", url=web.ok()),
+        step("click", selector="#att"),
+        step("wait"),
+        step("downloads"),
+    )
+    assert "a download started" in text and "report.txt" in text
+    workspace = whole.core.agents.get(whole.agent).workspace
+    assert (workspace / "downloads" / "report.txt").read_bytes() == b"hello"
+    (event,) = [
+        e for e in whole.core.audit.list(agent_id=whole.agent) if e.kind == "browser.download"
+    ]
+    assert event.payload["sha256"] == hashlib.sha256(b"hello").hexdigest()
