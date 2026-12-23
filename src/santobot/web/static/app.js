@@ -297,6 +297,121 @@ function followConversation(log) {
   if (!document.hidden) open();
 }
 
+// --- the screen --------------------------------------------------------------------------------
+
+// Pictures are read like everything else, with the token, which no <img> can send; and the
+// policy of our pages would not let one show what was read. So they are painted on canvases.
+const pictures = new WeakMap(); // canvas -> what was painted on it
+
+async function paint(canvas) {
+  const response = await request(canvas.dataset.picture);
+  if (!response.ok) {
+    const gone = document.createElement("p");
+    gone.className = "hint";
+    gone.textContent = "Esta imagem não está mais disponível.";
+    canvas.replaceWith(gone);
+    return;
+  }
+  const picture = await createImageBitmap(await response.blob());
+  canvas.width = picture.width;
+  canvas.height = picture.height;
+  pictures.set(canvas, picture);
+  canvas.getContext("2d").drawImage(picture, 0, 0);
+}
+
+new MutationObserver(() => {
+  for (const canvas of document.querySelectorAll("canvas[data-picture]")) {
+    if (pictures.has(canvas)) continue;
+    pictures.set(canvas, null);
+    paint(canvas).catch(console.warn);
+  }
+}).observe(document.documentElement, { childList: true, subtree: true });
+
+const SIDES = ["x", "y", "width", "height"];
+
+// The numbers are the selection: dragging fills them in, and the picture shows what they say.
+function showSelection(canvas) {
+  const picture = pictures.get(canvas);
+  if (!picture) return;
+  const [x, y, width, height] = SIDES.map((name) => Number(canvas.form.elements[name].value));
+  const pen = canvas.getContext("2d");
+  pen.drawImage(picture, 0, 0);
+  if (width > 0 && height > 0) {
+    pen.fillStyle = "rgb(0 0 0 / 55%)";
+    const outside = new Path2D();
+    outside.rect(0, 0, canvas.width, canvas.height);
+    outside.rect(x, y, width, height);
+    pen.fill(outside, "evenodd");
+    pen.lineWidth = 2 * (canvas.width / canvas.clientWidth || 1);
+    pen.strokeStyle = "white";
+    pen.strokeRect(x, y, width, height);
+    pen.setLineDash([pen.lineWidth * 3]);
+    pen.strokeStyle = "black";
+    pen.strokeRect(x, y, width, height);
+    pen.setLineDash([]);
+  }
+}
+
+// A preview is of the selection it was made from: it goes when that one changes.
+const forgetPreview = () => document.getElementById("recorte")?.replaceChildren();
+
+let dragging = null; // where the drag began
+
+function pointOn(canvas, event) {
+  const box = canvas.getBoundingClientRect();
+  const within = (value, most) => Math.round(Math.min(Math.max(value, 0), 1) * most);
+  return [
+    within((event.clientX - box.left) / box.width, canvas.width),
+    within((event.clientY - box.top) / box.height, canvas.height),
+  ];
+}
+
+function selectTo(canvas, event) {
+  const end = pointOn(canvas, event);
+  const values = [0, 1].map((i) => Math.min(dragging[i], end[i]));
+  values.push(...[0, 1].map((i) => Math.abs(dragging[i] - end[i])));
+  SIDES.forEach((name, i) => { canvas.form.elements[name].value = values[i]; });
+  forgetPreview();
+  showSelection(canvas);
+}
+
+document.addEventListener("pointerdown", (event) => {
+  const canvas = event.target;
+  if (canvas.id !== "captura" || event.button !== 0 || !pictures.get(canvas)) return;
+  event.preventDefault();
+  canvas.form = canvas.closest("form");
+  canvas.setPointerCapture(event.pointerId);
+  dragging = pointOn(canvas, event);
+});
+
+document.addEventListener("pointermove", (event) => {
+  if (dragging && event.target.id === "captura") selectTo(event.target, event);
+});
+
+document.addEventListener("pointerup", (event) => {
+  if (!dragging || event.target.id !== "captura") return;
+  selectTo(event.target, event);
+  dragging = null;
+  const { form } = event.target;
+  if (form.checkValidity()) form.requestSubmit();
+});
+
+document.addEventListener("pointercancel", () => { dragging = null; });
+
+document.addEventListener("input", (event) => {
+  const canvas = event.target.closest("#marcar")?.querySelector("canvas");
+  if (!canvas) return;
+  canvas.form = canvas.closest("form");
+  forgetPreview();
+  showSelection(canvas);
+});
+
+// Leaving drops the whole picture at once; it would expire by itself anyway.
+window.addEventListener("pagehide", () => {
+  const open = document.querySelector("[data-discard]");
+  if (open) request(open.dataset.discard, { method: "POST", keepalive: true });
+});
+
 // --- forms -------------------------------------------------------------------------------------
 
 document.addEventListener("keydown", (event) => {
@@ -389,6 +504,7 @@ async function start() {
   const conversation = document.getElementById("historico");
   if (conversation) followConversation(conversation);
   followServer();
+  document.querySelector("[data-autofocus]")?.focus();
   showPendingInTitle();
   showPermission();
 }

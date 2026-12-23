@@ -1,0 +1,27 @@
+{% import "_macros.html" as ui %}
+{# A question about the screen: the capture is marked here and only the crop is sent. #}
+<div id="tela" class="screen">
+  <form class="inline" {{ ui.posts("/agents/" ~ agent.id ~ "/screen", "tela") }}>
+    <button class="sm"{% if stage == "ready" %} data-autofocus{% endif %}>Perguntar sobre a tela</button>
+    {% if stage == "ready" %}
+    <span class="hint">Nada é capturado até você clicar.</span>
+    {% endif %}
+  </form>
+  {% if stage == "mark" %}
+  {% set base = "/agents/" ~ agent.id ~ "/screen/" ~ capture_id %}
+  <form id="marcar" {{ ui.posts(base ~ "/crop", "recorte") }} data-discard="{{ base }}/cancel">
+    <p class="hint">Arraste sobre a imagem para marcar a área, ou preencha os números (as setas mudam de 1 em 1). A tela inteira não é guardada.</p>
+    <canvas id="captura" data-picture="{{ base }}" role="img" aria-label="Captura da tela inteira"></canvas>
+    <div class="fields">
+      {% for name, label, smallest in [("x", "Esquerda", 0), ("y", "Topo", 0), ("width", "Largura", 8), ("height", "Altura", 8)] %}
+      <label>{{ label }}<input type="number" name="{{ name }}" min="{{ smallest }}" step="1" required inputmode="numeric"></label>
+      {% endfor %}
+    </div>
+    <button class="sm">Ver o recorte</button>
+  </form>
+  <div id="recorte"></div>
+  <form class="inline" {{ ui.posts(base ~ "/cancel", "tela") }}>
+    <button class="sm">Cancelar a captura</button>
+  </form>
+  {% endif %}
+</div>

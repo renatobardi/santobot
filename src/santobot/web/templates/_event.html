@@ -5,7 +5,12 @@
 {% if kind == "turn.started" %}
   <div class="message user">
     <p class="meta">{{ p.source | source }} · {{ ui.when(event.ts) }}</p>
-    <div class="bubble"><p class="text">{{ p.prompt }}</p></div>
+    <div class="bubble">
+      {% if p.get("image") %}
+      <canvas class="thumb" data-picture="/agents/{{ event.agent_id }}/crops/{{ p.image }}" role="img" aria-label="Recorte da tela enviado"></canvas>
+      {% endif %}
+      <p class="text">{{ p.prompt }}</p>
+    </div>
   </div>
 {% elif kind == "agent.message" %}
   <div class="message agent">

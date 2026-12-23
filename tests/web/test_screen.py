@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
+import re
 import stat
+from pathlib import Path
 
 import pytest
 
+import screens
 from santobot import screen
+from santobot.computer import capture
 from santobot.taskqueue import Task
-from web import Site
+from santobot.web import quiet
+from web import CLI, Reply, Site, eventually
 
 PNG = b"\x89PNG-crop-of-the-screen"
 
@@ -80,3 +87,236 @@ async def test_a_crop_id_is_never_a_path(site: Site, ana: str) -> None:
     for crop_id in ("../secret", str(folder / "secret")):
         with pytest.raises(screen.ScreenError):
             screen.read_crop(folder, crop_id)
+
+
+# --- the panel -------------------------------------------------------------------------------
+
+BASE = "/agents/ana/screen"
+QUERY = "&".join(f"{key}={value}" for key, value in screens.RECT.items())
+
+
+class Screen:
+    def __init__(self) -> None:
+        self.grabs = 0
+
+    def grab(self) -> tuple[bytes, int, int]:
+        self.grabs += 1
+        return screens.grab()
+
+
+@pytest.fixture
+async def fake(site: Site, ana: str, monkeypatch: pytest.MonkeyPatch) -> Screen:
+    fake = Screen()
+    monkeypatch.setattr(site.core.screen, "grab", fake.grab)
+    return fake
+
+
+async def take(site: Site) -> str:
+    """The address of the capture just made."""
+    reply = await site.post(BASE, hx=True)
+    assert reply.status == 200, reply.text
+    found = re.search(r'data-picture="(/agents/ana/screen/[\w-]+)"', reply.text)
+    assert found
+    return found[1]
+
+
+async def send(site: Site, shot: str, prompt: str = "que erro é este?", **rect: int) -> Reply:
+    return await site.post(f"{shot}/send", {"prompt": prompt, **screens.RECT, **rect}, hx=True)
+
+
+def files(home: Path) -> dict[Path, bytes]:
+    return {path: path.read_bytes() for path in home.rglob("*") if path.is_file()}
+
+
+def pictures(home: Path) -> list[bytes]:
+    return [data for data in files(home).values() if data.startswith(b"\x89PNG")]
+
+
+async def test_only_the_crop_is_stored_and_sent(site: Site, fake: Screen) -> None:
+    shot = await take(site)
+    whole = await site.get(shot)
+    assert whole.headers["Content-Type"] == "image/png"
+    assert whole.headers["Cache-Control"] == "no-store"
+    assert capture.png_size(whole.content) == (1280, 720)
+    assert pictures(site.core.home) == []
+
+    preview = await site.post(f"{shot}/crop", dict(screens.RECT), hx=True)
+    assert f'data-picture="{shot}/crop?' in preview.text.replace("&amp;", "&")
+    shown = (await site.get(f"{shot}/crop?{QUERY}")).content
+    assert screens.decode(shown) == (600, 400, {screens.INSIDE})
+    assert pictures(site.core.home) == []
+
+    assert (await send(site, shot)).status == 200
+    await site.core.supervisor.wait_idle("ana")
+    assert site.devin.last.prompts == ["que erro é este?"]
+    assert site.devin.last.images == [shown]
+    assert pictures(site.core.home) == [shown]
+    # Nothing of the whole screen, in whatever shape, anywhere in the data folder.
+    traces = [whole.content, base64.b64encode(whole.content)[:200]]
+    traces += [bytes((*screens.OUTSIDE,)) * 8, bytes((*screens.OUTSIDE[::-1], 255)) * 8]
+    for path, data in files(site.core.home).items():
+        assert not any(trace in data for trace in traces), path
+    assert not site.core.screen.pending
+    assert (await site.get(shot)).status == 404
+
+    captured, sent = (
+        site.core.audit.list(agent_id="ana", kind=kind)
+        for kind in ("screen.captured", "screen.sent")
+    )
+    assert [event.payload for event in captured] == [{}]
+    assert [event.payload for event in sent] == [
+        {
+            "width": 600,
+            "height": 400,
+            "bytes": len(shown),
+            "sha256": hashlib.sha256(shown).hexdigest(),
+        }
+    ]
+
+
+async def test_the_conversation_shows_the_crop_to_the_session_only(
+    site: Site, fake: Screen
+) -> None:
+    await send(site, await take(site))
+    await site.core.supervisor.wait_idle("ana")
+    page = await site.get("/agents/ana")
+    (address,) = re.findall(r'data-picture="(/agents/ana/crops/[\d-]+)"', page.text)
+    assert screens.decode((await site.get(address)).content)[:2] == (600, 400)
+    assert (await site.raw("GET", address)).status == 401
+    assert (await site.raw("GET", address, site.session)).headers["Content-Type"] != "image/png"
+    site.core.create_agent("Bia")
+    assert (await site.get(address.replace("ana", "bia"))).status == 404
+
+
+async def test_a_capture_is_used_once(site: Site, fake: Screen) -> None:
+    shot = await take(site)
+    assert (await send(site, shot)).status == 200
+    assert (await send(site, shot)).status == 404
+    assert len(site.core.queue.list("ana")) == 1
+
+
+async def test_a_capture_expires(site: Site, fake: Screen, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(screen, "TTL_S", 0.05)
+    shot = await take(site)
+    await eventually(lambda: not site.core.screen.pending)
+    assert (await site.get(shot)).status == 404
+    assert (await send(site, shot)).status == 404
+    assert pictures(site.core.home) == [] and site.core.queue.list("ana") == []
+
+
+async def test_cancelling_leaves_nothing(site: Site, fake: Screen) -> None:
+    shot = await take(site)
+    reply = await site.post(f"{shot}/cancel", hx=True)
+    assert reply.status == 200 and "data-picture" not in reply.text
+    assert not site.core.screen.pending
+    assert (await site.get(shot)).status == 404
+    assert (await send(site, shot)).status == 404
+    assert pictures(site.core.home) == [] and site.core.queue.list("ana") == []
+
+
+async def test_a_capture_belongs_to_one_agent_and_a_new_one_replaces_it(
+    site: Site, fake: Screen
+) -> None:
+    site.core.create_agent("Bia")
+    first = await take(site)
+    assert (await site.get(first.replace("ana", "bia"))).status == 404
+    second = await take(site)
+    assert first != second
+    assert (await site.get(first)).status == 404
+    assert (await site.post(f"{first}/cancel", hx=True)).status == 200  # of the old one only
+    assert (await site.get(second)).status == 200
+
+
+async def test_only_the_persons_own_session_captures_or_sees(site: Site, fake: Screen) -> None:
+    token = site.core.bridge_tokens.issue("ana")
+    for headers, status in (
+        ({}, 401),
+        (site.session, 403),  # no CSRF token
+        (site.session | {"Origin": site.origin}, 403),
+        (site.reader | {"Origin": "http://127.0.0.1:1"}, 403),
+        ({"Authorization": f"Bearer {token}", "Origin": site.origin}, 401),
+        ({"Authorization": f"Bearer {CLI}", "Origin": site.origin}, 401),
+    ):
+        assert (await site.raw("POST", BASE, headers)).status == status, headers
+    assert fake.grabs == 0
+    shot = await take(site)
+    assert (await site.raw("GET", shot)).status == 401
+    assert not (await site.raw("GET", shot, site.session)).content.startswith(b"\x89PNG")
+    assert (await site.raw("POST", f"{shot}/send", site.session)).status == 403
+    # No tool for agents: the only one about the screen is their own, approved capture.
+    assert not [t.name for t in site.core.tools.list() if re.search("_(ask|crop|region)", t.name)]
+
+
+async def test_capturing_and_sending_wait_for_the_input_to_settle(
+    site: Site, fake: Screen, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shot = await take(site)
+    monkeypatch.setattr(quiet, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(site.core.computer, "last_input_at", lambda: 999.0)
+    assert (await site.post(BASE, hx=True)).status == 409
+    assert (await send(site, shot)).status == 409
+    assert fake.grabs == 1 and site.core.queue.list("ana") == []
+
+
+@pytest.mark.parametrize(
+    "rect",
+    [
+        {"x": -1},
+        {"y": -1},
+        {"width": 7},
+        {"height": 0},
+        {"width": -300},
+        {"x": 981},
+        {"y": 521},
+        {"width": 10**30},
+    ],
+)
+async def test_a_rectangle_off_the_picture_or_tiny_is_refused(
+    site: Site, fake: Screen, rect: dict[str, int]
+) -> None:
+    shot = await take(site)
+    for path in ("crop", "send"):
+        reply = await site.post(f"{shot}/{path}", {"prompt": "?", **screens.RECT, **rect}, hx=True)
+        assert reply.status == 422, path
+    query = "&".join(f"{key}={value}" for key, value in (screens.RECT | rect).items())
+    assert (await site.get(f"{shot}/crop?{query}")).status == 422
+    assert pictures(site.core.home) == [] and site.core.queue.list("ana") == []
+    assert site.core.screen.pending
+
+
+async def test_what_cannot_be_sent_is_refused_and_the_capture_kept(
+    site: Site, fake: Screen, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shot = await take(site)
+    assert "Escreva a pergunta" in (await send(site, shot, "  ")).text
+    monkeypatch.setattr(screen, "MAX_IMAGE_BYTES", 100)
+    assert "grande demais" in (await send(site, shot)).text
+    assert site.core.screen.pending and site.core.queue.list("ana") == []
+
+
+async def test_a_model_known_to_see_no_images_gets_no_capture(site: Site, fake: Screen) -> None:
+    site.devin.model_in_use = ("fast", False)
+    site.core.send("ana", "oi")
+    await site.core.supervisor.wait_idle("ana")
+    reply = await site.post(BASE, hx=True)
+    assert reply.status == 422 and "não recebe imagens" in reply.text
+    assert fake.grabs == 0
+
+
+async def test_a_refused_screen_recording_says_how_to_allow_it(
+    site: Site, ana: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(capture, "screen_access_granted", lambda: False)  # before any grab
+    reply = await site.post(BASE, hx=True)
+    assert reply.status == 422
+    assert "Gravação de Tela" in reply.text
+    assert site.core.audit.list(kind="screen.captured") == []
+
+
+async def test_the_command_line_lands_on_the_button_without_capturing(
+    site: Site, fake: Screen
+) -> None:
+    page = await site.get("/agents/ana?view=screen")
+    assert "data-autofocus" in page.text and "Nada é capturado" in page.text
+    assert "data-autofocus" not in (await site.get("/agents/ana")).text
+    assert fake.grabs == 0

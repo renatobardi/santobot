@@ -34,6 +34,7 @@ class Reply:
     status: int
     headers: Message
     text: str
+    content: bytes = b""
 
 
 def fetch(
@@ -49,7 +50,9 @@ def fetch(
     with contextlib.closing(connection):
         connection.request(method, path, body=body, headers=dict(headers or {}))
         response = connection.getresponse()
-        return Reply(response.status, response.headers, response.read().decode())
+        content = response.read()
+        text = content.decode(errors="replace")
+        return Reply(response.status, response.headers, text, content)
 
 
 @dataclass

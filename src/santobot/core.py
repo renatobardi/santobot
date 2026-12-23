@@ -41,6 +41,7 @@ from santobot.providers.acp import AcpProvider
 from santobot.providers.base import McpServerSpec
 from santobot.routines import RoutineStore, Scheduler, make_print_runner
 from santobot.runtime import AgentRuntime, ProviderFactory, RuntimeDeps
+from santobot.screen import ScreenAsks
 from santobot.supervisor import Supervisor
 from santobot.taskqueue import Task, TaskQueue
 from santobot.timeutil import local_tz
@@ -68,6 +69,7 @@ class Core:
     browser: BrowserManager
     computer: ComputerController
     notices: Notices
+    screen: ScreenAsks
     # Read on every call, so an admin's change applies without a restart. Raises
     # ``PolicyError`` for a broken file: callers must fail closed.
     org_policy: Callable[[], OrgPolicy]
@@ -382,6 +384,7 @@ def build_core(
         browser=browser,
         computer=computer,
         notices=Notices(db, agents, queue),
+        screen=ScreenAsks(),
         org_policy=org_policy,
         effective_mode_of=effective_mode_of,
     )

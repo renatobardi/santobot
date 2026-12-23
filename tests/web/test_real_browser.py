@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+import screens
 from fakes.fake_provider import FakeProvider
 from santobot.browser.channels import detect_channel
 from santobot.timeutil import local_tz
@@ -300,6 +301,61 @@ async def test_an_unbroken_routine_name_stays_in_its_column(site: Site, context:
     await page.goto(f"{site.origin}/routines")
     name = page.locator("#lista-routines .row-main")
     assert await name.evaluate("e => e.scrollWidth <= e.clientWidth")
+
+
+async def test_marking_an_area_of_the_screen_and_asking_about_it(
+    site: Site, context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site.core.create_agent("Ana")
+    monkeypatch.setattr(site.core.screen, "grab", screens.grab)  # never the real screen
+    page, errors = await launch(site, context)
+    await page.goto(f"{site.origin}/agents/ana")
+    await page.click("button:text('Perguntar sobre a tela')")
+    await page.wait_for_selector("#captura[width='1280']")
+
+    canvas = page.locator("#captura")
+    await canvas.scroll_into_view_if_needed()
+    box = await canvas.bounding_box()
+    scale = box["width"] / 1280
+
+    async def drag(start: tuple[int, int], end: tuple[int, int]) -> None:
+        await page.mouse.move(box["x"] + start[0] * scale, box["y"] + start[1] * scale)
+        await page.mouse.down()
+        await page.mouse.move(box["x"] + end[0] * scale, box["y"] + end[1] * scale, steps=5)
+        await page.mouse.up()
+
+    await drag((400, 250), (100, 50))  # backwards is as good
+    await page.wait_for_selector("#recorte canvas[width]")
+    marked = [
+        int(await page.input_value(f"#marcar input[name={name}]"))
+        for name in ("x", "y", "width", "height")
+    ]
+    assert all(abs(got - want) <= 3 for got, want in zip(marked, (100, 50, 300, 200), strict=True))
+    preview = page.locator("#recorte canvas")
+    size = [int(await preview.get_attribute(name)) for name in ("width", "height")]
+    assert size == [marked[2] * 2, marked[3] * 2]
+
+    # The keyboard: arrows on the numbers, and the old preview goes with the old selection.
+    await page.press("#marcar input[name=width]", "ArrowUp")
+    assert await page.locator("#recorte canvas").count() == 0
+    await page.press("#marcar input[name=width]", "ArrowDown")
+    await page.click("button:text('Ver o recorte')")
+    await page.fill("#recorte textarea", "o que é isto?")
+    await page.click("button:text('Enviar recorte')")
+
+    await page.wait_for_selector("#historico canvas.thumb[width]")
+    assert await page.locator("#captura").count() == 0
+    await page.wait_for_selector("#historico >> text=o que é isto?")
+    (crop,) = site.devin.last.images
+    assert list(screens.decode(crop)[:2]) == size
+    assert errors == []
+
+    # Leaving with a capture open drops it.
+    await page.click("button:text('Perguntar sobre a tela')")
+    await page.wait_for_selector("#captura[width='1280']")
+    assert site.core.screen.pending
+    await page.goto(f"{site.origin}/approvals")
+    await eventually(lambda: not site.core.screen.pending)
 
 
 # --- notices ---------------------------------------------------------------------------------

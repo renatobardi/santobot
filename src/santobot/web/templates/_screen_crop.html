@@ -1,0 +1,14 @@
+{% import "_macros.html" as ui %}
+{# Exactly what will be sent: the server cuts it again from the same numbers. #}
+{% set base = "/agents/" ~ agent.id ~ "/screen/" ~ capture_id %}
+<div id="recorte">
+  <form {{ ui.posts(base ~ "/send", "tela") }}>
+    <p class="hint">Só este recorte ({{ size[0] }}×{{ size[1] }}) vai para a conversa.</p>
+    <canvas data-picture="{{ base }}/crop?x={{ rect.x }}&amp;y={{ rect.y }}&amp;width={{ rect.width }}&amp;height={{ rect.height }}" role="img" aria-label="Recorte que será enviado"></canvas>
+    {% for name, value in rect.items() %}
+    <input type="hidden" name="{{ name }}" value="{{ value }}">
+    {% endfor %}
+    <label>Pergunta sobre o recorte<textarea name="prompt" rows="2" required></textarea></label>
+    <button class="primary">Enviar recorte</button>
+  </form>
+</div>
