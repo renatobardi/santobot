@@ -342,3 +342,16 @@ def test_terminals_and_the_like_are_always_asked_about() -> None:
         <= windows.WindowsBackend.always_ask
     )
     assert all(name == name.casefold() for name in windows.WindowsBackend.always_ask)
+
+
+def test_drag_stops_where_the_check_refuses() -> None:
+    posted: list[tuple[int, int]] = []
+
+    def check(point: tuple[int, int]) -> None:
+        posted.append(point)
+        if point == (3, 3):
+            raise LookupError(point)
+
+    with pytest.raises(LookupError):
+        windows.WindowsBackend(FakeNative()).drag([(1, 1), (2, 2), (3, 3)], 0.0, check)
+    assert (3, 3) in posted

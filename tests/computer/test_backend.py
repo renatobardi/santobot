@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 
 import pytest
 
-from santobot.computer import linux, macos, windows
+from santobot.computer import backend, linux, macos, windows
 from santobot.computer.backend import (
     ComputerUnavailable,
     load_backend,
+    perform_drag,
     validate_button,
     validate_key,
 )
@@ -85,3 +87,104 @@ def test_missing_extra(monkeypatch: pytest.MonkeyPatch, platform: str, module: s
     monkeypatch.setitem(sys.modules, module, None)  # makes the import raise ImportError
     with pytest.raises(ComputerUnavailable, match=r"santobot\[computer\]"):
         load_backend(platform)
+
+
+# --- a drag, step by step ------------------------------------------------------------------------
+
+PATH = [(1, 1), (2, 2), (3, 3)]
+
+
+class Pointer:
+    def __init__(self, *, bad: tuple[tuple[int, int], ...] = (), broken: str = "") -> None:
+        self.log: list[tuple[str, tuple[int, int]]] = []
+        self.bad: set[tuple[int, int]] = set(bad)
+        self.broken = broken
+
+    def check(self, point: tuple[int, int]) -> None:
+        if point in self.bad:
+            raise LookupError(point)
+
+    def event(self, name: str) -> Callable[[tuple[int, int]], None]:
+        def post(point: tuple[int, int]) -> None:
+            if self.broken == name:
+                raise RuntimeError(name)
+            self.log.append((name, point))
+
+        return post
+
+    def drag(self, duration: float = 0.0) -> None:
+        perform_drag(
+            PATH,
+            duration,
+            check=self.check,
+            press=self.event("press"),
+            move=self.event("move"),
+            release=self.event("release"),
+        )
+
+
+def test_drag_presses_moves_and_releases() -> None:
+    pointer = Pointer()
+    pointer.drag()
+    assert pointer.log == [
+        ("press", (1, 1)),
+        ("move", (2, 2)),
+        ("move", (3, 3)),
+        ("release", (3, 3)),
+    ]
+
+
+def test_drag_releases_at_the_last_good_point_when_a_step_is_refused() -> None:
+    pointer = Pointer(bad=((3, 3),))
+    with pytest.raises(LookupError):
+        pointer.drag()
+    assert pointer.log == [("press", (1, 1)), ("move", (2, 2)), ("release", (2, 2))]
+
+
+def test_drag_checks_the_drop_right_before_releasing() -> None:
+    pointer = Pointer()
+    move = pointer.event("move")
+
+    def move_then_cover(point: tuple[int, int]) -> None:
+        move(point)
+        if point == (3, 3):  # a window appears over where the drop would be
+            pointer.bad.add(point)
+
+    with pytest.raises(LookupError):
+        perform_drag(
+            PATH,
+            0.0,
+            check=pointer.check,
+            press=pointer.event("press"),
+            move=move_then_cover,
+            release=pointer.event("release"),
+        )
+    assert pointer.log[-2:] == [("move", (2, 2)), ("release", (2, 2))]
+
+
+def test_drag_that_may_not_start_sends_nothing() -> None:
+    pointer = Pointer(bad=((1, 1),))
+    with pytest.raises(LookupError):
+        pointer.drag()
+    assert pointer.log == []
+
+
+def test_drag_releases_even_if_the_press_fails() -> None:
+    pointer = Pointer(broken="press")
+    with pytest.raises(RuntimeError):
+        pointer.drag()
+    assert pointer.log == [("release", (1, 1))]
+
+
+def test_drag_releases_when_a_move_fails() -> None:
+    pointer = Pointer(broken="move")
+    with pytest.raises(RuntimeError):
+        pointer.drag()
+    assert pointer.log == [("press", (1, 1)), ("release", (1, 1))]
+
+
+def test_drag_takes_the_time_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    slept: list[float] = []
+    monkeypatch.setattr(backend.time, "sleep", slept.append)
+    Pointer().drag(0.5)
+    assert slept == [0.25, 0.25]

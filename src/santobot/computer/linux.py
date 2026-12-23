@@ -31,6 +31,7 @@ from santobot.computer.backend import (
     Resolved,
     WindowInfo,
     matches_shortcut,
+    perform_drag,
     validate_button,
     validate_direction,
     validate_key,
@@ -571,15 +572,26 @@ class LinuxBackend:
         for _ in range(amount):
             self._tap_button(_WHEEL[direction])
 
-    def drag(self, path: Sequence[tuple[int, int]], duration: float) -> None:
-        self._native.motion(*path[0])
-        self._native.button(_BUTTONS["left"], True)
-        try:
-            for point in path[1:]:
-                time.sleep(duration / (len(path) - 1))
-                self._native.motion(*point)
-        finally:
-            self._native.button(_BUTTONS["left"], False)  # never leave the button held
+    def drag(
+        self,
+        path: Sequence[tuple[int, int]],
+        duration: float,
+        check: Callable[[tuple[int, int]], None] = lambda point: None,
+    ) -> None:
+        left = _BUTTONS["left"]
+
+        def press(point: tuple[int, int]) -> None:
+            self._native.motion(*point)
+            self._native.button(left, True)
+
+        perform_drag(
+            path,
+            duration,
+            check=check,
+            press=press,
+            move=lambda point: self._native.motion(*point),
+            release=lambda point: self._native.button(left, False),
+        )
 
     def _tap_button(self, number: int) -> None:
         self._native.button(number, True)

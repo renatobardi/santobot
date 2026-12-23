@@ -460,13 +460,6 @@ def test_drag_releases_the_button_if_it_fails_midway() -> None:
     assert native.posted[-1]["mouse"] == 2 and native.posted[-1]["at"] == (3, 4)
 
 
-def test_drag_takes_the_time_asked(monkeypatch: pytest.MonkeyPatch) -> None:
-    slept: list[float] = []
-    monkeypatch.setattr(macos.time, "sleep", slept.append)
-    make()[0].drag([(1, 2), (3, 4), (5, 6)], 0.5)
-    assert slept == [0.25, 0.25]
-
-
 def test_pointer_actions_need_accessibility() -> None:
     backend, native = make(trusted=False)
     for action in (
@@ -647,3 +640,16 @@ def test_native_folder_lookups() -> None:
     native = object.__new__(macos.PyObjCNative)
     assert native.home() == os.path.expanduser("~")
     assert native.real_path(__file__) == os.path.realpath(__file__)
+
+
+def test_drag_stops_where_the_check_refuses() -> None:
+    posted: list[tuple[int, int]] = []
+
+    def check(point: tuple[int, int]) -> None:
+        posted.append(point)
+        if point == (3, 3):
+            raise LookupError(point)
+
+    with pytest.raises(LookupError):
+        make()[0].drag([(1, 1), (2, 2), (3, 3)], 0.0, check)
+    assert (3, 3) in posted

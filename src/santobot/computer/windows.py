@@ -7,7 +7,6 @@ import ntpath
 import os
 import re
 import sys
-import time
 from collections.abc import Callable, Sequence
 from typing import Any, cast
 
@@ -19,6 +18,7 @@ from santobot.computer.backend import (
     Resolved,
     WindowInfo,
     matches_shortcut,
+    perform_drag,
     validate_button,
     validate_direction,
     validate_key,
@@ -391,16 +391,20 @@ class WindowsBackend:
         self.move(x, y)  # the wheel turns whatever is under the pointer
         self._native.wheel(sign * amount * _WHEEL_DELTA, horizontal=horizontal)
 
-    def drag(self, path: Sequence[tuple[int, int]], duration: float) -> None:
-        self._native.press(path[0])
-        reached = path[0]
-        try:
-            for point in path[1:]:
-                time.sleep(duration / (len(path) - 1))
-                self._native.move(point)
-                reached = point
-        finally:
-            self._native.release(reached)  # never leave the button held
+    def drag(
+        self,
+        path: Sequence[tuple[int, int]],
+        duration: float,
+        check: Callable[[tuple[int, int]], None] = lambda point: None,
+    ) -> None:
+        perform_drag(
+            path,
+            duration,
+            check=check,
+            press=self._native.press,
+            move=self._native.move,
+            release=self._native.release,
+        )
 
     def type_text(self, text: str) -> None:
         self._native.send_keys(escape_send_keys(text), vk_packet=True)

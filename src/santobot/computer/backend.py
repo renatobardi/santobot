@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 import sys
+import time
 import unicodedata
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -101,8 +102,16 @@ class InputBackend(Protocol):
         """Turn the wheel ``amount`` notches with the pointer at ``x, y``."""
         ...
 
-    def drag(self, path: Sequence[tuple[int, int]], duration: float) -> None:
-        """Press the left button at the first point, go through the others, release at the last."""
+    def drag(
+        self,
+        path: Sequence[tuple[int, int]],
+        duration: float,
+        check: Callable[[tuple[int, int]], None],
+    ) -> None:
+        """Press the left button at the first point, go through the others, release at the last.
+
+        See ``perform_drag`` for what ``check`` does.
+        """
         ...
 
     def type_text(self, text: str) -> None: ...
@@ -161,6 +170,49 @@ def validate_key(key: str, modifiers: Sequence[str] = ()) -> tuple[str, tuple[st
 def validate_button(button: str) -> None:
     if button not in BUTTONS:
         raise ValueError(f"unknown mouse button: {button!r}")
+
+
+def perform_drag(
+    path: Sequence[tuple[int, int]],
+    duration: float,
+    *,
+    check: Callable[[tuple[int, int]], None],
+    press: Callable[[tuple[int, int]], None],
+    move: Callable[[tuple[int, int]], None],
+    release: Callable[[tuple[int, int]], None],
+) -> None:
+    """Drag along ``path``, asking ``check`` before every step and before the drop.
+
+    ``check`` raises when a point may no longer be touched. The button is then released at the
+    last point that still passes, or at the start: it is never left held.
+    """
+
+    def passes(point: tuple[int, int]) -> bool:
+        try:
+            check(point)
+        except Exception:
+            return False
+        return True
+
+    check(path[0])
+    reached = [path[0]]
+    try:
+        press(path[0])
+        for point in path[1:]:
+            time.sleep(duration / (len(path) - 1))
+            check(point)
+            move(point)
+            reached.append(point)
+        check(reached[-1])
+    except BaseException:
+        safe = next((p for p in reversed(reached) if passes(p)), path[0])
+        try:
+            if safe != reached[-1]:
+                move(safe)
+        finally:
+            release(safe)
+        raise
+    release(reached[-1])
 
 
 def validate_direction(direction: str) -> None:

@@ -8,7 +8,6 @@ from __future__ import annotations
 import os
 import posixpath
 import re
-import time
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
@@ -20,6 +19,7 @@ from santobot.computer.backend import (
     Resolved,
     WindowInfo,
     matches_shortcut,
+    perform_drag,
     validate_button,
     validate_direction,
     validate_key,
@@ -398,19 +398,27 @@ class MacBackend:
         self._native.set_flags(event, 0)  # ctrl held by the person would zoom the screen
         self._native.post(event)
 
-    def drag(self, path: Sequence[tuple[int, int]], duration: float) -> None:
+    def drag(
+        self,
+        path: Sequence[tuple[int, int]],
+        duration: float,
+        check: Callable[[tuple[int, int]], None] = lambda point: None,
+    ) -> None:
         self._require_accessibility()
         down, up, _ = _MOUSE["left"]
-        self._pointer(_MOVED, *path[0])
-        self._pointer(down, *path[0])
-        reached = path[0]
-        try:
-            for point in path[1:]:
-                time.sleep(duration / (len(path) - 1))
-                self._pointer(_DRAGGED, *point)
-                reached = point
-        finally:
-            self._pointer(up, *reached)  # never leave the button held
+
+        def press(point: tuple[int, int]) -> None:
+            self._pointer(_MOVED, *point)
+            self._pointer(down, *point)
+
+        perform_drag(
+            path,
+            duration,
+            check=check,
+            press=press,
+            move=lambda point: self._pointer(_DRAGGED, *point),
+            release=lambda point: self._pointer(up, *point),
+        )
 
     def type_text(self, text: str) -> None:
         self._require_accessibility()

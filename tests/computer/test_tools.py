@@ -6,7 +6,7 @@ import struct
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +62,7 @@ class FakeBackend:
         self.owner: str | None = EDITOR.bundle_id  # of the window under a point; None = unknown
         self.owners: dict[tuple[int, int], str | None] = {}  # exceptions, point by point
         self.hit_tests: list[tuple[int, int]] = []
+        self.during_drag: Callable[[tuple[int, int]], None] = lambda point: None
         apps = (EDITOR, TERMINAL, NOTES)
         self.installed = {app.bundle_id: app for app in apps if app.bundle_id}
         self.running = dict(self.installed)
@@ -112,8 +113,16 @@ class FakeBackend:
     def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
         self._post("scroll", x, y, direction, amount)
 
-    def drag(self, path: Sequence[tuple[int, int]], duration: float) -> None:
+    def drag(
+        self,
+        path: Sequence[tuple[int, int]],
+        duration: float,
+        check: Callable[[tuple[int, int]], None] = lambda point: None,
+    ) -> None:
         self._post("drag", tuple(path), duration)
+        for point in path[1:]:
+            self.during_drag(point)
+            check(point)
 
     def list_windows(self) -> list[WindowInfo]:
         return self.window_list
@@ -1227,3 +1236,26 @@ async def test_the_prompt_names_the_program_behind_the_entry(rig: Rig) -> None:
     rig.backend.resolved = {"files": ("/usr/share/applications/n.desktop", "/usr/bin/notes")}
     await rig.call("santo_app_open", {"app": "com.apple.Notes"})
     assert rig.gate.calls[0][3]["programa"] == "/usr/bin/notes"
+
+
+# --- the screen changes while a drag is under way -------------------------------------------------
+
+
+@pytest.mark.parametrize("change", ["window", "front"])
+async def test_a_drag_is_checked_again_at_every_step(rig: Rig, change: str) -> None:
+    reached: list[tuple[int, int]] = []
+
+    def appear(point: tuple[int, int]) -> None:
+        reached.append(point)
+        if len(reached) == 3:
+            if change == "window":
+                rig.backend.owner = TERMINAL.bundle_id
+            else:
+                rig.backend.app = TERMINAL
+
+    rig.backend.during_drag = appear
+    with pytest.raises(ToolError, match="arrasto recusado") as error:
+        await rig.call("santo_screen_drag", {"x": 10, "y": 40, "to_x": 210, "to_y": 140})
+    assert "Terminal" not in str(error.value)
+    assert len(reached) == 3  # it stopped there
+    assert [event[0] for event in rig.audit.events] == ["computer.action", "computer.refused"]

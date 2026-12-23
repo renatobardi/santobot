@@ -226,20 +226,34 @@ class ComputerController:
             for step in range(_DRAG_STEPS + 1)
         ]
         duration = arguments.get("duration_ms", 300) / 1000
+        detail = {"x": x, "y": y, "to_x": to_x, "to_y": to_y}
+        app = await self._authorize(agent_id, backend, "santo_screen_drag", detail)
+        record = {"tool": "santo_screen_drag", "app": app.target, **detail}
+        loop = asyncio.get_running_loop()
+
+        def check(point: tuple[int, int]) -> None:
+            """Called by the thread that drags: the screen may have changed since the start."""
+            verified = self._verify(backend, app, point)
+            asyncio.run_coroutine_threadsafe(verified, loop).result(timeout=5)
+
         try:
-            await self._pointer_action(
-                agent_id,
+            await self._send(
                 backend,
-                "santo_screen_drag",
-                {"x": x, "y": y, "to_x": to_x, "to_y": to_y},
-                lambda: backend.drag(path, duration),
+                app,
+                functools.partial(backend.drag, path, duration, check),
                 # The ends first: they are what the refusal should name.
                 [path[0], path[-1], *path[1:-1]],
+                strict=True,
+                record=(agent_id, record),
             )
-        except _ForeignPointError as error:
+        except _Refused as error:
             prefix = "arrasto recusado: ele precisa ficar inteiro no app aprovado; "
             raise _Refused(f"{prefix}{error}", f"{prefix}{error.why}") from error
         return f"Dragged from ({x}, {y}) to ({to_x}, {to_y})."
+
+    async def _verify(self, backend: InputBackend, app: AppInfo, point: tuple[int, int]) -> None:
+        self._require_front(backend, app)
+        self._require_owner(backend, app, point, strict=True)
 
     def refused(self, agent_id: str, tool: str, why: str) -> None:
         self._audit.record(

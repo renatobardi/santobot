@@ -812,3 +812,16 @@ def test_every_file_an_entry_runs_is_reported(tmp_path: Path) -> None:
     assert applications(tmp_path)[0].resolve_app("y").files[1:] == (
         os.path.join("/usr/bin", "why"),
     )
+
+
+def test_drag_stops_where_the_check_refuses() -> None:
+    posted: list[tuple[int, int]] = []
+
+    def check(point: tuple[int, int]) -> None:
+        posted.append(point)
+        if point == (3, 3):
+            raise LookupError(point)
+
+    with pytest.raises(LookupError):
+        make()[0].drag([(1, 1), (2, 2), (3, 3)], 0.0, check)
+    assert (3, 3) in posted
