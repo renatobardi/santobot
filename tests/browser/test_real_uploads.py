@@ -13,6 +13,7 @@ import pytest
 
 from browser.test_batch import App, step
 from browser.web import REAL, Web
+from santobot.browser.driver import BrowserSession
 from santobot.tools import ToolResult
 
 pytestmark = REAL
@@ -312,3 +313,18 @@ async def test_a_page_that_has_the_file_is_never_said_not_to(
     async with asyncio.timeout(40):  # the request may leave only once the page runs again
         while not any("/got?report.txt" in hit for hit in web.hits):  # noqa: ASYNC110
             await asyncio.sleep(0.1)
+
+
+async def test_a_chooser_no_tool_asked_for_is_not_shown(web: Web, real: BrowserSession) -> None:
+    web.pages["/"] = (
+        '<input type=file id=f><button id=b onclick="setTimeout(()=>f.click(),2000)">c</button>'
+    )
+    await real.goto(web.ok())
+    heard: list[dict[str, Any]] = []
+    await real.click("#b")
+    tab = real._selected
+    assert tab is not None
+    tab.cdp.on("Page.fileChooserOpened", heard.append)
+    await asyncio.sleep(3)
+    assert heard  # intercepted, so no native one was shown
+    assert tab.chooser is None

@@ -23,7 +23,7 @@ import itertools
 import json
 import re
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
@@ -968,10 +968,7 @@ class BrowserSession:
                     raise BrowserError(WAITS)
             loading = False
             if act is not None:
-                # Not while leaving: a dialog may be what is answered, and until it is, the
-                # page takes no command.
-                async with contextlib.nullcontext() if leaving else self._choosing():
-                    await act(page)
+                await act(page)
                 loading = not await self._loaded(page)
                 await page.wait_for_timeout(self.settle_ms)  # a script may navigate again
                 loading = loading or not await self._loaded(page)
@@ -998,23 +995,6 @@ class BrowserSession:
         except TimeoutError as error:
             raise BrowserError("the page did not answer in time") from error
         return PageSnapshot(redact_url(page.url), title, text)
-
-    @contextlib.asynccontextmanager
-    async def _choosing(self) -> AsyncIterator[None]:
-        """While a tool acts, a file chooser is told to the agent instead of shown. Between
-        actions it is the person's, who may be choosing a file too.
-        """
-        tab = self._selected
-        assert tab is not None
-        await _bounded(tab.cdp.send("Page.setInterceptFileChooserDialog", {"enabled": True}))
-        try:
-            yield
-        finally:
-            # Not awaited: a page with a dialog open answers only after the dialog is.
-            off = tab.cdp.send("Page.setInterceptFileChooserDialog", {"enabled": False})
-            asyncio.ensure_future(off).add_done_callback(
-                lambda ended: ended.cancelled() or ended.exception()
-            )
 
     async def _loaded(self, page: Any) -> bool:
         """Wait for the load event, but not for ever."""
@@ -1609,7 +1589,8 @@ class BrowserSession:
                 tab.chooser = None
 
         def on_chooser(event: Any) -> None:
-            if "backendNodeId" in event:  # not one opened by a script alone
+            # One that no tool asked for is only cancelled: it is not shown while intercepted.
+            if tab.acting and "backendNodeId" in event:
                 tab.chooser = event["frameId"], event["backendNodeId"]
                 self._tell(f"tab {tab.id}: {_CHOOSER}")
 
@@ -1626,6 +1607,8 @@ class BrowserSession:
         cdp.on("Page.javascriptDialogClosed", dialogs.closed)
         page.on("dialog", lambda dialog: None)  # or Playwright dismisses each one by itself
         await cdp.send("Page.enable")
+        # Always: a page may ask for one by a timer, long after the action that let it.
+        await cdp.send("Page.setInterceptFileChooserDialog", {"enabled": True})
         cdp.on("Fetch.requestPaused", on_paused)
         document = {"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}
         await cdp.send("Fetch.enable", {"patterns": [document]})
