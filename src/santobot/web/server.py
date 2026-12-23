@@ -84,6 +84,7 @@ async def serve(
             provider_factory=provider_factory,
         )
         try:
+            credential.discard(home)  # a crash leaves it, and this run may not write another
             keys = Keys()
             for secret in (keys.launch, keys.session, keys.csrf, keys.cli):
                 core.audit.add_secret(secret)

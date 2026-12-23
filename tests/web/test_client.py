@@ -517,6 +517,88 @@ async def test_the_token_follows_only_on_the_connection_that_proved_itself(
     assert [sent for _, _, sent in seen] == [None]
 
 
+def proof(nonce: str) -> bytes:
+    return hmac.new(CLI.encode(), nonce.encode(), "sha256").hexdigest().encode()
+
+
+@contextlib.contextmanager
+def trickler(home: Path, head: bytes) -> Iterator[None]:
+    """Sends ``head`` at once and then a byte now and then, so that no single read times out."""
+    listening = socket.create_server(("127.0.0.1", 0))
+    stop_ = threading.Event()
+
+    def answer() -> None:
+        with contextlib.suppress(OSError), listening.accept()[0] as peer:
+            peer.recv(4096)
+            peer.sendall(head)
+            for _ in range(100):
+                if stop_.wait(0.05):
+                    break
+                peer.sendall(b"a")
+
+    thread = threading.Thread(target=answer)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{listening.getsockname()[1]}"
+        credential.write(home, url=url, token=CLI)
+        yield
+    finally:
+        stop_.set()
+        listening.close()
+        thread.join()
+
+
+@pytest.mark.parametrize(
+    "head",
+    [b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n", b"HTTP/1.1 200 OK\r\nX-Slow: "],
+)
+async def test_a_slow_answer_does_not_hold_the_script(
+    tmp_path: Path, santobot: Run, monkeypatch: pytest.MonkeyPatch, head: bytes
+) -> None:
+    monkeypatch.setenv("SANTOBOT_HOME", str(tmp_path))
+    monkeypatch.setattr(client, "_TIMEOUT_S", 0.3)
+    with trickler(tmp_path, head):
+        async with asyncio.timeout(2):
+            code, _, err = await santobot("agents")
+    assert code == 2 and "santobot serve --scripts" in err
+
+
+async def test_an_endless_answer_is_not_read(
+    tmp_path: Path, santobot: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Even from whoever proved it holds the token."""
+    body = b'{"agents": []' + b" " * 2000 + b"}"
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            nonce = self.path.partition("nonce=")[2]
+            sent = proof(nonce) if nonce else body
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(sent)))
+            self.end_headers()
+            self.wfile.write(sent)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    monkeypatch.setenv("SANTOBOT_HOME", str(tmp_path))
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}"
+            credential.write(tmp_path, url=url, token=CLI)
+            assert (await santobot("agents"))[0] == 0
+            monkeypatch.setattr(client, "_MAX_ANSWER", 1000, raising=False)
+            code, out, err = await santobot("agents")
+        finally:
+            server.shutdown()
+            thread.join()
+    assert (code, out) == (2, "") and "parou de responder" in err
+
+
 async def test_the_real_server_and_no_proxy(
     tmp_path: Path, santobot: Run, monkeypatch: pytest.MonkeyPatch
 ) -> None:

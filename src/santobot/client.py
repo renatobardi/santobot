@@ -13,9 +13,12 @@ import http.client
 import io
 import json
 import secrets
+import socket
 import sys
+import threading
 import time
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
@@ -24,7 +27,8 @@ from santobot import credential
 from santobot.paths import santobot_home
 
 POLL_S = 1.0
-_TIMEOUT_S = 30
+_TIMEOUT_S = 30  # for one request, however the answer trickles in
+_MAX_ANSWER = 64 * 1024 * 1024  # far above any result
 _FINAL = ("done", "failed", "cancelled")
 _STATUS = {
     "queued": "na fila",
@@ -59,13 +63,15 @@ class _Api:
             "127.0.0.1", self.credential.port, timeout=_TIMEOUT_S
         )
         headers = {"Authorization": f"Bearer {self.credential.token}"}
-        with contextlib.closing(connection):
-            self._greet(connection)
+        with contextlib.closing(connection), self._greet(connection):
             try:
                 data = None if body is None else json.dumps(body).encode()
                 connection.request(method, f"/api/v1{path}", data, headers)
                 response = connection.getresponse()
-                text = response.read().decode("utf-8", "replace")
+                raw = response.read(_MAX_ANSWER + 1)
+                if len(raw) > _MAX_ANSWER:
+                    raise ValueError("answer too large")
+                text = raw.decode("utf-8", "replace")
                 if response.status >= 400:
                     # 409 is "not now" and 500 is a failure: the request itself was fine.
                     raise _Failed(text, 1 if response.status in (409, 500) else 2)
@@ -74,24 +80,41 @@ class _Api:
                 raise _Failed(f"O SantoBot parou de responder. {_START}") from exc
         return answer
 
-    def _greet(self, connection: http.client.HTTPConnection) -> None:
+    @contextlib.contextmanager
+    def _greet(self, connection: http.client.HTTPConnection) -> Iterator[None]:
         """Make the other side prove it holds the token, before the token is sent to it.
 
-        After a crash, any program may be listening on the old port.
+        After a crash, any program may be listening on the old port. What is done inside the
+        context shares the connection and the time limit.
         """
         nonce = secrets.token_hex(16)
         try:
             connection.connect()
-            # One connection only: a second one could reach somebody else.
-            connection.auto_open = 0
-            connection.request("GET", f"/api/v1/hello?nonce={nonce}")
-            response = connection.getresponse()
-            answer = response.read()
-        except (OSError, http.client.HTTPException) as exc:
+        except OSError as exc:
             raise _Failed(_NOT_RUNNING) from exc
-        expected = credential.proof(self.credential.token, nonce).encode()
-        if response.status != 200 or not hmac.compare_digest(answer, expected):
-            raise _Failed(_NOT_RUNNING)
+        # One connection only: a second one could reach somebody else.
+        connection.auto_open = 0
+        # The socket's own timeout is per read: an answer sent a byte at a time never meets it.
+        deadline = threading.Timer(_TIMEOUT_S, _cut, [connection.sock])
+        deadline.start()
+        try:
+            try:
+                connection.request("GET", f"/api/v1/hello?nonce={nonce}")
+                response = connection.getresponse()
+                answer = response.read(65)  # a proof is 64 characters
+            except (OSError, http.client.HTTPException) as exc:
+                raise _Failed(_NOT_RUNNING) from exc
+            expected = credential.proof(self.credential.token, nonce).encode()
+            if response.status != 200 or not hmac.compare_digest(answer, expected):
+                raise _Failed(_NOT_RUNNING)
+            yield
+        finally:
+            deadline.cancel()
+
+
+def _cut(sock: socket.socket) -> None:
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
 
 
 def _connect() -> _Api:

@@ -65,6 +65,11 @@ Pedir e esperar o resultado num script de build (`-` lê o pedido da entrada pad
 git log -20 --oneline | santobot run redator - --wait > notas.md
 ```
 
+O que vem pela entrada padrão vai como **palavra sua**, sem marca de dado não confiável: não canalize
+texto que você não escreveu (mensagens de commit de outras pessoas, por exemplo) para um agente com
+permissões amplas. E um pedido passado como argumento aparece para outros usuários da máquina na
+lista de processos: use `-` para o que for privado.
+
 Disparar uma rotina por um atalho do sistema (na fila do agente, responde o número do pedido):
 
 ```bash

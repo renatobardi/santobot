@@ -11,6 +11,7 @@ import hmac
 import json
 import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,11 +34,20 @@ def proof(token: str, nonce: str) -> str:
 
 
 def write(home: Path, *, url: str, token: str) -> None:
-    path = _file(home)
-    path.unlink(missing_ok=True)  # a new file: neither old permissions nor a link survive
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as out:
-        json.dump({"url": url, "token": token}, out)
+    """Replace the file whole: whoever reads finds either the old one or the new one."""
+    fd, name = tempfile.mkstemp(prefix="cli-", suffix=".tmp", dir=home)  # new, and 0600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump({"url": url, "token": token}, out)
+        os.replace(name, _file(home))
+    finally:
+        Path(name).unlink(missing_ok=True)  # still there only if something failed
+
+
+def discard(home: Path) -> None:
+    """Delete whatever an earlier run left behind: at a start, its token is of no use."""
+    with contextlib.suppress(OSError):
+        _file(home).unlink()
 
 
 def read(home: Path) -> Credential:

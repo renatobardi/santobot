@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from fakes.fake_provider import FakeDevin, FakeProvider
+from santobot import credential as credential_module
 from santobot.web import quiet, server
 from santobot.web.auth import Keys
 from web import CLI, LAUNCH, SESSION, Reply, Site, eventually, fetch, running_site
@@ -394,6 +395,34 @@ async def test_stopping_an_older_serve_leaves_the_newer_credential(tmp_path: Pat
     assert credential(home)["url"] == f"http://127.0.0.1:{running.port}"
     await stop(newer)
     assert not (home / "cli.json").exists()
+
+
+@pytest.mark.parametrize("scripts", [False, True])
+async def test_serve_removes_what_a_crash_left_behind(tmp_path: Path, scripts: bool) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    credential_module.write(home, url="http://127.0.0.1:1", token="of-a-crashed-run")
+    task, running = await start(home, provider_factory=FakeDevin().factory, scripts=scripts)
+    if scripts:
+        assert credential(home)["url"] == f"http://127.0.0.1:{running.port}"
+    else:
+        assert not (home / "cli.json").exists()
+    await stop(task)
+
+
+def test_the_credential_is_replaced_whole_or_not_at_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credential_module.write(tmp_path, url="http://127.0.0.1:1", token="old")
+
+    def fail(*args: object, **options: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(json, "dump", fail)
+    with pytest.raises(OSError, match="disk full"):
+        credential_module.write(tmp_path, url="http://127.0.0.1:2", token="new")
+    assert credential(tmp_path)["token"] == "old"
+    assert [path.name for path in tmp_path.iterdir()] == ["cli.json"]
 
 
 async def test_a_missing_credential_does_not_block_the_stop(tmp_path: Path) -> None:
