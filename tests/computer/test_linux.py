@@ -1589,3 +1589,7 @@ def test_without_libxext_no_shape_can_be_confirmed(tmp_path: Path) -> None:
     server.x11.results["XGetWindowAttributes"] = attributes
     [window] = linux.X11Native(env=X11_ENV, load=load).stacked()
     assert window.see_through  # hidden only over another application: captures still work
+
+
+def test_the_foot_client_and_java_are_always_asked_about() -> None:
+    assert {"footclient", "java"} <= linux.LinuxBackend.always_ask

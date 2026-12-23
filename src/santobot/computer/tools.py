@@ -64,7 +64,8 @@ _MAX_TEXT = 2000
 # Characters typed between two looks at which application is in front: at most about 1.3 s,
 # on the slowest path there is (Linux, characters the keyboard layout lacks).
 _TYPE_PIECE = 32
-_VERSION = re.compile(r"[0-9.]+(?=(\.exe)?$)")
+# What a distribution or a release channel puts after a program's name.
+_VERSION = re.compile(r"(?:[0-9.-]|-preview|-beta|-insiders)+(?=(\.exe)?$)")
 _LOOKUP_THREADS = 4
 _LOOKUP_TIMEOUT_S = 3.0
 _PREVIEW = 200
@@ -130,9 +131,12 @@ def _app_action(app: AppInfo, kind: RuleKind = RuleKind.APP) -> Action:
 
 def _sensitive(backend: InputBackend, app: AppInfo) -> bool:
     """Whether the application is on the backend's list of those that run commands."""
-    names = {name.casefold() for name in app.names}
-    names |= {_VERSION.sub("", name) for name in names}  # python3.12, python3.exe
-    return bool(names & backend.always_ask)
+
+    def base(name: str) -> str:  # python3.12, bash-5.2, pwsh-preview.exe
+        return _VERSION.sub("", name.casefold())
+
+    listed = {base(name) for name in backend.always_ask}
+    return any(base(name) in listed for name in app.names)
 
 
 class _Refused(ToolError):

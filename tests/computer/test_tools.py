@@ -1597,3 +1597,27 @@ async def test_what_the_backend_refuses_outright_is_not_asked_about(rig: Rig) ->
         await rig.call("santo_app_open", {"app": "com.apple.Notes"})
     assert rig.gate.calls == []
     assert rig.audit.events[-1][2]["reason"] == "o SantoBot só abre apps instalados no sistema"
+
+
+@pytest.mark.parametrize(
+    ("name", "listed"),
+    [
+        ("bash-5.2", True),
+        ("kwalletmanager6", True),  # the list has the 5
+        ("pwsh-preview.exe", True),
+        ("code-tool-insiders", False),
+        ("pwsh-7.5-beta.exe", True),
+        ("BASH-5.2", True),
+        ("bashful", False),
+        ("1password", True),
+        ("preview", False),
+    ],
+)
+async def test_versions_and_channels_do_not_leave_the_list(
+    rig: Rig, name: str, listed: bool
+) -> None:
+    rig.backend.always_ask = frozenset({"bash", "kwalletmanager5", "pwsh.exe", "1password"})
+    rig.backend.app = AppInfo(name, None)
+    rig.backend.owner = name
+    await rig.call("santo_screen_type", {"text": "oi"})
+    assert rig.gate.asked_always == [listed]

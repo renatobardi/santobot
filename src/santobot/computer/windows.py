@@ -195,6 +195,8 @@ _ALWAYS_ASK = frozenset(
         "python.exe",
         "pythonw.exe",
         "node.exe",
+        "java.exe",
+        "javaw.exe",
         "ftp.exe",
         "mstsc.exe",
         "putty.exe",

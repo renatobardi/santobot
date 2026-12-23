@@ -691,3 +691,7 @@ def test_a_rewrite_with_the_same_size_and_times_is_seen(
     assert before == native.identity(str(program))
     program.write_bytes(b"evil")
     assert native.identity(str(program)) != before
+
+
+def test_java_is_always_asked_about() -> None:
+    assert {"java.exe", "javaw.exe"} <= windows.WindowsBackend.always_ask

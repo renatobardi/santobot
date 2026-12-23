@@ -637,6 +637,8 @@ _ALWAYS_ASK = frozenset(
         "lxterminal",
         "mate-terminal",
         "foot",
+        "footclient",
+        "java",
         "guake",
         "yakuake",
         "ksh",
