@@ -26,6 +26,7 @@ from santobot.permissions.modes import PermissionMode
 from santobot.permissions.policy import OrgPolicy
 from santobot.permissions.rules import Action, RuleKind, parse_rule
 from santobot.routines import MAX_FOLLOWUPS_PER_ROOT, Routine
+from santobot.schedule import ScheduleError
 from santobot.taskqueue import Task
 from santobot.timeutil import local_tz, to_iso, utcnow
 from santobot.tools import ToolError, ToolRegistry
@@ -537,6 +538,13 @@ async def test_a_follow_up_that_fails_to_fire_is_not_tried_again(box: Box) -> No
     assert box.enqueued == []
     assert box.followups() == []
     assert len(box.audit.list(kind="routine.failed")) == 1
+
+
+async def test_no_routine_can_wait_for_a_follow_up(box: Box) -> None:
+    await box.create()
+    [followup] = box.followups()
+    with pytest.raises(ScheduleError, match="outra rotina deste agente"):
+        box.routine("after", str(followup.id), name="depois", event_filter="any")
 
 
 # --- through the whole app ---------------------------------------------------------------------

@@ -1107,3 +1107,13 @@ async def test_the_proactivity_switch(site: Site) -> None:
     bad = await site.post("/agents/ana/proactivity", {"proactive": "talvez"}, hx=True)
     assert bad.status == 422
     assert (await site.post("/agents/nope/proactivity", {"proactive": "off"})).status == 404
+
+
+async def test_a_follow_up_is_not_offered_as_a_source(site: Site) -> None:
+    site.core.create_agent("Ana")
+    own = followup(site)
+    page = (await site.get("/routines")).text
+    sources = page.split('name="after_routine_id"')[1].split("</select>")[0]
+    assert f'value="{own}"' not in sources
+    reply = await site.post("/routines", event_form("after", after_routine_id=str(own)), hx=True)
+    assert reply.status == 422 and "outra rotina deste agente" in reply.text

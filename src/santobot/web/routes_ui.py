@@ -669,7 +669,11 @@ def _routines_context(core: Core, **extra: Any) -> dict[str, Any]:
         # Keyed by text, which is how a routine stores what it follows or listens to.
         "routine_names": {str(r.id): r.name for r in routines},
         "sources": {"": "Qualquer outra rotina do agente"}
-        | {str(r.id): f"{r.name} · {names.get(r.agent_id, r.agent_id)}" for r in routines},
+        | {
+            str(r.id): f"{r.name} · {names.get(r.agent_id, r.agent_id)}"
+            for r in routines
+            if r.origin is None
+        },
         "channels": {str(c.id): c.name for c in core.messaging.channels()},
         "hook": None,  # the address and token of a webhook routine, right after it is created
         "form": {

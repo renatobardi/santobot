@@ -436,7 +436,10 @@ class RoutineStore:
         if result not in ("done", "failed", "any"):
             raise ScheduleError(f"Filtro de resultado desconhecido: {result[:40]!r}.")
         # Empty: any other routine of the agent. A new routine cannot name itself: no id yet.
-        if source and not any(str(r.id) == source for r in self.list(agent_id)):
+        # A follow-up is removed once spent: whatever waited for it would wait for ever.
+        if source and not any(
+            str(r.id) == source and r.origin is None for r in self.list(agent_id)
+        ):
             raise ScheduleError("Escolha outra rotina deste agente para disparar depois dela.")
 
     def _check_channel(self, agent_id: str, channel: str, contains: str) -> None:
