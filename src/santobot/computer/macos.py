@@ -9,7 +9,7 @@ import os
 import posixpath
 import re
 from collections.abc import Callable, Iterator, Sequence
-from typing import Any
+from typing import Any, cast
 
 from santobot.computer.backend import (
     MISSING_EXTRA,
@@ -19,6 +19,7 @@ from santobot.computer.backend import (
     Resolved,
     ScreenWindow,
     WindowInfo,
+    file_identity,
     launch_environment,
     matches_shortcut,
     perform_drag,
@@ -178,6 +179,17 @@ class PyObjCNative:
             return ()
         urls = (apps[0].bundleURL(), apps[0].executableURL())
         return tuple(str(u.lastPathComponent()).removesuffix(".app") for u in urls if u is not None)
+
+    def executable_of(self, url: Any) -> str | None:
+        bundle = self._appkit.NSBundle.bundleWithURL_(url)
+        executable = None if bundle is None else bundle.executableURL()
+        return None if executable is None else str(executable.path())
+
+    def identity(self, path: str) -> tuple[int, ...]:
+        return file_identity(path)
+
+    def writable(self, path: str) -> bool:
+        return os.access(path, os.W_OK)
 
     def real_path(self, path: str) -> str:
         return os.path.realpath(path)
@@ -373,17 +385,38 @@ class MacBackend:
         return self._installed(self._native.running, identifier, "está aberto")
 
     def launch_app(self, resolved: Resolved) -> None:
-        self._start(resolved.handle)
-
-    def _start(self, url: Any) -> None:
-        self._native.launch(url, launch_environment(os.environ, LAUNCH_ENVIRONMENT))
+        self._open_approved(resolved)
 
     def focus_app(self, resolved: Resolved) -> None:
         # Opening the bundle of one that has quit would start it: focusing never does.
         app = resolved.app
         if self._native.running(app.target) is None:
             raise ComputerUnavailable(f"O app {app.name} não está mais aberto.")
-        self._start(resolved.handle)
+        self._open_approved(resolved)
+
+    def _open_approved(self, resolved: Resolved) -> None:
+        url, approved = cast("tuple[Any, object]", resolved.handle)
+        try:
+            unchanged = self._bundle(url)[1] == approved
+        except (OSError, ValueError):
+            unchanged = False
+        if not unchanged:
+            raise ComputerUnavailable(f"O app {resolved.app.name} mudou depois da aprovação.")
+        self._native.launch(url, launch_environment(os.environ, LAUNCH_ENVIRONMENT))
+
+    def _bundle(self, url: Any) -> tuple[tuple[str, str], object]:
+        """(real paths of the bundle and its executable, their identity).
+
+        The code signature is not part of it: reading it takes the Security framework, which the
+        bindings in use do not include.
+        """
+        real = self._native.real_path(self._native.path_of(url))
+        executable = self._native.executable_of(url)
+        if executable is None:
+            raise ValueError("o pacote do app não tem executável")
+        files = (real, self._native.real_path(executable))
+        identity = tuple((file, self._native.identity(file)) for file in files)
+        return files, identity
 
     def _installed(
         self, find: Callable[[str], tuple[str, str, Any] | None], identifier: str, state: str
@@ -395,13 +428,16 @@ class MacBackend:
             raise ValueError(f"app não {state}: {identifier}")
         name, bundle_id, url = found
         path = self._native.path_of(url)
-        real = self._native.real_path(path)
+        files, identity = self._bundle(url)
+        reasons = [self._location(path, files[0])]
+        if any(self._native.writable(file) for file in files):
+            reasons.append("Sua conta pode alterar este app sem senha: confira o caminho.")
         return Resolved(
             self._app(name, bundle_id),
             path=path,
-            handle=url,
-            ask_reason=self._location(path, real),
-            files=(real,),
+            handle=(url, identity),
+            ask_reason=" ".join(filter(None, reasons)) or None,
+            files=files,
         )
 
     def _location(self, path: str, real: str) -> str | None:

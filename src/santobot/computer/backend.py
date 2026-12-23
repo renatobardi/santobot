@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 import sys
 import time
 import unicodedata
@@ -242,6 +244,18 @@ def launch_environment(env: Mapping[str, str], names: Collection[str]) -> dict[s
         for key, value in env.items()
         if key.casefold() in exact or key.casefold().startswith(prefixes)
     }
+
+
+def file_identity(path: str) -> tuple[int, ...]:
+    """What tells whether ``path`` is still what it was when somebody approved it.
+
+    A folder is its device and inode. A file adds size and times, since it can be rewritten in
+    place; the change time cannot be set back without administrator rights.
+    """
+    status = os.stat(path)
+    if stat.S_ISDIR(status.st_mode):
+        return status.st_dev, status.st_ino
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
 
 
 def validate_direction(direction: str) -> None:

@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from santobot.computer import macos
-from santobot.computer.backend import AppInfo, ComputerUnavailable, ScreenWindow, WindowInfo
+from santobot.computer.backend import (
+    AppInfo,
+    ComputerUnavailable,
+    ScreenWindow,
+    WindowInfo,
+    file_identity,
+)
 
 SHIFT, CTRL, ALT, CMD = 0x20000, 0x40000, 0x80000, 0x100000
 
@@ -27,6 +34,10 @@ class FakeNative:
         self.launched: list[str] = []
         self.environments: list[dict[str, str]] = []
         self.links: dict[str, str] = {}  # symbolic links
+        self.inodes: dict[str, int] = {}
+        self.writable_paths: set[str] = set()
+        self.without_executable: set[str] = set()
+        self.gone: set[str] = set()
         self.files: dict[str, tuple[str, ...]] = {}
         self.frame: tuple[int, int, int, int] = (0, 25, 1470, 861)  # menu bar and Dock out
 
@@ -44,6 +55,18 @@ class FakeNative:
 
     def path_of(self, url: str) -> str:
         return url.removeprefix("file://")
+
+    def executable_of(self, url: str) -> str | None:
+        path = url.removeprefix("file://")
+        return None if path in self.without_executable else f"{path}/Contents/MacOS/bin"
+
+    def identity(self, path: str) -> tuple[int, ...]:
+        if path in self.gone:
+            raise FileNotFoundError(path)
+        return (1, self.inodes.get(path, len(path)))
+
+    def writable(self, path: str) -> bool:
+        return path in self.writable_paths
 
     def real_path(self, path: str) -> str:
         return self.links.get(path, path)
@@ -609,7 +632,8 @@ def installed_at(path: str, link: str | None = None) -> tuple[macos.MacBackend, 
 def test_apps_of_the_standard_folders(path: str) -> None:
     backend, _ = installed_at(path)
     resolved = backend.resolve_app("com.example.tool")
-    assert resolved.ask_reason is None and resolved.files == (path,)
+    assert resolved.ask_reason is None
+    assert resolved.files == (path, f"{path}/Contents/MacOS/bin")
 
 
 def test_safari_lives_in_a_sealed_system_volume() -> None:
@@ -707,3 +731,68 @@ def test_a_window_the_system_gives_no_bounds_for() -> None:
     backend, native = make()
     native.window_list = [{**window(1, (0, 0, 0, 0)), "placed": False}]
     assert backend.screen_windows() == [ScreenWindow("app", None)]
+
+
+# --- the bundle that was approved is the one that is opened ---------------------------------------
+
+BUNDLE = "/Applications/Tool.app"
+BINARY = f"{BUNDLE}/Contents/MacOS/bin"
+
+
+@pytest.mark.parametrize("swap", ["bundle", "executable", "link", "gone"])
+@pytest.mark.parametrize("action", ["launch_app", "focus_app"])
+def test_a_bundle_swapped_after_approval_is_not_opened(swap: str, action: str) -> None:
+    backend, native = installed_at(BUNDLE)
+    find = backend.resolve_app if action == "launch_app" else backend.running_app
+    resolved = find("com.example.tool")
+    if swap == "bundle":
+        native.inodes[BUNDLE] = 999
+    elif swap == "executable":
+        native.inodes[BINARY] = 999
+    elif swap == "link":
+        native.links = {BUNDLE: "/Applications/Other.app"}
+    else:
+        native.gone = {BINARY}
+    with pytest.raises(ComputerUnavailable, match="mudou"):
+        getattr(backend, action)(resolved)
+    assert native.launched == []
+
+
+@pytest.mark.parametrize("path", [BUNDLE, BINARY])
+def test_a_bundle_this_user_can_change_is_always_asked(path: str) -> None:
+    """/Applications is writable by administrators, without a password."""
+    backend, native = installed_at(BUNDLE)
+    native.writable_paths = {path}
+    for find in (backend.resolve_app, backend.running_app):
+        resolved = find("com.example.tool")
+        assert resolved.ask_reason is not None and "alterar" in resolved.ask_reason
+        assert resolved.path == BUNDLE
+
+
+def test_a_bundle_without_an_executable_is_not_opened() -> None:
+    backend, native = installed_at(BUNDLE)
+    native.without_executable = {BUNDLE}
+    with pytest.raises(ValueError, match="executável"):
+        backend.resolve_app("com.example.tool")
+
+
+def test_identity_of_files_and_folders(tmp_path: Path) -> None:
+    binary = tmp_path / "bin"
+    binary.write_bytes(b"one")
+    folder, file = file_identity(str(tmp_path)), file_identity(str(binary))
+    assert folder == file_identity(str(tmp_path))  # a folder is the same whatever it holds
+    binary.write_bytes(b"other")  # rewritten in place: same inode
+    assert file_identity(str(binary)) != file
+    native = object.__new__(macos.PyObjCNative)
+    assert native.identity(str(binary)) == file_identity(str(binary))
+    assert native.writable(str(binary))
+
+
+def test_native_executable_of_a_bundle() -> None:
+    """Over fake system modules."""
+    executable = SimpleNamespace(path=lambda: "/A.app/Contents/MacOS/a")
+    bundles = {"with": SimpleNamespace(executableURL=lambda: executable)}
+    native = object.__new__(macos.PyObjCNative)
+    native._appkit = SimpleNamespace(NSBundle=SimpleNamespace(bundleWithURL_=bundles.get))
+    assert native.executable_of("with") == "/A.app/Contents/MacOS/a"
+    assert native.executable_of("without") is None
