@@ -382,6 +382,21 @@ async def test_nothing_is_approved_without_an_explicit_selection(site: Site, for
     asking.cancel()
 
 
+async def test_an_upload_shows_each_file_where_the_person_decides(site: Site) -> None:
+    site.core.create_agent("Ana")
+    files = [{"path": "/w/report\u202e.pdf", "bytes": 9, "host": "a.example"}]
+    asking = asyncio.create_task(
+        site.core.approvals.request(
+            "ana", origin="tool", rule="r", title="Enviar", detail={"files": files}
+        )
+    )
+    await eventually(lambda: bool(site.core.approvals.pending()))
+    page = (await site.get("/approvals")).text
+    shown = page.partition("<details")[0]  # not folded away
+    assert "/w/report\\u202e.pdf" in shown and "9 bytes" in shown and "a.example" in shown
+    asking.cancel()
+
+
 async def test_deciding_what_is_no_longer_pending_says_so(site: Site) -> None:
     reply = await site.post("/approvals/decide", {"decision": "approve", "ids": [77]}, hx=True)
     assert reply.status == 200
