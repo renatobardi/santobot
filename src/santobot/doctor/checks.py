@@ -8,8 +8,11 @@ import subprocess
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 
+from santobot.computer import capture, linux
+from santobot.computer.backend import MISSING_EXTRA, ComputerUnavailable, load_backend
 from santobot.doctor import environment
 from santobot.doctor.report import CheckResult, Status
 from santobot.permissions.modes import sandbox_available
@@ -215,3 +218,36 @@ async def mdm(ctx: Context) -> Outcome:
         f"máquina gerenciada (MDM): modos e regras podem estar travados — confira os modos "
         f"oferecidos acima ({found.evidence})",
     )
+
+
+async def screen_control(ctx: Context) -> Outcome:
+    """Which backend the ``santo_screen_*`` tools would use. Only queries: nothing is sent."""
+    try:
+        if ctx.platform == "darwin":
+            return _macos_screen_control()
+        if ctx.platform == "win32":
+            load_backend("win32")
+            detail = "backend Windows (pywinauto + Win32); o Windows não pede permissão"
+        elif ctx.platform == "linux":
+            linux.X11Native(env=ctx.env)  # the session, the libraries and XTEST
+            detail = "backend X11: sessão X11, libX11, libXtst e XTEST encontrados"
+        else:
+            return Status.SKIP, "Controle de tela não existe neste sistema."
+    except ComputerUnavailable as error:
+        return Status.WARN, str(error)
+    if find_spec("mss") is None:  # the captures
+        return Status.WARN, f"{detail}\n{MISSING_EXTRA}"
+    return Status.OK, detail
+
+
+def _macos_screen_control() -> Outcome:
+    accessibility = load_backend("darwin").accessibility_granted()
+    recording = capture.screen_access_granted()
+    words = {True: "concedida", False: "NÃO concedida"}
+    detail = (
+        f"backend macOS (Quartz); Acessibilidade: {words[accessibility]}; "
+        f"Gravação de Tela: {words[recording]}"
+    )
+    if accessibility and recording:
+        return Status.OK, detail
+    return Status.WARN, f"{detail}\nConceda em Ajustes do Sistema › Privacidade e Segurança."  # noqa: RUF001

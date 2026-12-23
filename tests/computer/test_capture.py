@@ -85,7 +85,7 @@ def fake_mss(
 ) -> list[dict[str, object]]:
     mss = pytest.importorskip("mss")
     # Never consult the real permission of the machine running the tests.
-    monkeypatch.setattr(capture, "_screen_access_granted", lambda: True)
+    monkeypatch.setattr(capture, "screen_access_granted", lambda: True)
     grabbed: list[dict[str, object]] = []
 
     class Screen:
@@ -138,7 +138,7 @@ def test_without_screen_recording_permission_nothing_is_grabbed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     grabbed = fake_mss(monkeypatch)
-    monkeypatch.setattr(capture, "_screen_access_granted", lambda: False)
+    monkeypatch.setattr(capture, "screen_access_granted", lambda: False)
     with pytest.raises(ComputerUnavailable, match="Gravação de Tela"):
         capture_png()
     assert grabbed == []
@@ -150,4 +150,4 @@ def test_macos_permission_is_only_queried(monkeypatch: pytest.MonkeyPatch, grant
     quartz = SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: granted)
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
     monkeypatch.setattr(sys, "platform", "darwin")
-    assert capture._screen_access_granted() is granted
+    assert capture.screen_access_granted() is granted

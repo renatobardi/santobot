@@ -59,7 +59,7 @@ def capture_png(*, max_width: int = 1280, grab: Grab | None = None) -> bytes:
     return png
 
 
-def _screen_access_granted() -> bool:
+def screen_access_granted() -> bool:
     """Without it macOS silently returns the wallpaper only. Querying does not prompt."""
     if sys.platform != "darwin":
         return True
@@ -73,7 +73,7 @@ def _screen_access_granted() -> bool:
 def _grab_primary() -> tuple[bytes, int, int]:
     import mss
 
-    if not _screen_access_granted():
+    if not screen_access_granted():
         raise ComputerUnavailable(_CAPTURE_FAILED)
     factory = getattr(mss, "MSS", None) or mss.mss  # "mss.mss" is deprecated since 10.2
     try:
