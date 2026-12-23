@@ -69,12 +69,16 @@ _MAX_HELD = 500
 _TESTS_VALUE = re.compile(
     r"\[\s*(?:[-\w*]*\|)?\s*value(?![-\w])"
     r"|(?:@|attribute\s*::)\s*(?:[-\w]+:)?(?:value(?![-\w])|\*|node\s*\()"
-    r"|(?:^|>>)\s*\*?_(?:react|vue)\s*=",
+    r"|_(?:react|vue)",  # these read a component's own properties, however they are named
     re.IGNORECASE,
 )
 _JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})\s?|(.))", re.DOTALL)
 _CSS_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+# The same, but knowing that "/*" inside a string opens nothing.
+_COMMENT_OR_STRING = re.compile(
+    r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|/\*.*?(?:\*/|$)""", re.DOTALL
+)
 
 
 class BrowserUnavailable(Exception):
@@ -161,9 +165,17 @@ def _refuse_value_test(selector: str) -> None:
         code = int(escape[1], 16) if escape[1] else None
         return escape[2] if code is None else chr(min(code, 0x10FFFF))
 
-    plain = _JSON_ESCAPE.sub(lambda escape: chr(int(escape[1], 16)), selector)
-    plain = _CSS_COMMENT.sub("", _CSS_ESCAPE.sub(character, plain))
-    if _TESTS_VALUE.search(plain):
+    def unescaped(text: str) -> str:
+        text = _JSON_ESCAPE.sub(lambda escape: chr(int(escape[1], 16)), text)
+        return _CSS_ESCAPE.sub(character, text)
+
+    # As written, and with comments taken out both ways: a "/*" in a string hides nothing.
+    readings = (
+        unescaped(selector),
+        _CSS_COMMENT.sub("", unescaped(selector)),
+        unescaped(_COMMENT_OR_STRING.sub(lambda found: found[1] or "", selector)),
+    )
+    if any(_TESTS_VALUE.search(reading) for reading in readings):
         raise BrowserError(
             "a selector may not test an element's value: read the field with "
             "santo_browser_snapshot instead"
