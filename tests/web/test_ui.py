@@ -188,6 +188,24 @@ async def test_event_fragment(site: Site) -> None:
         assert '<p class="meta">Ana · ' in html
 
 
+async def test_the_conversation_shows_a_placeholder_for_each_picture(site: Site) -> None:
+    site.core.create_agent("Ana")
+    picture = {"path": "/x/a.png", "sha256": "0" * 64, "bytes": 411_200}
+    picture |= {"width": 1280, "height": 720}
+    record = site.core.audit.record
+    with_one = record(
+        "tool.returned", agent_id="ana", payload={"tool": "santo_x", "images": [picture]}
+    )
+    without = record("tool.returned", agent_id="ana", payload={"tool": "santo_x", "text": "ok"})
+
+    line = "[imagem: 1280×720, 412 kB]"  # noqa: RUF001
+    assert line in (await site.get("/agents/ana")).text
+    fragment = await site.get(f"/agents/ana/events/{with_one.id}/fragment")
+    assert line in fragment.text
+    assert "/x/a.png" not in fragment.text
+    assert (await site.get(f"/agents/ana/events/{without.id}/fragment")).status == 204
+
+
 @pytest.mark.parametrize(
     ("kind", "payload", "summary"),
     [

@@ -5,12 +5,15 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from doctor.support import COMMAND, Runner, completed, context, records, scenario_env
+from santobot.computer import capture, linux, macos, windows
 from santobot.doctor import Status, checks, environment, render, run_doctor
 
 TIMEOUT = subprocess.TimeoutExpired(["devin"], 1)
@@ -256,6 +259,7 @@ async def test_run_doctor_static_end_to_end(tmp_path: Path) -> None:
         "org-policy",
         "sandbox",
         "sandbox-live",
+        "screen-control",
         "install-no-admin",
         "mdm",
     ]
@@ -269,6 +273,7 @@ async def test_run_doctor_static_end_to_end(tmp_path: Path) -> None:
         "org-policy": 4,
         "sandbox": 5,
         "sandbox-live": 5,
+        "screen-control": 65,
         "install-no-admin": 6,
         "mdm": 6,
     }
@@ -311,5 +316,88 @@ async def test_one_broken_check_does_not_hide_the_others(
 
     monkeypatch.setattr(checks, "mdm", boom)
     report = await run_doctor(command=COMMAND, env=doctor_env(tmp_path, {}), home=tmp_path)
-    assert len(report.results) == 11
+    assert len(report.results) == 12
     assert report.results[-1].status is Status.FAIL
+
+
+# --- screen control, over fake backends: no display is opened -----------------------------------
+
+
+class Trusted:
+    def __init__(self, trusted: bool) -> None:
+        self.trusted = trusted
+
+    def is_trusted(self) -> bool:
+        return self.trusted
+
+
+@pytest.mark.parametrize(
+    ("accessibility", "recording", "status"),
+    [(True, True, Status.OK), (False, True, Status.WARN), (True, False, Status.WARN)],
+)
+async def test_screen_control_on_macos(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    accessibility: bool,
+    recording: bool,
+    status: Status,
+) -> None:
+    monkeypatch.setattr(macos, "PyObjCNative", lambda: Trusted(accessibility))
+    monkeypatch.setattr(capture, "screen_access_granted", lambda: recording)
+    got, detail = await checks.screen_control(context(tmp_path, platform="darwin"))
+    assert got is status
+    assert "macOS" in detail
+    words = {True: "concedida", False: "NÃO concedida"}
+    assert f"Acessibilidade: {words[accessibility]}" in detail
+    assert f"Gravação de Tela: {words[recording]}" in detail
+
+
+async def test_screen_control_on_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(windows, "WindowsNative", object)
+    status, detail = await checks.screen_control(context(tmp_path, platform="win32"))
+    assert status is Status.OK
+    assert "Windows" in detail and "pywinauto" in detail
+
+
+async def test_screen_control_on_linux_x11(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
+    threads: list[int] = []
+
+    class Connection:
+        def __init__(self, *, env: Any) -> None:
+            seen.append(env)
+            threads.append(threading.get_ident())
+
+        def close(self) -> None:
+            seen.append("closed")
+
+    monkeypatch.setattr(linux, "X11Native", Connection)
+    ctx = context(tmp_path, platform="linux", env={"DISPLAY": ":7"})
+    status, detail = await checks.screen_control(ctx)
+    assert status is Status.OK
+    assert "X11" in detail and "libX11" in detail and "libXtst" in detail
+    assert seen[0]["DISPLAY"] == ":7"
+    assert seen[1:] == ["closed"]  # one connection per report, and it does not stay open
+    assert threads != [threading.get_ident()]  # a held server grab would freeze the server
+
+
+async def test_screen_control_on_wayland(tmp_path: Path) -> None:
+    ctx = context(tmp_path, platform="linux", env={"XDG_SESSION_TYPE": "wayland"})
+    status, detail = await checks.screen_control(ctx)
+    assert status is Status.WARN
+    assert detail.startswith("Wayland: não suportado")
+
+
+async def test_screen_control_without_the_extra(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(linux, "X11Native", lambda *, env: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(checks, "find_spec", lambda name: None)
+    status, detail = await checks.screen_control(context(tmp_path, platform="linux"))
+    assert status is Status.WARN
+    assert "santobot[computer]" in detail
+
+
+async def test_screen_control_elsewhere(tmp_path: Path) -> None:
+    status, _ = await checks.screen_control(context(tmp_path, platform="freebsd14"))
+    assert status is Status.SKIP

@@ -122,6 +122,8 @@ def _client_commands(commands: argparse._SubParsersAction[argparse.ArgumentParse
     firing.add_argument("routine", metavar="id", type=int, help="número da rotina")
 
     add(commands, "approvals", client.approvals, "lista o que espera aprovação (só leitura)")
+    asking = add(commands, "ask-screen", client.ask_screen, "abre o painel para perguntar da tela")
+    asking.add_argument("agent", metavar="agente", help="id ou nome")
 
 
 def _announce(running: Running) -> None:

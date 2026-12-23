@@ -16,6 +16,7 @@ from fastapi import FastAPI
 
 from fakes.fake_provider import FakeDevin
 from santobot.core import Core, build_core
+from santobot.runtime import ProviderFactory
 from santobot.web.app import create_app
 from santobot.web.auth import Keys
 from santobot.web.server import WebServer
@@ -33,6 +34,7 @@ class Reply:
     status: int
     headers: Message
     text: str
+    content: bytes = b""
 
 
 def fetch(
@@ -48,7 +50,9 @@ def fetch(
     with contextlib.closing(connection):
         connection.request(method, path, body=body, headers=dict(headers or {}))
         response = connection.getresponse()
-        return Reply(response.status, response.headers, response.read().decode())
+        content = response.read()
+        text = content.decode(errors="replace")
+        return Reply(response.status, response.headers, text, content)
 
 
 @dataclass
@@ -100,7 +104,11 @@ class Site:
 
 @contextlib.asynccontextmanager
 async def running_site(
-    home: Path, env: Mapping[str, str] | None = None, *, scripts: bool = True
+    home: Path,
+    env: Mapping[str, str] | None = None,
+    *,
+    scripts: bool = True,
+    factory: ProviderFactory | None = None,  # instead of the in-process scripted Devin
 ) -> AsyncIterator[Site]:
     devin = FakeDevin()
     sock = socket.create_server(("127.0.0.1", 0))
@@ -108,7 +116,7 @@ async def running_site(
     core = build_core(
         home,
         bridge_url=f"http://127.0.0.1:{port}",
-        provider_factory=devin.factory,
+        provider_factory=factory or devin.factory,
         command=("devin-is-not-installed-in-tests",),  # what a print routine would start
         env=env or {},
     )

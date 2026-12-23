@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 from typing import Any
 
 from fastapi import APIRouter, Request
 from starlette.responses import PlainTextResponse, Response
 
+from santobot.computer.capture import png_size
 from santobot.core import Core
 from santobot.redact import redact
-from santobot.tools import JsonDict, ToolError
+from santobot.tools import Image, JsonDict, ToolError, ToolResult
 
 router = APIRouter(prefix="/bridge")
 
@@ -34,20 +37,33 @@ async def call_tool(request: Request, name: str) -> Response:
     core.audit.record(
         "tool.invoked", agent_id=agent_id, payload={"tool": name, "arguments": arguments}
     )
-    text, is_error = await _call(core, agent_id, name, arguments, request.app.state.closing)
-    core.audit.record(
-        "tool.returned",
-        agent_id=agent_id,
-        # Redacted before it is cut: half a secret would no longer be recognised.
-        payload={"tool": name, "is_error": is_error, "text": redact(text)[:_LOGGED_CHARS]},
-    )
-    return _json({"text": text, "is_error": is_error})
+    result, is_error = await _call(core, agent_id, name, arguments, request.app.state.closing)
+    text, images = (result.text, result.images) if isinstance(result, ToolResult) else (result, ())
+    # Redacted before it is cut: half a secret would no longer be recognised.
+    logged = {"tool": name, "is_error": is_error, "text": redact(text)[:_LOGGED_CHARS]}
+    reply: JsonDict = {"text": text, "is_error": is_error}
+    if images:
+        logged["images"] = [_summary(image) for image in images]  # never the bytes
+        reply["images"] = [base64.b64encode(image.png).decode() for image in images]
+    core.audit.record("tool.returned", agent_id=agent_id, payload=logged)
+    return _json(reply)
+
+
+def _summary(image: Image) -> JsonDict:
+    width, height = png_size(image.png)
+    return {
+        "path": image.path,
+        "bytes": len(image.png),
+        "sha256": hashlib.sha256(image.png).hexdigest(),
+        "width": width,
+        "height": height,
+    }
 
 
 async def _call(
     core: Core, agent_id: str, name: str, arguments: JsonDict, closing: asyncio.Event
-) -> tuple[str, bool]:
-    """Text and error flag. A tool may wait hours for the human, but not past the shutdown."""
+) -> tuple[str | ToolResult, bool]:
+    """Result and error flag. A tool may wait hours for the human, but not past the shutdown."""
     call = asyncio.create_task(core.tools.call(agent_id, name, arguments))
     shutdown = asyncio.create_task(closing.wait())
     try:

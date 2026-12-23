@@ -41,6 +41,7 @@ from santobot.providers.acp import AcpProvider
 from santobot.providers.base import McpServerSpec
 from santobot.routines import RoutineStore, Scheduler, make_print_runner
 from santobot.runtime import AgentRuntime, ProviderFactory, RuntimeDeps
+from santobot.screen import ScreenAsks, delete_crops
 from santobot.supervisor import Supervisor
 from santobot.taskqueue import Task, TaskQueue
 from santobot.timeutil import local_tz
@@ -68,6 +69,7 @@ class Core:
     browser: BrowserManager
     computer: ComputerController
     notices: Notices
+    screen: ScreenAsks
     # Read on every call, so an admin's change applies without a restart. Raises
     # ``PolicyError`` for a broken file: callers must fail closed.
     org_policy: Callable[[], OrgPolicy]
@@ -145,15 +147,19 @@ class Core:
         await self.supervisor.remove_agent(agent_id)
         await self.browser.close_agent(agent_id)
         self.computer.forget_agent(agent_id)
+        self.screen.forget_agent(agent_id)
         self.bridge_tokens.revoke(agent_id)
         # Last, with no other await before the row goes: a due routine could start a new run.
         await self.scheduler.cancel_agent(agent_id)
         self.agents.delete(agent_id)
+        delete_crops(self.agents.agent_dir(agent_id))  # pictures of the person's screen
         self.audit.record("agent.deleted", agent_id=agent_id)
 
-    def send(self, agent_id: str, prompt: str, *, source: str = "user") -> Task:
+    def send(
+        self, agent_id: str, prompt: str, *, source: str = "user", image: str | None = None
+    ) -> Task:
         """A request of the person's own; ``source`` says by which door it came."""
-        return self.supervisor.enqueue(agent_id, prompt, source=source)
+        return self.supervisor.enqueue(agent_id, prompt, source=source, image=image)
 
     # --- permissions: every change is validated here and audited ------------------------
 
@@ -338,7 +344,12 @@ def build_core(
     assert panel_port is not None
     browser = BrowserManager(agents=agents, gate=gate, forbidden_ports=(panel_port,))
     register_browser_tools(tools, browser)
-    computer = ComputerController(gate=gate, shots_dir=ensure_private_dir(home / "screenshots"))
+    computer = ComputerController(
+        gate=gate,
+        audit=audit,
+        shots_dir=ensure_private_dir(home / "screenshots"),
+        forbidden=lambda: [home, *(agent.workspace for agent in agents.list())],
+    )
     register_computer_tools(tools, computer)
 
     routines = RoutineStore(db, tz=local_tz(env))
@@ -375,6 +386,7 @@ def build_core(
         browser=browser,
         computer=computer,
         notices=Notices(db, agents, queue),
+        screen=ScreenAsks(),
         org_policy=org_policy,
         effective_mode_of=effective_mode_of,
     )

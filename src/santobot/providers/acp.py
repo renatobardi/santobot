@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import os
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -27,6 +29,7 @@ from santobot.providers.jsonrpc import JsonRpcPeer
 from santobot.providers.proctree import adopt, kill_tree, spawn_kwargs, wait_exit
 
 _LINE_LIMIT = 32 * 1024 * 1024  # file contents travel inside a single line
+_BASE64_PNG = re.compile(r"iVBORw0KGgo[A-Za-z0-9+/=]*")  # every PNG in base64 starts like this
 _REQUEST_TIMEOUT_S = 120.0  # every request but session/prompt
 _EXIT_GRACE_S = 1.0
 _CANCELLED = {"outcome": {"outcome": "cancelled"}}
@@ -71,6 +74,7 @@ class AcpProvider:
         self._peer: JsonRpcPeer | None = None
         self._watcher: asyncio.Task[None] | None = None
         self._can_load = False
+        self._image_prompts = False
         self._session_id: str | None = None
         self._replaying = False
         self._chunks: list[str] = []
@@ -125,7 +129,9 @@ class AcpProvider:
         except BaseException:
             await self.close()
             raise
-        self._can_load = bool(result.get("agentCapabilities", {}).get("loadSession"))
+        capabilities = result.get("agentCapabilities", {})
+        self._can_load = bool(capabilities.get("loadSession"))
+        self._image_prompts = bool(capabilities.get("promptCapabilities", {}).get("image"))
         return ProviderInfo(can_load_session=self._can_load, raw=result)
 
     async def open_session(
@@ -174,15 +180,19 @@ class AcpProvider:
             "session/set_mode", {"sessionId": self._require_session(), "modeId": mode_id}
         )
 
-    async def prompt(self, text: str) -> TurnResult:
+    async def prompt(self, text: str, images: Sequence[bytes] = ()) -> TurnResult:
         session_id = self._require_session()
         if self._busy:
             raise ProviderError("a prompt is already in progress")
         self._busy, self._cancelled, self._chunks = True, False, []
+        # https://agentclientprotocol.com/protocol/content, "Image content".
+        blocks = [{"type": "text", "text": text}] + [
+            {"type": "image", "mimeType": "image/png", "data": base64.b64encode(png).decode()}
+            for png in images
+        ]
         try:
             result = await self._require_peer().request(
-                "session/prompt",
-                {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]},
+                "session/prompt", {"sessionId": session_id, "prompt": blocks}
             )
             return TurnResult(
                 stop_reason=result["stopReason"],
@@ -257,7 +267,8 @@ class AcpProvider:
             available_modes=tuple(m["id"] for m in modes.get("availableModes", [])),
             current_mode=modes.get("currentModeId"),
             model=model,
-            sees_images=sees_images,
+            # Without the capability no picture may be sent, whatever the model takes.
+            sees_images=sees_images if self._image_prompts else False,
         )
 
     async def _on_update(self, params: dict[str, Any]) -> None:
@@ -324,6 +335,8 @@ def _to_event(update: dict[str, Any], replay: bool) -> ProviderEvent:
             for block in content or []
             if block.get("type") == "content" and block["content"].get("type") == "text"
         )
+        # Image blocks are left out above, but an agent may spell a picture out as text.
+        output = _BASE64_PNG.sub("[imagem PNG]", output)
         data = {
             "tool_call_id": update["toolCallId"],
             "status": update.get("status", ""),

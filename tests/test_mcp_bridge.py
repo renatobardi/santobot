@@ -147,6 +147,37 @@ def test_tools_call_forwards_to_core() -> None:
     assert timeout == 3600
 
 
+def test_the_answer_for_a_text_result_is_byte_for_byte_what_it_was() -> None:
+    response = handle(rpc("tools/call", {"name": "santo_echo"}), {"text": "ok", "is_error": False})
+    assert json.dumps(response) == (
+        '{"jsonrpc": "2.0", "id": 1, "result": '
+        '{"content": [{"type": "text", "text": "ok"}], "isError": false}}'
+    )
+
+
+def test_images_are_answered_as_mcp_image_content() -> None:
+    reply = {"text": "saved", "is_error": False, "images": ["iVBORw0KGgoA", "iVBORw0KGgoB"]}
+    response = handle(rpc("tools/call", {"name": "santo_echo"}), reply)
+    assert response["result"] == {
+        "content": [
+            {"type": "text", "text": "saved"},
+            {"type": "image", "data": "iVBORw0KGgoA", "mimeType": "image/png"},
+            {"type": "image", "data": "iVBORw0KGgoB", "mimeType": "image/png"},
+        ],
+        "isError": False,
+    }
+
+
+@pytest.mark.parametrize("images", ["iVBOR", [1], None, {}])
+def test_malformed_images_from_the_core_are_an_error_result(images: Any) -> None:
+    reply = {"text": "saved", "is_error": False, "images": images}
+    response = handle(rpc("tools/call", {"name": "santo_echo"}), reply)
+    assert response["result"] == {
+        "content": [{"type": "text", "text": "santobot core unavailable"}],
+        "isError": True,
+    }
+
+
 def test_tools_call_without_arguments_sends_empty_object() -> None:
     opener = FakeOpener({"text": "ok", "is_error": False})
     Bridge(BASE, TOKEN, opener=opener).handle(rpc("tools/call", {"name": "santo_echo"}))
