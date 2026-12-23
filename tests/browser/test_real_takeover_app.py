@@ -423,3 +423,31 @@ async def test_nothing_that_an_off_scope_page_does_at_the_hand_back_is_kept(
         assert MARKER not in told and "localhost" not in told, told
     since = app.core.audit.list(after_id=before, limit=1000)
     assert "localhost" not in json.dumps([event.payload for event in since])
+
+
+async def test_where_the_browser_is_follows_the_page_while_the_request_waits(
+    app: App, web: site.Web
+) -> None:
+    web.pages["/moves"] = (
+        "<script>setTimeout(() => location.href = 'http://127.0.0.1:1/', 1000)</script>"
+    )
+    web.pages["/"] = "<title>Home</title>"
+    told: list[str] = []
+    publish = app.core.audit.publish_transient
+
+    def noted(kind: str, **options: Any) -> None:
+        told.append(kind)
+        publish(kind, **options)
+
+    app.core.audit.publish_transient = noted  # type: ignore[method-assign]
+    async with Turn(app) as turn:
+        await turn.ok("open", url=web.ok("/moves"))
+        asked = turn.start("request_takeover", reason="login")
+        await settled(lambda: state(app).reason)
+        assert state(app).host == f"127.0.0.1:{web.port}"
+        await settled(lambda: state(app).host != f"127.0.0.1:{web.port}")
+        await settled(lambda: "browser.takeover_note" in told)
+        await app.core.browser.take_over(app.agent)
+        assert state(app).host == ""
+        await app.core.browser.hand_back(app.agent)
+        await asked

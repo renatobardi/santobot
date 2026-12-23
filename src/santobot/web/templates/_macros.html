@@ -46,3 +46,8 @@ data-from="{{ url }}" data-refresh="{{ kinds }}"{% if agent %} data-agent="{{ ag
 {% macro summary(label) -%}
 <summary>{{ icon("chevron-right") }}{{ label }}</summary>
 {%- endmacro %}
+
+{# Where a browser is, said by us next to what an agent says about it. #}
+{% macro where(host) -%}
+O navegador está em: <code>{{ (host or "nenhuma página aberta") | reveal }}</code>
+{%- endmacro %}

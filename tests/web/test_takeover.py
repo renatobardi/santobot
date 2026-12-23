@@ -24,6 +24,10 @@ class StubSession:
     failure: Exception | None = None
     reloads = False
     sealed = False
+    page = ""
+
+    def address(self, tab: str = "") -> str:
+        return self.page
 
     def __init__(self, profile_dir: Path, **options: Any) -> None:
         self.headless = options["headless"]
@@ -49,7 +53,7 @@ class StubSession:
 async def ana(site: Site, monkeypatch: pytest.MonkeyPatch) -> Site:
     monkeypatch.setattr(site.core.browser, "_factory", StubSession)
     monkeypatch.setattr(site.core.browser, "_channel", "chrome")
-    for name in ("failure", "reloads", "sealed"):
+    for name in ("failure", "reloads", "sealed", "page"):
         monkeypatch.setattr(StubSession, name, getattr(StubSession, name))
     monkeypatch.setattr(site.core.browser, "_turn", lambda agent_id: 1)  # a turn is under way
     site.core.create_agent("Ana")
@@ -178,3 +182,38 @@ async def test_refusing_is_never_held_back(
 ) -> None:
     assert (await change(ana, "refuse")).status == 200
     assert "refused" in await asked
+
+
+CHECK = "Confira o endereço na janela antes de digitar uma senha."
+
+
+@pytest.mark.parametrize(
+    ("address", "shown"),
+    [
+        ("https://user:pw@login.example.com/x?token=abc#f", "login.example.com"),
+        ("http://127.0.0.1:8000/entrar", "127.0.0.1:8000"),
+        ("https://bücher.example/", "xn--bcher-kva.example"),
+        ("about:blank", "nenhuma página aberta"),
+        ("", "nenhuma página aberta"),
+    ],
+)
+async def test_a_request_says_from_us_where_the_browser_is(
+    ana: Site, asked: asyncio.Task[str], address: str, shown: str
+) -> None:
+    StubSession.page = address
+    ana.core.browser._sessions["ana"] = StubSession(Path("x"), headless=False)  # type: ignore[assignment]
+    for path in ("/agents/ana", "/approvals"):
+        page = (await ana.get(path)).text
+        assert f"O navegador está em: <code>{shown}</code>" in page, path
+        assert CHECK in page and "token" not in page and "pw@" not in page
+
+
+async def test_no_address_is_shown_once_the_person_has_the_browser(
+    ana: Site, asked: asyncio.Task[str]
+) -> None:
+    StubSession.page = "https://login.example.com/"
+    await change(ana, "take")
+    for path in ("/agents/ana", "/approvals"):
+        page = (await ana.get(path)).text
+        assert "login.example.com" not in page and "O navegador está em" not in page
+    assert CHECK in (await ana.get("/agents/ana")).text

@@ -1,6 +1,6 @@
 {% import "_macros.html" as ui %}
 {% set base = "/agents/" ~ agent.id ~ "/browser" %}
-<section id="navegador" class="card" aria-labelledby="titulo-navegador" {{ ui.refreshed("/agents/" ~ agent.id, TAKEOVER_EVENTS ~ " browser.takeover_note agent.browser_changed task.finished", agent.id) }}>
+<section id="navegador" class="card" aria-labelledby="titulo-navegador" {{ ui.refreshed("/agents/" ~ agent.id, TAKEOVER_EVENTS ~ " agent.browser_changed task.finished", agent.id) }}>
   <div class="head">
     <h2 id="titulo-navegador">Navegador</h2>
     <span class="tag{% if browser.holder == "person" %} warn{% endif %}" role="status">{{ HOLDERS[browser.holder] }}</span>
@@ -13,6 +13,10 @@
   <p class="muted">O que o agente pediu, nas palavras dele:</p>
   {% endif %}
   <p class="text request">{{ browser.reason | reveal }}</p>
+  {% if browser.holder == "agent" %}
+  <p>{{ ui.where(browser.host) }}</p>
+  {% endif %}
+  <p class="hint">{{ CHECK_ADDRESS }}</p>
   {% endif %}
   {% if browser.holder == "person" %}
   <p>Você está no controle: o agente espera, e nada do que você fizer é registrado nem devolvido a ele.</p>

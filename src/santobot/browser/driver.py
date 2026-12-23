@@ -455,6 +455,13 @@ class BrowserSession:
             return None
         return site_of(tab.blocked or str(tab.page.url))
 
+    def address(self, tab: str = "") -> str:
+        """Where ``tab``, or else the selected one, is: as last heard of, nothing is asked."""
+        found = self._tabs.get(tab) or self._selected
+        if found is None or found.page.is_closed():
+            return ""
+        return str(found.page.url)
+
     @property
     def selected_id(self) -> str:
         return "" if self._selected is None else self._selected.id

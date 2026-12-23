@@ -5,11 +5,12 @@
   <section class="card" aria-labelledby="titulo-assumir">
     <h2 id="titulo-assumir">Navegador</h2>
     <ul class="rows">
-    {% for agent_id, reason in takeovers %}
+    {% for agent_id, reason, host in takeovers %}
       {% set base = "/agents/" ~ agent_id ~ "/browser" %}
       <li>
         <span class="row-main"><a href="/agents/{{ agent_id }}">{{ names.get(agent_id, agent_id) }}</a> pede que você assuma o navegador:
           <span class="text request">{{ reason | reveal }}</span></span>
+        <span class="row-foot">{{ ui.where(host) }}. <span class="muted">{{ CHECK_ADDRESS }}</span></span>
         <span class="row-side actions">
           <form {{ ui.posts(base ~ "/refuse", "aprovacoes") }}>
             <input type="hidden" name="page" value="approvals">

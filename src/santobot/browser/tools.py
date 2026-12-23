@@ -102,6 +102,21 @@ class TakeoverState:
     reloaded: bool  # a hidden browser was opened again to be seen
     reminded: bool  # it has been long with the person
     sealed: bool  # handed back with a password filled in, which the agent waits out
+    host: str  # where the tab of the waiting request is, said by us; none once the person has it
+
+
+def _shown_host(url: str) -> str:
+    """The host, and unusual port, of a web address, in ASCII (punycode); nothing otherwise."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return ""
+    host = parts.hostname
+    if not host.isascii():
+        host = host.encode("idna").decode("ascii")
+    if ":" in host:
+        host = f"[{host}]"
+    default = {"http": 80, "https": 443}[parts.scheme]
+    return host if parts.port in (None, default) else f"{host}:{parts.port}"
 
 
 def _is_loopback(host: str) -> bool:
@@ -202,7 +217,18 @@ class BrowserManager:
             agent_id in self._reloaded,
             agent_id in self._reminded,
             agent_id in self._sealed,
+            self.request_host(agent_id),
         )
+
+    def request_host(self, agent_id: str) -> str:
+        """For the person to check the agent's words against: empty if no page is open, or
+        once they have the browser, where they go being theirs.
+        """
+        request = self._requests.get(agent_id)
+        session = self._sessions.get(agent_id)
+        if request is None or session is None or not self.control(agent_id).free:
+            return ""
+        return _shown_host(session.address(request.tab))
 
     def requests(self) -> list[tuple[str, str]]:
         """The agents that wait for somebody to take their browser over, and their reasons."""
@@ -307,9 +333,12 @@ class BrowserManager:
         unwanted = self._unwanted(agent_id)
         try:
             self._record("browser.takeover_requested", agent_id, {})
+            host = self.request_host(agent_id)
             while not answer.done():
                 if why := unwanted():
                     raise ToolError(why)
+                if host != (host := self.request_host(agent_id)):
+                    self._note_changed(agent_id)
                 await asyncio.wait({answer}, timeout=_WATCH_S)
             return answer.result()
         finally:
@@ -321,10 +350,12 @@ class BrowserManager:
         """The agent has read a page again: the note about its wait is over."""
         if agent_id in self._sealed:
             self._sealed.discard(agent_id)
-            if self._audit is not None:
-                self._audit.publish_transient(
-                    "browser.takeover_note", agent_id=agent_id, payload={}
-                )
+            self._note_changed(agent_id)
+
+    def _note_changed(self, agent_id: str) -> None:
+        """What the panel says changed with nothing to record: tell the pages to look again."""
+        if self._audit is not None:
+            self._audit.publish_transient("browser.takeover_note", agent_id=agent_id, payload={})
 
     def _answer(self, agent_id: str, answer: str) -> None:
         request = self._requests.pop(agent_id, None)

@@ -135,6 +135,7 @@ _templates.env.globals |= {
     "APPROVAL_STATUS": {"approved": "Aprovada", "rejected": "Rejeitada", "expired": "Expirada"},
     "EFFECTS": {"allow": "Permitir", "ask": "Perguntar", "deny": "Bloquear"},
     "CATEGORIES": CATEGORIES,
+    "CHECK_ADDRESS": "Confira o endereço na janela antes de digitar uma senha.",
     "HOLDERS": {
         "agent": "Com o agente",
         "taking": "Passando para você",
@@ -143,7 +144,8 @@ _templates.env.globals |= {
     },
     "TAKEOVER_EVENTS": (
         "browser.takeover_requested browser.takeover_withdrawn browser.refused browser.taken "
-        "browser.handed_back browser.takeover_ended browser.takeover_reminder"
+        "browser.handed_back browser.takeover_ended browser.takeover_reminder "
+        "browser.takeover_note"
     ),
     "SCHEDULES": {
         "interval": "Intervalo",
@@ -842,7 +844,10 @@ def _approvals_context(core: Core, **extra: Any) -> dict[str, Any]:
     return {
         "pending": [(approval, _as_it_will_run(core, approval)) for approval in pending],
         "standing": {a.id: core.approvals.standing_rule(a.id) for a in pending},
-        "takeovers": core.browser.requests(),
+        "takeovers": [
+            (agent_id, reason, core.browser.request_host(agent_id))
+            for agent_id, reason in core.browser.requests()
+        ],
         "decided": [approval for approval in recent if approval.status != "pending"][:30],
         "names": _names(core),
         "notes": [],
