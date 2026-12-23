@@ -311,6 +311,17 @@ def redact_obj(obj: Any, secrets: Iterable[str] = ()) -> Any:
 _URL_PARAMETER = re.compile(r"(?<=[?&#;])([^=&#;?]+)=([^&#;]+)")
 
 
+# Too short to be looked for inside other names, as "code" is in "zipcode".
+_SHORT_NAMES = frozenset(
+    ["pw", "pwd", "pass", "passcode", "pin", "otp", "sid", "sig", "signature", "jsessionid", "code"]
+)
+
+
+def _names_a_credential(parameter: str) -> bool:
+    name = unquote_plus(parameter)
+    return name.lower() in _SHORT_NAMES or _is_sensitive(name)
+
+
 def redact_url(url: str) -> str:
     """``url`` without user info and without the values of parameters named like a credential.
 
@@ -319,9 +330,7 @@ def redact_url(url: str) -> str:
     scheme, netloc, path, query, fragment = urlsplit(url)
     rest = urlunsplit(("", "", path, query, fragment))
     rest = _URL_PARAMETER.sub(
-        lambda found: (
-            f"{found[1]}={REDACTED}" if _is_sensitive(unquote_plus(found[1])) else found[0]
-        ),
+        lambda found: f"{found[1]}={REDACTED}" if _names_a_credential(found[1]) else found[0],
         rest,
     )
     if not netloc:

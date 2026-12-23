@@ -368,3 +368,31 @@ def test_redact_url(url: str, shown: str | None) -> None:
         "https://a.example/token=in/path?q=password": url,
     }
     assert redact_url(url) == (hidden[url] if shown is None else shown)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "pw",
+        "PWD",
+        "pass",
+        "passcode",
+        "pin",
+        "otp",
+        "sid",
+        "sig",
+        "signature",
+        "jsessionid",
+        "code",
+    ],
+)
+def test_redact_url_knows_the_short_names_of_credentials(name: str) -> None:
+    assert redact_url(f"https://a.example/x?{name}=1&q=2#{name}=3") == (
+        f"https://a.example/x?{name}={R}&q=2#{name}={R}"
+    )
+
+
+@pytest.mark.parametrize("name", ["zipcode", "design", "pine", "compass", "encode"])
+def test_redact_url_takes_short_names_whole(name: str) -> None:
+    url = f"https://a.example/?{name}=1"
+    assert redact_url(url) == url
