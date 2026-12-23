@@ -76,6 +76,7 @@ _X11: dict[str, tuple[Any, list[Any]]] = {
     "XStringToKeysym": (_KeySym, [ctypes.c_char_p]),
     "XKeysymToKeycode": (_keycode, [_Display, _KeySym]),
     "XkbKeycodeToKeysym": (_KeySym, [_Display, _keycode, _int, _int]),
+    "XQueryKeymap": (_int, [_Display, _ref]),
     "XkbGetState": (_int, [_Display, _uint, _ref]),
     "XDisplayKeycodes": (_int, [_Display, _ref, _ref]),
     "XGetKeyboardMapping": (ctypes.c_void_p, [_Display, _keycode, _int, _ref]),
@@ -94,6 +95,10 @@ _FROM_PAGER = 2  # window managers honour activation requests that say so
 _XKB_CORE_KEYBOARD = 0x100
 _LOCK_MASK = 2
 _MAX_DESCENDANTS = 64
+_HELD_KEYSYMS = (
+    "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Meta_L", "Meta_R",
+    "Super_L", "Super_R", "Hyper_L", "Hyper_R", "ISO_Level3_Shift", "Mode_switch",
+)  # fmt: skip
 _MAX_ENTRY_BYTES = 512 * 1024
 _DISPLAY_LOST = "A conexão com o servidor X11 caiu: reinicie o SantoBot."
 
@@ -190,6 +195,20 @@ class X11Native:
             if self._display is not None and self._display not in _lost:
                 self._x11.XCloseDisplay(self._display)
             self._display = None
+
+    def release_modifiers(self) -> None:
+        """Let go of every modifier the person holds: ours are pressed one by one."""
+        with self._locked() as display:
+            keys = (ctypes.c_ubyte * 32)()  # one bit per keycode
+            self._x11.XQueryKeymap(display, ctypes.byref(keys))
+            codes = {
+                self._x11.XKeysymToKeycode(display, self._x11.XStringToKeysym(name.encode()))
+                for name in _HELD_KEYSYMS
+            }
+            for code in sorted(codes - {0}):
+                if keys[code // 8] & (1 << code % 8):
+                    self._xtst.XTestFakeKeyEvent(display, code, False, 0)
+            self._x11.XSync(display, False)
 
     def screen_size(self) -> tuple[int, int]:
         with self._locked() as display:
@@ -607,16 +626,18 @@ class LinuxBackend:
 
     def click(self, x: int, y: int, *, button: str = "left", double: bool = False) -> None:
         validate_button(button)
+        self._native.release_modifiers()
         self._native.motion(x, y)
         for _ in range(2 if double else 1):
             self._tap_button(_BUTTONS[button])
 
     def move(self, x: int, y: int) -> None:
+        self._native.release_modifiers()
         self._native.motion(x, y)
 
     def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
         validate_direction(direction)
-        self._native.motion(x, y)
+        self.move(x, y)
         for _ in range(amount):
             self._tap_button(_WHEEL[direction])
 
@@ -629,7 +650,7 @@ class LinuxBackend:
         left = _BUTTONS["left"]
 
         def press(point: tuple[int, int]) -> None:
-            self._native.motion(*point)
+            self.move(*point)
             self._native.button(left, True)
 
         perform_drag(
@@ -637,7 +658,7 @@ class LinuxBackend:
             duration,
             check=check,
             press=press,
-            move=lambda point: self._native.motion(*point),
+            move=lambda point: self.move(*point),
             release=lambda point: self._native.button(left, False),
         )
 
@@ -674,6 +695,7 @@ class LinuxBackend:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         if any(unicodedata.category(c) in ("Cc", "Cs") and c not in "\n\t" for c in text):
             raise ValueError("o texto tem caracteres de controle que não podem ser digitados")
+        self._native.release_modifiers()
         named = {"\n": "Return", "\t": "Tab"}
         keys = []
         for char in text:
@@ -719,6 +741,7 @@ class LinuxBackend:
             return
         if shift and "shift" not in names:
             names = (*names, "shift")
+        self._native.release_modifiers()
         self._tap(keycode, [self._modifier(name) for name in names])
 
     # --- applications ------------------------------------------------------------------------

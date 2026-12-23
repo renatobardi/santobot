@@ -322,6 +322,7 @@ class FakeNative:
 
     def __init__(self) -> None:
         self.events: list[tuple[Any, ...]] = []
+        self.released: list[int] = []  # how many events had been sent at each release
         # keysym -> (keycode, level) on a small US-like layout
         self.layout = {ord("a"): (38, 0), ord("A"): (38, 1), ord("1"): (10, 0), ord("!"): (10, 1)}
         for code, sym in enumerate(self.NAMED.values(), start=60):
@@ -335,6 +336,9 @@ class FakeNative:
 
     def screen_size(self) -> tuple[int, int]:
         return (1920, 1080)
+
+    def release_modifiers(self) -> None:
+        self.released.append(len(self.events))
 
     def motion(self, x: int, y: int) -> None:
         self.events.append(("motion", x, y))
@@ -920,3 +924,45 @@ def test_one_error_callback_outlives_every_connection(tmp_path: Path) -> None:
         for call in [*first.named("XSetErrorHandler"), *second.named("XSetErrorHandler")]
     }
     assert len(handlers) == 1
+
+
+SYNTHETIC: list[Callable[[linux.LinuxBackend], None]] = [
+    lambda b: b.click(1, 1),
+    lambda b: b.move(1, 1),
+    lambda b: b.scroll(1, 1, "up", 1),
+    lambda b: b.drag([(1, 1), (2, 2)], 0.0),
+    lambda b: b.type_text("a"),
+    lambda b: b.press_key("a", ["ctrl"]),
+]
+
+
+@pytest.mark.parametrize("act", SYNTHETIC)
+def test_held_modifiers_are_released_before_every_event(
+    act: Callable[[linux.LinuxBackend], None],
+) -> None:
+    backend, native = make()
+    act(backend)
+    assert native.released[0] == 0
+
+
+def test_releases_only_the_modifiers_held_down(tmp_path: Path) -> None:
+    server = Server()
+    codes = {b"Shift_L": 50, b"Control_R": 105, b"Super_L": 133, b"ISO_Level3_Shift": 92}
+    names: list[bytes] = []
+
+    def keysym(name: bytes) -> int:
+        names.append(name)
+        return 1000 + len(names) - 1
+
+    def keymap(display: int, keys: Any) -> int:
+        for code in (50, 92, 38):  # 38 is an ordinary key
+            keys._obj[code // 8] |= 1 << (code % 8)
+        return 1
+
+    server.x11.results.update(
+        XStringToKeysym=keysym,
+        XKeysymToKeycode=lambda display, sym: codes.get(names[sym - 1000], 0),
+        XQueryKeymap=keymap,
+    )
+    server.native(tmp_path).release_modifiers()
+    assert sorted(server.named("XTestFakeKeyEvent")) == [(1234, 50, 0, 0), (1234, 92, 0, 0)]

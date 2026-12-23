@@ -27,6 +27,12 @@ from santobot.computer.backend import (
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _GA_ROOT = 2
 _SW_RESTORE = 9
+# Shift, Ctrl, Alt and Windows, left and right.
+_MODIFIER_KEYS = (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C)
+_MENU_KEYS = (0xA4, 0xA5, 0x5B, 0x5C)  # released alone, they open a menu
+_EXTENDED_KEYS = (0xA3, 0xA5, 0x5B, 0x5C)
+_MASK_KEY = 0xE8  # assigned to nothing
+_KEYEVENTF_EXTENDEDKEY, _KEYEVENTF_KEYUP = 0x1, 0x2
 _APP_PATHS = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
 _EXE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\.exe", re.IGNORECASE)
 _MOUSEEVENTF_WHEEL, _MOUSEEVENTF_HWHEEL = 0x0800, 0x1000
@@ -172,6 +178,15 @@ def resolve_executable(
     return None if mine is None else (mine, False)
 
 
+def modifier_releases(held: Callable[[int], bool]) -> list[tuple[int, bool]]:
+    """(virtual key, down) events that let go of every modifier ``held`` reports."""
+    down = [key for key in _MODIFIER_KEYS if held(key)]
+    events = [(key, False) for key in down]
+    if any(key in _MENU_KEYS for key in down):
+        events = [(_MASK_KEY, True), (_MASK_KEY, False), *events]
+    return events
+
+
 class WindowsNative:
     """The real system calls, one method each."""
 
@@ -189,6 +204,23 @@ class WindowsNative:
 
     def double_click(self, button: str, coords: tuple[int, int]) -> None:
         self._mouse.double_click(button=button, coords=coords)
+
+    def release_modifiers(self) -> None:
+        if sys.platform != "win32":
+            return
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32")
+        user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        user32.GetAsyncKeyState.restype = ctypes.c_short
+        byte, dword = wintypes.BYTE, wintypes.DWORD
+        user32.keybd_event.argtypes = [byte, byte, dword, ctypes.c_void_p]
+        user32.keybd_event.restype = None
+        for key, down in modifier_releases(lambda k: bool(user32.GetAsyncKeyState(k) & 0x8000)):
+            flags = 0 if down else _KEYEVENTF_KEYUP
+            if key in _EXTENDED_KEYS:
+                flags |= _KEYEVENTF_EXTENDEDKEY
+            user32.keybd_event(key, 0, flags, None)
 
     def move(self, coords: tuple[int, int]) -> None:
         self._mouse.move(coords=coords)
@@ -348,6 +380,7 @@ class WindowsBackend:
 
     def click(self, x: int, y: int, *, button: str = "left", double: bool = False) -> None:
         validate_button(button)
+        self._native.release_modifiers()
         action = self._native.double_click if double else self._native.click
         action(button, (x, y))
 
@@ -384,6 +417,7 @@ class WindowsBackend:
             raise ComputerUnavailable(f"O Windows não deixou trazer {name} para a frente.")
 
     def move(self, x: int, y: int) -> None:
+        self._native.release_modifiers()
         self._native.move((x, y))
 
     def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
@@ -398,18 +432,28 @@ class WindowsBackend:
         duration: float,
         check: Callable[[tuple[int, int]], None] = lambda point: None,
     ) -> None:
+        def clean(post: Callable[[tuple[int, int]], None]) -> Callable[[tuple[int, int]], None]:
+            def send(point: tuple[int, int]) -> None:
+                self._native.release_modifiers()
+                post(point)
+
+            return send
+
         perform_drag(
             path,
             duration,
             check=check,
-            press=self._native.press,
-            move=self._native.move,
+            press=clean(self._native.press),
+            move=clean(self._native.move),
             release=self._native.release,
         )
 
     def type_text(self, text: str) -> None:
+        self._native.release_modifiers()
         self._native.send_keys(escape_send_keys(text), vk_packet=True)
 
     def press_key(self, key: str, modifiers: Sequence[str] = ()) -> None:
         # Virtual keys, not unicode packets: shortcuts are only recognised this way.
-        self._native.send_keys(send_keys_sequence(key, modifiers), vk_packet=False)
+        keys = send_keys_sequence(key, modifiers)
+        self._native.release_modifiers()
+        self._native.send_keys(keys, vk_packet=False)

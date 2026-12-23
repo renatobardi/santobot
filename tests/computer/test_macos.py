@@ -112,7 +112,8 @@ def test_no_frontmost_app() -> None:
 
 
 def mouse(kind: int, button: int, clicks: int) -> dict[str, Any]:
-    return {"mouse": kind, "at": (10, 20), "button": button, "clicks": clicks}
+    # flags 0: what the person holds down does not turn a click into a shortcut
+    return {"mouse": kind, "at": (10, 20), "button": button, "clicks": clicks, "flags": 0}
 
 
 def test_left_click() -> None:

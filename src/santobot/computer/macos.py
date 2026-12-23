@@ -337,6 +337,7 @@ class MacBackend:
         for count in (1, 2) if double else (1,):
             for kind in (down, up):
                 event = self._native.mouse_event(kind, x, y, number)
+                self._native.set_flags(event, 0)  # not what the person happens to hold down
                 self._native.set_click_state(event, count)
                 self._native.post(event)
 

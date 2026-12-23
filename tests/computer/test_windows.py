@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import pytest
@@ -14,6 +14,7 @@ from santobot.computer.backend import AppInfo, ComputerUnavailable, WindowInfo
 class FakeNative:
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []
+        self.released: list[int] = []  # how many calls had been made at each release
         self.process: str | None = "notepad.exe"
         self.under_pointer: str | None = "explorer.exe"
         self.installed = {"notepad.exe": r"C:\Windows\System32\notepad.exe"}
@@ -32,6 +33,9 @@ class FakeNative:
 
     def double_click(self, button: str, coords: tuple[int, int]) -> None:
         self.calls.append(("double_click", button, coords))
+
+    def release_modifiers(self) -> None:
+        self.released.append(len(self.calls))
 
     def move(self, coords: tuple[int, int]) -> None:
         self.calls.append(("move", coords))
@@ -359,3 +363,36 @@ def test_drag_stops_where_the_check_refuses() -> None:
 
 def test_where_lookups_run() -> None:
     assert windows.WindowsBackend.threaded_lookups is False
+
+
+SYNTHETIC: list[Callable[[windows.WindowsBackend], None]] = [
+    lambda b: b.click(1, 1),
+    lambda b: b.click(1, 1, double=True),
+    lambda b: b.move(1, 1),
+    lambda b: b.scroll(1, 1, "up", 1),
+    lambda b: b.drag([(1, 1), (2, 2)], 0.0),
+    lambda b: b.type_text("a"),
+    lambda b: b.press_key("a", ["ctrl"]),
+]
+
+
+@pytest.mark.parametrize("act", SYNTHETIC)
+def test_held_modifiers_are_released_before_every_event(
+    act: Callable[[windows.WindowsBackend], None],
+) -> None:
+    native = FakeNative()
+    act(windows.WindowsBackend(native))
+    assert native.released[0] == 0
+
+
+def test_which_keys_are_released() -> None:
+    assert windows.modifier_releases(lambda key: False) == []
+    shift, ctrl, alt, win = 0xA0, 0xA3, 0xA4, 0x5B
+    assert windows.modifier_releases({shift, ctrl}.__contains__) == [(shift, False), (ctrl, False)]
+    # Letting Alt or Windows go alone opens a menu: an unassigned key in between prevents it.
+    assert windows.modifier_releases({alt, win}.__contains__) == [
+        (0xE8, True),
+        (0xE8, False),
+        (alt, False),
+        (win, False),
+    ]
