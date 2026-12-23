@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from santobot.computer import macos
+from santobot.computer import elements, macos
 from santobot.computer.backend import AppInfo, ComputerUnavailable, Element, ElementGone
 
 from .test_macos import FakeNative
@@ -387,3 +387,20 @@ def test_the_owner_of_an_element_asks_for_nothing_else() -> None:
     source, native = reader()
     assert source.owner({"AXRole": "AXTextField", "AXValue": "x"}) == 42
     assert native.asked == []
+
+
+def test_one_vanished_window_does_not_empty_the_tree() -> None:
+    source, native = reader()
+
+    class Gone(dict[str, Any]):
+        pass
+
+    gone, window = Gone(), {"AXRole": "AXWindow", "AXTitle": "fica"}
+    real = native.ax_get
+    native.ax_get = lambda element, name: (  # type: ignore[method-assign]
+        (INVALID, None) if element is gone else real(element, name)
+    )
+    native.app_element["AXChildren"] = [gone, window]
+    walked, cut = elements.walk(source, native.app_element, lambda owner: False)
+    assert [node.element.name for node in walked] == ["TextEdit", "fica"]
+    assert cut == ["um elemento sumiu durante a leitura"]

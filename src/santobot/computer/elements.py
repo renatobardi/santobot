@@ -70,6 +70,7 @@ def walk(
             if not (element.secure or other):  # what is inside one may mirror what was typed
                 children = list(source.children(handle, MAX_NODES - len(found), deadline))
         except ElementGone:
+            cut["um elemento sumiu durante a leitura"] = None
             continue
         except ComputerUnavailable:
             if not found:

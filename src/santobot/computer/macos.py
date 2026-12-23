@@ -609,8 +609,12 @@ class MacElements:
         for child in found:
             if len(kept) >= limit or time.monotonic() >= deadline:
                 break
-            if self._get(child, "AXRole") != "AXMenuBar":
-                kept.append(child)
+            try:
+                if self._get(child, "AXRole") == "AXMenuBar":
+                    continue
+            except ElementGone:
+                pass  # one that vanished: reading it will tell, and be noted
+            kept.append(child)
         return kept
 
     def _is_application(self, handle: object) -> bool:
