@@ -153,7 +153,7 @@ def test_a_database_of_the_followups_gets_the_notice_preferences_next(tmp_path: 
     Database.open(tmp_path / "s.db", migrations_dir=before).close()
 
     new = Database.open(tmp_path / "s.db")
-    assert new.schema_version() == 8
+    assert new.schema_version() == len(versions)
     assert new.query("SELECT proactive FROM agents") == []  # 0007
     assert new.query("SELECT kind FROM notices_off") == []  # 0008
     new.close()

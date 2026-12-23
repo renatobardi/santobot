@@ -66,7 +66,7 @@ def create_app(core: Core, *, keys: Keys, port: int, scripts: bool = False) -> F
 
 async def _http_error(request: Request, exc: Exception) -> Response:
     assert isinstance(exc, HTTPException)
-    if isinstance(exc, routes_ui.NotFound | routes_ui.Busy):
+    if isinstance(exc, routes_ui.NotFound | routes_ui.Refused | routes_ui.Busy):
         message = exc.detail
     elif request.url.path.startswith("/api/") and exc.status_code not in (404, 405):
         message = exc.detail  # raised by routes_api, already in Portuguese

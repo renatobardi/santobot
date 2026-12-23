@@ -69,6 +69,17 @@ portanto para o modelo; a auditoria guarda só caminho, tamanho e SHA-256. Image
 redação: uma captura pode mostrar segredos que estejam na tela. A de `santo_screen_capture` mostra só
 o app aprovado (o resto fica preto); o que estiver visível nele vai junto.
 
+**Perguntar sobre a tela** (no painel do agente, extra `computer`): o clique captura o monitor
+principal (no Linux, a tela X inteira: **todos os monitores**, não só o principal), você marca uma área, confere o recorte e escreve a pergunta.
+**Capturar em 5 segundos** dá tempo de trazer outra janela para a frente: a página conta (e mostra
+no título da aba), dá para cancelar, e fechar a página desiste; o período de silêncio vale no clique
+e de novo na hora da captura.
+A tela inteira fica só na memória, por até 2 minutos; guarda-se apenas o recorte (PNG na pasta do
+agente, os últimos 20), e a auditoria registra tamanho e SHA-256. Não passa por aprovação, porque é
+ação sua, e nenhum agente tem ferramenta para isso. A captura é a da tela como está naquele
+instante; sem a contagem, a janela do navegador aparece nela. O modelo precisa receber imagens. A captura real em cada sistema não é coberta
+por teste automático.
+
 ## Uso por scripts
 
 Desligado por padrão. Só com `santobot serve --scripts` um script desta máquina pode enviar pedidos
@@ -77,7 +88,8 @@ a menos que precise dela.
 
 Com ela, outro terminal, um script ou um atalho pode pedir coisas a um agente:
 `santobot agents`, `santobot run <agente> "<pedido>"`, `santobot status <pedido>`,
-`santobot routine list [<agente>]`, `santobot routine run <id>` e `santobot approvals`. Todos aceitam
+`santobot routine list [<agente>]`, `santobot routine run <id>`, `santobot approvals` e
+`santobot ask-screen <agente>`. Todos aceitam
 `--json`.
 
 Pedir e esperar o resultado num script de build (`-` lê o pedido da entrada padrão):
@@ -106,6 +118,12 @@ entrada sintética recente);
 
 Antes de mandar a credencial, o comando exige que o servidor prove que a conhece
 (`/api/v1/hello`): um programa que tenha ocupado a porta de um SantoBot encerrado não a recebe.
+
+`santobot ask-screen <agente>` serve para um atalho do sistema que você configure (o SantoBot não
+registra atalho global): abre o agente no navegador padrão, com o botão **Perguntar sobre a tela**
+em destaque (sem o foco, para que um Enter que você
+estivesse digitando não capture). O comando não captura nada — quem captura é você, no botão. O endereço não leva chave: só
+funciona no navegador que já entrou pelo link do `serve`.
 
 O pedido entra como seu (origem `cli` na auditoria). A linha de comando não aprova, não muda
 permissões e não cria nem exclui nada. O `serve --scripts` grava a credencial em

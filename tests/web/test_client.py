@@ -253,6 +253,27 @@ async def test_a_routine_that_fails_to_fire_is_not_a_success(
     assert site.core.queue.list("ana") == []
 
 
+async def test_ask_screen_opens_the_panel_and_captures_nothing(
+    site: Site, ana: None, santobot: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr("webbrowser.open", lambda url: opened.append(url) or True)
+    grabbed: list[None] = []
+    monkeypatch.setattr(site.core.screen, "grab", lambda: grabbed.append(None))
+    address = f"{site.origin}/agents/ana?view=screen"  # no token: the session is the browser's
+    for agent in ("ana", "Ana"):
+        assert await santobot("ask-screen", agent) == (0, f"{address}\n", "")
+    code, out, _ = await santobot("ask-screen", "ana", "--json")
+    assert (code, json.loads(out)) == (0, {"url": address})
+    assert opened == [address] * 3 and grabbed == []
+
+    assert await santobot("ask-screen", "bia") == (2, "", "Este agente não existe.\n")
+    assert len(opened) == 3
+    monkeypatch.setattr("webbrowser.open", lambda url: False)
+    code, out, err = await santobot("ask-screen", "ana")
+    assert (code, out) == (1, f"{address}\n") and "navegador" in err
+
+
 async def test_approvals(site: Site, ana: None, santobot: Run) -> None:
     assert await santobot("approvals") == (0, "Nenhuma aprovação pendente.\n", "")
     asking = asyncio.create_task(

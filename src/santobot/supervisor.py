@@ -91,10 +91,18 @@ class Supervisor:
         self._approvals.expire_for_agent(agent_id)
 
     def enqueue(
-        self, agent_id: str, prompt: str, *, source: str = "user", work_item_id: int | None = None
+        self,
+        agent_id: str,
+        prompt: str,
+        *,
+        source: str = "user",
+        work_item_id: int | None = None,
+        image: str | None = None,
     ) -> Task:
         self._agents.get(agent_id)
-        task = self._queue.enqueue(agent_id, prompt, source=source, work_item_id=work_item_id)
+        task = self._queue.enqueue(
+            agent_id, prompt, source=source, work_item_id=work_item_id, image=image
+        )
         self._record("task.enqueued", task, {"source": source})
         self._nudge(agent_id)
         return task
@@ -145,6 +153,11 @@ class Supervisor:
         """What the agent may do right now: ASK while it has no open session."""
         worker = self._workers.get(agent_id)
         return (worker and worker.runtime.effective_mode) or PermissionMode.ASK
+
+    def sees_no_images(self, agent_id: str) -> bool:
+        """What the session in use says; ``False`` while there is none to say."""
+        worker = self._workers.get(agent_id)
+        return worker is not None and worker.runtime.sees_no_images
 
     def mode_requested(self, agent_id: str, mode: PermissionMode) -> None:
         """Call it after changing the agent's mode: less power applies at once, not next turn."""

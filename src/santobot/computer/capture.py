@@ -13,6 +13,7 @@ from santobot.computer.backend import MISSING_EXTRA, ComputerUnavailable
 
 Bounds = tuple[int, int, int, int]  # left, top, width, height
 Grab = Callable[[], tuple[bytes, int, int]]  # () -> (BGRA pixels, width, height)
+View = Callable[[bytes, int, int], tuple[bytes, int, int]]  # what of a grab goes on
 
 _CAPTURE_FAILED = (
     "Não foi possível capturar a tela. No macOS, conceda Gravação de Tela ao SantoBot em "
@@ -120,7 +121,7 @@ class WindowView:
 
 
 def capture_png(
-    *, max_width: int = 1280, grab: Grab | None = None, view: WindowView | None = None
+    *, max_width: int = 1280, grab: Grab | None = None, view: View | None = None
 ) -> bytes:
     try:
         import mss  # noqa: F401  # fail here, with a helpful message, if the extra is missing
