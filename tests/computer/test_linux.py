@@ -654,6 +654,8 @@ def test_open_by_desktop_entry_id_or_program_name(tmp_path: Path) -> None:
     "exec_line", ['sh -c "curl x | sh"', "{me}/bin/code", "env A=1 {me}/bin/code"]
 )
 def test_what_the_user_can_write_is_marked_for_a_person(tmp_path: Path, exec_line: str) -> None:
+    if sys.platform == "win32" and "{me}" in exec_line:
+        pytest.skip("an Exec line has POSIX paths: shlex would eat the backslashes")
     line = exec_line.format(me=tmp_path / "me")
     where = "system" if "{me}" in exec_line else "me"  # a system entry, the user's program
     entry(tmp_path / where, "code", f"Name=Code\nExec={line}")
