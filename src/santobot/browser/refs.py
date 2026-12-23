@@ -399,6 +399,11 @@ class References:
         web = url.startswith(("http:", "https:"))
         return self._allowed(frame["securityOrigin"]) and (not web or self._allowed(url))
 
+    async def document_in_scope(self, cdp: Any, frame: str) -> bool:
+        """Whether ``frame``, of the session's process, holds a document in scope."""
+        found = (await _frames(cdp)).get(frame)
+        return found is not None and self._in_scope(found[1])
+
     async def snapshot(self, context: Any, page: Any, cdp: Any, selector: str | None) -> str:
         """Render the tree and replace the reference table with its elements."""
         self.clear()

@@ -116,13 +116,19 @@ class FakeCdp(Emitter):
         super().__init__()
         self.sent: list[tuple[str, Any]] = []
         self.page: FakePage | None = None
+        self.info: dict[str, str] = {}  # what Chrome says of the target
 
     async def send(self, method: str, params: Any = None) -> Any:
         self.sent.append((method, params))
         if method == "Runtime.evaluate":  # only ``location.href = "..."`` is asked here
             assert self.page is not None and set(params) == {"expression"}  # and no gesture
             await self.page._navigate(json.loads(params["expression"].partition(" = ")[2]))
-        return {"frameTree": {"frame": {"id": "main"}}}
+        if method == "Target.getTargetInfo":
+            return {"targetInfo": self.info}
+        url = "about:blank" if self.page is None else self.page.url
+        ad = {"id": "ad", "loaderId": "a", "url": BAD, "securityOrigin": BAD}
+        main = {"id": "main", "loaderId": "l", "url": url, "securityOrigin": url}
+        return {"frameTree": {"frame": main, "childFrames": [{"frame": ad}]}}
 
     async def pause(self, url: str, frame: str = "main") -> str:
         """Fire a paused document request; return how the driver answered it."""
@@ -312,6 +318,7 @@ class FakeSession(BrowserSession):
         )
         self.sealed: set[object] = set()  # pages with a filled password
         self.stuck: set[object] = set()  # pages that answer nothing
+        self.windows: list[asyncio.Future[None]] = []  # popup windows being dealt with
         self.contexts: list[FakeContext] = []
         self.stopped = 0
 
@@ -586,6 +593,7 @@ async def test_launch_failure_is_explained(tmp_path: Path, monkeypatch: pytest.M
         "accept_downloads": False,
         "service_workers": "block",
         "chromium_sandbox": True,
+        "ignore_default_args": ["--disable-popup-blocking"],  # no popup without a gesture
     }
 
 
@@ -800,12 +808,29 @@ async def test_a_block_is_over_only_once_the_blank_page_is_in_place(
 # --- tabs ----------------------------------------------------------------------------------
 
 
-async def _popup(session: FakeSession, url: str, method: str = "GET") -> str:
-    """What a page asking for a popup looks like: a navigation that has no frame yet."""
+async def _popup(
+    session: FakeSession,
+    url: str,
+    method: str = "GET",
+    *,
+    clicked: bool = True,
+    frame: str = "main",
+    by: int = 0,
+) -> str:
+    """What a popup of the tab ``by`` looks like: the event, a navigation that has no frame yet,
+    and then the window.
+    """
+    opened = session.context.pages[by].cdp.handlers.get("Page.windowOpen")
+    if clicked and opened:
+        opened({"url": url, "userGesture": True})
     handler = session.context.route_handler
     assert handler is not None
     route = FakeRoute(url, None, method=method)
     await handler(route)
+    window = FakePage(session.context)
+    window.cdp.info = {"url": url, "openerId": "o", "openerFrameId": frame}
+    session.windows.append(asyncio.ensure_future(session.context.handlers["page"](window)))
+    await asyncio.sleep(0)
     return route.result
 
 
@@ -1039,12 +1064,10 @@ async def test_waiting_for_a_popup_is_not_what_closes_the_browser(session: FakeS
     session.popup_s, session.deadline_s = 0.3, 0.2
     session.context.slow[OK + "slow"] = asyncio.Event()
     session.page.on_click = OK
-    handler = session.context.route_handler
-    assert handler is not None
     navigate = session.page._navigate
 
     async def opening(url: str) -> None:
-        await handler(FakeRoute(OK + "slow", None))
+        await _popup(session, OK + "slow")
         await navigate(url)
 
     session.page._navigate = opening  # type: ignore[method-assign]
@@ -1076,11 +1099,9 @@ async def test_addresses_a_page_chose_are_cut_short(session: FakeSession) -> Non
 
 async def test_a_popup_asked_for_while_closing_takes_no_place(session: FakeSession) -> None:
     await session.goto(OK)
-    handler = session.context.route_handler
-    assert handler is not None
     await session.close()
     for number in range(9):
-        await handler(FakeRoute(f"{OK}{number}", None))
+        await _popup(session, f"{OK}{number}")
     await asyncio.sleep(0.01)
     assert not session.full
 
@@ -1111,12 +1132,10 @@ async def test_a_tab_being_opened_holds_its_place(session: FakeSession) -> None:
     await session.goto(OK)
     for _ in range(6):
         await session.tab_open(OK)
-    handler = session.context.route_handler
-    assert handler is not None
     new_page = session.context.new_page
 
     async def meanwhile() -> FakePage:
-        await handler(FakeRoute(OK + "pop", None))
+        await _popup(session, OK + "pop")
         return await new_page()
 
     session.context.new_page = meanwhile  # type: ignore[method-assign]
@@ -1203,3 +1222,37 @@ async def test_a_tab_still_loading_is_not_the_one_selected_for_the_agent(
     await session.snapshot()
     result = await session.tab_close("t2")
     assert result.text.splitlines()[0] == f't1 (selected): "Title" {OK}'
+
+
+_NO_CLICK = "a popup opened without a click from a page of an approved site was blocked"
+
+
+async def test_a_popup_nobody_clicked_for_is_blocked_and_audited(session: FakeSession) -> None:
+    await session.goto(OK)
+    # Chrome's own blocker opens no window for it: the event is all there is.
+    session.page.cdp.handlers["Page.windowOpen"]({"url": OK + "pop?q=1", "userGesture": False})
+    notes = (await session.snapshot()).notes
+    assert notes == (f"{_NO_CLICK}: {OK}pop; open it with santo_browser_tab_open if you need it",)
+    assert session.popups_blocked == [OK + "pop?q=1"]
+    assert len(await _listing(session)) == 1
+
+
+@pytest.mark.parametrize(
+    "opened", [{"clicked": False}, {"frame": "ad"}, {"frame": "another process"}]
+)
+async def test_a_popup_is_reopened_only_for_a_click_on_a_page_in_scope(
+    session: FakeSession, opened: dict[str, Any]
+) -> None:
+    await session.goto(OK)
+    await _popup(session, OK + "pop", **opened)
+    assert (await session.snapshot()).notes[0].startswith(_NO_CLICK)
+    assert session.popups_blocked == [OK + "pop"]
+    assert len(session.context.pages) == 1
+
+
+async def test_a_click_opens_one_popup_tab_only(session: FakeSession) -> None:
+    await session.goto(OK)
+    await _popup(session, OK + "pop")
+    await _popup(session, OK + "pop", clicked=False)  # the click was used
+    await session.snapshot()
+    assert len(await _listing(session)) == 2

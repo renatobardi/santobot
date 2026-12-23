@@ -8,7 +8,9 @@ too: a frame outside the approved hosts is loaded, but nothing is read from it o
 Playwright's ``route`` does not see server redirects, so every document request of a tab is
 also paused through CDP ``Fetch``, which does see each hop before it is sent. ``route`` stays
 to stop popups from loading anything: Chrome asks for a popup's page before anything can guard it,
-so one to an approved address is opened again in a tab that is guarded from the start.
+so one to an approved address is opened again in a tab that is guarded from the start. That takes
+a gesture of the person or of the tools, on a document in scope; Chrome's own popup blocker,
+which Playwright turns off, is left on, so without a gesture there is not even a window.
 
 ``is_forbidden`` URLs (the SantoBot panel itself) are refused for any request, iframes included.
 """
@@ -20,8 +22,10 @@ import contextlib
 import itertools
 import json
 import re
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
@@ -48,6 +52,9 @@ _MAX_TITLE = 200
 _MAX_ADDRESS = 200  # of one a page chose, in the list and the news
 _TAB_S = 3.0  # for a tab to say what it shows, or to come to the front
 _POPUP_S = 5.0  # for popups to load before the first answer after they were opened
+_AWAY_POPUP = "a popup to a site that was not approved was blocked"
+_UNCLICKED_POPUP = "a popup opened without a click from a page of an approved site was blocked"
+_RECENT = 32  # popups remembered between what says they were opened and their window
 _SIGNING_IN = (
     "a password is filled in on a tab: no new tab is opened until the person finishes signing in "
     "(santo_browser_open still works in the selected one)"
@@ -272,6 +279,8 @@ class Tab:
     cdp: Any
     refs: References
     blocked: str | None = None  # the address this page was stopped from going to
+    # The addresses of the popups it opened with a gesture, whose windows are not here yet.
+    clicked: deque[str] = dataclass_field(default_factory=lambda: deque(maxlen=_RECENT))
 
 
 class BrowserSession:
@@ -311,6 +320,7 @@ class BrowserSession:
         self._awaited: set[asyncio.Task[None]] = set()  # popups an answer already waited for
         self._unsettled: set[str] = set()  # tabs of popups still loading, which may yet go
         self._reopened = 0  # popups opened again since the last answer
+        self._forms: deque[str] = deque(maxlen=_RECENT)  # popups asked for with a form
         # What happened to the tabs since the last answer: as told, and without the address.
         self._notes: list[tuple[str, str]] = []
         self._tab_numbers = itertools.count(1)  # never reused, relaunches included
@@ -911,6 +921,7 @@ class BrowserSession:
                 accept_downloads=False,
                 service_workers="block",  # they would answer requests behind our back
                 chromium_sandbox=True,  # Playwright turns it off by default
+                ignore_default_args=["--disable-popup-blocking"],  # no popup without a gesture
             )
         except Error as error:
             await playwright.stop()
@@ -1043,41 +1054,68 @@ class BrowserSession:
         if note not in self._notes and len(self._notes) < _MAX_NOTES:
             self._notes.append(note)
 
-    def _popup(self, url: str, method: str) -> None:
-        """A page asked for a popup of ``url``, which loads nothing by itself."""
+    async def _window_arrived(self, context: Any, other: Any) -> None:
+        """A page came up that may not be ours: a popup's is read and closed, then decided on."""
+        assert self._browser is not None
+        errors = self._browser.error
+        async with self._creating:  # one of our own is a tab once this is free
+            pass
+        if self._tab_of(other) is not None:
+            return
+        info: dict[str, str] = {}
+        with contextlib.suppress(errors, TimeoutError):
+            info = await asyncio.wait_for(self._target_of(context, other), self.tab_s)
+        await self._close_page(other)
+        if info.get("openerId") and info.get("url"):
+            await self._popup(info["url"], info.get("openerFrameId", ""))
+
+    async def _target_of(self, context: Any, page: Any) -> dict[str, str]:
+        cdp = await context.new_cdp_session(page)
+        answer = await cdp.send("Target.getTargetInfo")
+        info: dict[str, str] = answer["targetInfo"]
+        return info
+
+    async def _popup(self, url: str, frame: str) -> None:
+        """Open ``url``, which the document of ``frame`` asked a popup for, if it may be."""
         if self._browser is None:  # closing
             return
-        scoped = self._frame_allowed(url)
-        if not scoped:
-            try:
-                url_host(url)
-            except ValueError:
-                return  # no address of the web: just closed
-            self._popup_blocked(url)
-        elif method != "GET":
+        tab = next((tab for tab in self._live() if url in tab.clicked), None)
+        if tab is not None:
+            tab.clicked.remove(url)  # one gesture, one popup
+        if not self._frame_allowed(url):
+            self._popup_blocked(url, _AWAY_POPUP)
+        elif tab is None or not await self._opened_in_scope(tab, frame):
+            self._popup_blocked(url, _UNCLICKED_POPUP)
+        elif url in self._forms:
             self._tell("a popup that sends a form was closed")
         elif self.full or self._reopened >= _MAX_TABS:  # also those that close themselves
             self._tell(f"popups beyond the limit of {_MAX_TABS} tabs were closed")
         else:
             self._reserved += 1
             self._reopened += 1
-            task = asyncio.ensure_future(self._reopen(url))
-            self._popups.add(task)
-            task.add_done_callback(self._popups.discard)
-            task.add_done_callback(self._awaited.discard)
+            await self._reopen(url)
 
-    def _popup_blocked(self, url: str) -> None:
+    async def _opened_in_scope(self, tab: Tab, frame: str) -> bool:
+        """A frame of another process is not found, and so is refused."""
+        assert self._browser is not None
+        with contextlib.suppress(self._browser.error, TimeoutError):
+            return await asyncio.wait_for(tab.refs.document_in_scope(tab.cdp, frame), self.tab_s)
+        return False
+
+    def _popup_blocked(self, url: str, why: str) -> None:
+        try:
+            url_host(url)
+        except ValueError:
+            return  # no address of the web: just closed
         # Up to the path: the query of what a page opens may be what was typed into it.
-        bare = "a popup to a site that was not approved was blocked"
-        then = "open it with santo_browser_tab_open if you need it"
-        told = f"{bare}: {_address(url)}; {then}"
+        told = f"{why}: {_address(url)}; open it with santo_browser_tab_open if you need it"
         said = [note for note, _ in self._notes]
         if told in said:
             return
-        if sum(note.startswith(bare) for note in said) >= _MAX_TABS:
+        if sum(note.startswith((_AWAY_POPUP, _UNCLICKED_POPUP)) for note in said) >= _MAX_TABS:
             self._tell("more popups were blocked")
             return
-        self._tell(told, bare)
+        self._tell(told, why)
         self.on_popup_blocked(url)
 
     async def _reopen(self, url: str) -> None:
@@ -1118,7 +1156,7 @@ class BrowserSession:
         if tab.blocked is not None:  # a redirect tried to leave the approved sites
             if note in self._notes:
                 self._notes.remove(note)
-            self._popup_blocked(tab.blocked)
+            self._popup_blocked(tab.blocked, _AWAY_POPUP)
             await self._discard(tab)
 
     async def _popups_loaded(self) -> None:
@@ -1141,13 +1179,14 @@ class BrowserSession:
                     frame = request.frame
                 except errors:  # a popup that has no page yet
                     decision = "abort"
-                    self._popup(request.url, request.method)
+                    if request.method != "GET":
+                        self._forms.append(request.url)
                 else:
                     tab = self._tab_of(frame.page)
                     if tab is None:  # a popup: nothing is loaded into it
                         decision = "abort"
-                        if frame.parent_frame is None:
-                            self._popup(request.url, request.method)
+                        if frame.parent_frame is None and request.method != "GET":
+                            self._forms.append(request.url)
                     else:
                         main = frame is tab.page.main_frame
                         if route_decision(request.url, True, main, self.is_allowed) == "abort":
@@ -1160,12 +1199,13 @@ class BrowserSession:
                 else:
                     await route.continue_()
 
-        async def on_page(other: Any) -> None:
-            async with self._creating:  # one of our own is a tab once this is free
-                pass
-            if self._tab_of(other) is None:
-                with contextlib.suppress(errors):
-                    await other.close()
+        def on_page(other: Any) -> asyncio.Task[None]:
+            # One of the popups an answer waits for, from the moment its window is known.
+            task = asyncio.ensure_future(self._window_arrived(context, other))
+            self._popups.add(task)
+            task.add_done_callback(self._popups.discard)
+            task.add_done_callback(self._awaited.discard)
+            return task
 
         await context.route("**/*", on_route)
         context.on("page", on_page)
@@ -1198,6 +1238,15 @@ class BrowserSession:
             if frame is page.main_frame:
                 tab.refs.clear()  # also same-document navigations (history, hash)
 
+        def on_window(event: Any) -> None:
+            if event["userGesture"]:
+                tab.clicked.append(event["url"])
+            else:  # Chrome opens nothing for it: this is all there is to tell
+                why = _UNCLICKED_POPUP if self._frame_allowed(event["url"]) else _AWAY_POPUP
+                self._popup_blocked(event["url"], why)
+
+        cdp.on("Page.windowOpen", on_window)
+        await cdp.send("Page.enable")
         cdp.on("Fetch.requestPaused", on_paused)
         document = {"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}
         await cdp.send("Fetch.enable", {"patterns": [document]})
@@ -1215,6 +1264,7 @@ class BrowserSession:
         self._tabs.clear()
         self._notes.clear()
         self._reserved = self._reopened = 0
+        self._forms.clear()
         self._awaited.clear()
         self._unsettled.clear()
         if browser is None:

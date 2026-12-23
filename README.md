@@ -83,8 +83,10 @@ por teste automático.
 **Abas.** Cada agente tem até 8 abas só dele (`santo_browser_tabs`, `_tab_open`, `_tab_select`,
 `_tab_close`); as outras ferramentas agem na selecionada, e cada aba tem as mesmas proteções. Um
 pop-up para endereço aprovado vira aba: a janela do site não carrega nada, o endereço é reaberto
-(sem `window.opener`, sem `Referer` e sem cookies `SameSite=Strict`; login por pop-up não funciona). Para outro endereço é barrado e
-auditado, sem pedir aprovação; com senha preenchida em alguma aba, nenhuma aba nova abre e nada
+(sem `window.opener`, sem `Referer` e sem cookies `SameSite=Strict`; login por pop-up não funciona). Isso exige um gesto (seu ou de
+um clique ou tecla do agente) num documento aprovado: o bloqueador de pop-ups do Chrome fica
+ligado. Para outro endereço, ou sem gesto, é barrado e auditado, sem pedir aprovação (sem gesto e
+vindo de quadro de outro processo, nem chega a existir e não é registrado); com senha preenchida em alguma aba, nenhuma aba nova abre e nada
 passa na frente dela; pop-up sem endereço ou que envia formulário é fechado. Senha
 preenchida lacra só a própria aba.
 

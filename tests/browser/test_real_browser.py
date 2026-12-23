@@ -404,6 +404,20 @@ def site() -> Iterator[Site]:
                 f"<form method=post target=_blank action='{state.ok('/popup?post')}'>"
                 "<button id=post>post</button></form>"
             )
+            popup = state.ok("/popup?by=")
+            pages["/timed"] = (
+                f"<title>Timed</title><script>setTimeout(()=>window.open('{popup}timer'),200)"
+                "</script>"
+            )
+            pages["/popper"] = (  # an advertisement, say
+                f"<script>setTimeout(()=>window.open('{popup}ad-timer'),200)</script>"
+                f"<button onclick=\"window.open('{popup}ad-click')\">ad</button>"
+            )
+            pages["/with-ads"] = (
+                f"<title>Ads</title><iframe src='{state.other('/popper')}'></iframe>"
+                "<iframe sandbox='allow-scripts allow-popups' srcdoc=\""
+                f"<button onclick=window.open('{popup}boxed')>boxed</button>\"></iframe>"
+            )
             pages["/closer"] = (
                 "<title>Closer</title>"
                 "<button id=b onclick='setTimeout(()=>window.close(),1500)'>bye</button>"
@@ -2368,14 +2382,66 @@ async def test_a_reopened_popup_is_not_taken_for_the_person_going_there(
 
 async def test_popups_stop_at_the_limit(site: Site, session: BrowserSession) -> None:
     await session.goto(site.ok("/popups"))
-    page = await session.click("#flood")
-    assert page.notes.count("popups beyond the limit of 8 tabs were closed") == 1
+    for _ in range(9):
+        page = await session.click("#approved")
+    assert page.notes == ("popups beyond the limit of 8 tabs were closed",)
     assert session.full
     assert len(await _listing(session)) == 8
     with pytest.raises(BrowserError, match="already 8 tabs"):
         await session.tab_open(site.ok("/"))
     await _until_closed(session, 8)
-    assert len([hit for hit in site.hits if "/popup?" in hit or hit.endswith("/popup")]) == 7
+    assert len([hit for hit in site.hits if "/popup?" in hit]) == 7
+
+
+async def test_one_click_opens_one_popup(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/popups"))
+    page = await session.click("#flood")
+    assert [note for note in page.notes if "new tab" in note] == [
+        f"a page opened a new tab t2: {site.ok('/popup')}"
+    ]
+    assert len(await _listing(session)) == 2
+    assert [hit for hit in site.hits if "/popup?" in hit] == [f"127.0.0.1:{site.port}/popup?n=0"]
+
+
+def _popups_asked_for(site: Site) -> list[str]:
+    return [hit for hit in site.hits if "/popup?" in hit]
+
+
+async def test_a_popup_nobody_clicked_for_asks_nothing(site: Site, session: BrowserSession) -> None:
+    blocked: list[str] = []
+    session.on_popup_blocked = blocked.append
+    opened = await session.goto(site.ok("/timed"))
+    await asyncio.sleep(0.5)
+    notes = opened.notes + (await session.snapshot()).notes
+    assert len(notes) == 1 and "without a click" in notes[0]
+    assert blocked == [site.ok("/popup?by=timer")]
+    assert _popups_asked_for(site) == []
+    assert len(await _listing(session)) == 1
+
+
+async def test_a_frame_outside_the_scope_opens_no_popup(
+    site: Site, session: BrowserSession
+) -> None:
+    blocked: list[str] = []
+    session.on_popup_blocked = blocked.append
+    await session.goto(site.ok("/with-ads"))
+    await asyncio.sleep(0.5)  # its timer
+    assert session._page is not None
+    for frame in session._page.frames[1:]:  # as the person does: the agent cannot reach them
+        await frame.locator("button").click()
+        await asyncio.sleep(0.5)
+        await session.snapshot()  # one answer each: the two addresses differ only in the query
+    assert _popups_asked_for(site) == []
+    assert blocked == [site.ok("/popup?by=ad-click"), site.ok("/popup?by=boxed")]
+    assert len(await _listing(session)) == 1
+
+
+async def test_a_key_of_the_tools_counts_as_a_click(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/popups"))
+    assert session._page is not None
+    await session._page.focus("#approved")
+    page = await session.press_key("Enter")
+    assert page.notes == (f"a page opened a new tab t2: {site.ok('/popup')}",)
 
 
 async def test_a_sealed_tab_beside_a_usable_one(site: Site, session: BrowserSession) -> None:
