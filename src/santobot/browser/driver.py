@@ -38,6 +38,7 @@ _ACTION_TIMEOUT_MS = 10_000
 _DEADLINE_S = 30.0
 _STOP_S = 5.0  # for a cancelled action to unwind, and for the browser to close
 _CLOSED = "the browser was closed"
+_ERROR_PAGE = re.compile("chrome-error:")  # where Chrome goes when a request fails
 _HOST = re.compile(r"[a-z0-9._-]+|[0-9a-f]*:[0-9a-f:.]+")
 _T = TypeVar("_T")
 _POLL_MS = 100
@@ -458,17 +459,7 @@ class BrowserSession:
 
     async def _move(self, move: Callable[[Any], Awaitable[object]]) -> PageSnapshot:
         """Move through history or reload, like any other navigation."""
-
-        async def act(page: Any) -> None:
-            assert self._browser is not None
-            try:
-                await move(page)
-            except self._browser.error:
-                # The error page of an aborted move lands late: blanking must come after it.
-                await page.wait_for_timeout(self.settle_ms)
-                raise
-
-        return await self._locked(act, leaving=True)
+        return await self._locked(move, leaving=True)
 
     async def _locked(
         self,
@@ -613,6 +604,8 @@ class BrowserSession:
                 raise BrowserError("a página não pôde ser carregada")
             if route_decision(url, True, True, self.is_allowed) == "continue":
                 return
+        if self._blocked is not None:
+            await self._error_page()
         self._blocked = None
         await self._blank()
         raise NavigationBlocked(url)
@@ -682,6 +675,15 @@ class BrowserSession:
         """Whether a frame's content may be read: same scope as a top-level navigation."""
         scoped = route_decision(url, True, True, self.is_allowed) == "continue"
         return scoped and not self.is_forbidden(url)
+
+    async def _error_page(self) -> None:
+        """Wait for the error page of a request that was failed, which can still be on its way.
+
+        Blanking before it lands leaves ``about:blank`` pending, to cut off the next navigation.
+        """
+        assert self._browser is not None
+        with contextlib.suppress(self._browser.error):  # none is coming: blank what is there
+            await self._page.wait_for_url(_ERROR_PAGE, wait_until="commit", timeout=_STOP_S * 1000)
 
     async def _blank(self) -> None:
         assert self._browser is not None

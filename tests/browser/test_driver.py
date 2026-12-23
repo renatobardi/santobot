@@ -172,6 +172,9 @@ class FakePage(Emitter):
     async def wait_for_load_state(self, state: str, **options: float) -> None:
         pass
 
+    async def wait_for_url(self, url: object, **options: object) -> None:
+        pass
+
     def set_default_timeout(self, ms: float) -> None:
         pass
 
@@ -707,3 +710,46 @@ async def test_an_internal_engine_is_not_a_selector_the_agent_may_use(
     ):
         with pytest.raises(BrowserError, match="not selector syntax"):
             await attempt
+
+
+# --- the error page of a blocked navigation may land after the navigation failed -------------
+
+
+class LateErrorPage(FakePage):
+    """As Chrome does under load, and as observed: the failed navigation returns before its
+    error page is in place. A navigation started meanwhile is cut off by it and yet lands
+    later, cutting off the one after."""
+
+    pending = ""  # what is still on its way
+
+    async def goto(self, url: str, wait_until: str = "load") -> None:
+        if self.pending.startswith("chrome-error:"):
+            self.url, self.pending = self.pending, url
+            raise FakeError(f"interrupted by another navigation to {self.url}")
+        if self.pending:
+            self.url, self.pending = self.pending, ""
+            if self.url != url:
+                raise FakeError(f"interrupted by another navigation to {self.url}")
+        try:
+            await super().goto(url, wait_until)
+        except FakeError:
+            self.url, self.pending = "about:blank", self.url
+            raise
+
+    async def wait_for_url(self, url: object, **options: object) -> None:
+        if self.pending:
+            self.url, self.pending = self.pending, ""
+
+
+@pytest.mark.parametrize("path", ["direct", "redirect"])
+async def test_a_block_is_over_only_once_the_blank_page_is_in_place(
+    session: FakeSession, path: str
+) -> None:
+    await session.goto(OK)
+    page = session.page
+    page.__class__ = LateErrorPage
+    page.redirects[OK + "chain"] = BAD
+    with pytest.raises(NavigationBlocked):
+        await session.goto(BAD if path == "direct" else OK + "chain")
+    assert page.url == "about:blank"
+    assert (await session.goto(OK)).url == OK
