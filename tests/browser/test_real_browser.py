@@ -47,6 +47,8 @@ class Site:
 
     port: int = 0
     hits: list[str] = field(default_factory=list)  # "<Host header><path>"
+    sent: dict[str, str | None] = field(default_factory=dict)  # path -> the cookies it came with
+    clicked: dict[str, str | None] = field(default_factory=dict)  # path -> its Sec-Fetch-User
 
     def ok(self, path: str) -> str:
         return f"http://127.0.0.1:{self.port}{path}"
@@ -68,10 +70,13 @@ def site() -> Iterator[Site]:
 
         def do_GET(self) -> None:
             state.hits.append(f"{self.headers['Host']}{self.path}")
+            state.sent[self.path] = self.headers.get("Cookie")
+            state.clicked[self.path] = self.headers.get("Sec-Fetch-User")
             if self.path == "/never":
                 time.sleep(120)  # a sub-resource that is never answered
                 return
             redirects = {
+                "/popup-away": state.other("/popup?by=redirect"),
                 "/redirect": state.other("/landing"),
                 "/chain": state.ok("/redirect"),
                 "/moved": state.ok("/"),
@@ -383,8 +388,45 @@ def site() -> Iterator[Site]:
                 "<button onclick=\"this.textContent='pressed'\">Press</button>"
             )
             pages["/private"] = pages["/private?box"] = "<button>TOPSECRET</button>"
+            opens = (
+                ("approved", f"window.open('{state.ok('/popup?q=1')}')"),
+                ("away", f"window.open('{state.other('/popup?q=1')}')"),
+                ("noopener", f"window.open('{state.other('/popup')}','_blank','noopener')"),
+                ("empty", "window.open()"),
+                ("blank", "window.open('about:blank').document.write('written')"),
+                ("redirect", f"window.open('{state.ok('/popup-away')}')"),
+                ("flood", f"for(let i=0;i<20;i++)window.open('{state.ok('/popup?n=')}'+i)"),
+            )
+            pages["/popups"] = "<title>Popups</title>" + "".join(
+                f'<button id={name} onclick="{script}">{name}</button>' for name, script in opens
+            )
+            pages["/popups"] += (
+                f"<form method=post target=_blank action='{state.ok('/popup?post')}'>"
+                "<button id=post>post</button></form>"
+            )
+            popup = state.ok("/popup?by=")
+            pages["/timed"] = (
+                f"<title>Timed</title><script>setTimeout(()=>window.open('{popup}timer'),200)"
+                "</script>"
+            )
+            pages["/popper"] = (  # an advertisement, say
+                f"<script>setTimeout(()=>window.open('{popup}ad-timer'),200)</script>"
+                f"<button onclick=\"window.open('{popup}ad-click')\">ad</button>"
+            )
+            pages["/with-ads"] = (
+                f"<title>Ads</title><iframe src='{state.other('/popper')}'></iframe>"
+                "<iframe sandbox='allow-scripts allow-popups' srcdoc=\""
+                f"<button onclick=window.open('{popup}boxed')>boxed</button>\"></iframe>"
+            )
+            pages["/closer"] = (
+                "<title>Closer</title>"
+                "<button id=b onclick='setTimeout(()=>window.close(),1500)'>bye</button>"
+            )
             body = pages.get(self.path, "<title>Other</title>other page").encode()
             self.send_response(200)
+            if self.path == "/popups":
+                self.send_header("Set-Cookie", "strict=1; SameSite=Strict; Path=/")
+                self.send_header("Set-Cookie", "lax=1; SameSite=Lax; Path=/")
             kind = "application/xhtml+xml" if self.path.endswith(".xhtml") else "text/html"
             self.send_header("Content-Type", f"{kind}; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -449,12 +491,9 @@ async def test_direct_and_clicked_off_scope_navigation_is_aborted(
     assert site.off_scope_hits() == []
 
 
-@pytest.mark.parametrize("selector", ["#pop", "#blank"])
-async def test_popups_load_nothing_and_are_closed(
-    site: Site, session: BrowserSession, selector: str
-) -> None:
+async def test_a_popup_off_scope_loads_nothing(site: Site, session: BrowserSession) -> None:
     await session.goto(site.ok("/"))
-    page = await session.click(selector)
+    page = await session.click("#pop")
     assert page.url == site.ok("/")
     assert not [hit for hit in site.hits if "/popup" in hit]
     assert session._browser is not None
@@ -2232,3 +2271,297 @@ async def test_a_huge_frame_outside_the_scope_costs_nothing(
     stall = await _longest_stall(look)
     await look
     assert stall < 1
+
+
+# --- tabs ----------------------------------------------------------------------------------
+
+
+async def _listing(session: BrowserSession) -> list[str]:
+    return (await session.tabs()).text.splitlines()
+
+
+def _pages(session: BrowserSession) -> list[Any]:
+    assert session._browser is not None
+    return list(session._browser.context.pages)
+
+
+async def _until_closed(session: BrowserSession, count: int) -> None:
+    """Popups that are closed go a moment after the action answered."""
+    async with asyncio.timeout(5):
+        while len(_pages(session)) != count:  # noqa: ASYNC110 - no event for one already gone
+            await asyncio.sleep(0.05)
+
+
+async def test_no_tab_is_made_in_front(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/popups"))
+    assert session._browser is not None
+
+    async def in_front() -> None:
+        raise AssertionError("Playwright makes its pages in front")
+
+    session._browser.context.new_page = in_front
+    page = await session.click("#approved")
+    assert page.notes == (f"a page opened a new tab t2: {site.ok('/popup')}",)
+    assert (await session.tab_open(site.ok("/form"))).title == "Form"
+    assert site.sent["/popup?q=1"] == "lax=1"  # guarded and cross-site all the same
+
+
+async def test_two_tabs_each_keep_their_state(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/"))
+    await session.type("#q", "kept here")
+    opened = await session.tab_open(site.ok("/form"))
+    assert (opened.title, opened.notes) == ("Form", ("now on tab t2",))
+    await session.type("#name", "Ada")
+    assert await _listing(session) == [
+        f't1: "Home" {site.ok("/")}',
+        f't2 (selected): "Form" {site.ok("/form")}',
+    ]
+    await session.tab_select("t1")
+    assert (await session.snapshot("#echo")).text == "kept here"
+    assert (await session.screenshot(selector="h1")).png
+    await session.tab_select("t2")
+    assert 'value="Ada"' in (await session.accessibility_tree()).text
+
+
+async def test_a_reference_of_one_tab_is_refused_in_another(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/form"))
+    first = _ref((await session.accessibility_tree()).text, "button", "Send")
+    await session.tab_open(site.ok("/form"))
+    with pytest.raises(BrowserError, match="stale or unknown reference"):
+        await session.click_ref(first)
+    second = _ref((await session.accessibility_tree()).text, "button", "Send")
+    assert first != second
+    await session.tab_select("t1")
+    with pytest.raises(BrowserError, match="stale or unknown reference"):
+        await session.click_ref(second)
+    assert "sent" in (await session.click_ref(first)).text  # still its own
+
+
+@pytest.mark.parametrize("selector", ["#approved", "#blank"])
+async def test_a_popup_to_an_approved_address_becomes_a_tab(
+    site: Site, session: BrowserSession, selector: str
+) -> None:
+    path = "/popups" if selector == "#approved" else "/"
+    await session.goto(site.ok(path))
+    page = await session.click(selector)
+    assert page.url == site.ok(path)
+    assert page.notes == (f"a page opened a new tab t2: {site.ok('/popup')}",)
+    listed = await _listing(session)
+    assert len(listed) == 2 and listed[1].startswith('t2: "Other" ' + site.ok("/popup"))
+    assert len(_pages(session)) == 2
+    assert len([hit for hit in site.hits if "/popup?" in hit or hit.endswith("/popup")]) == 1
+    await session.tab_select("t2")
+    assert (await session.snapshot()).text == "other page"
+
+
+@pytest.mark.parametrize("selector", ["#away", "#noopener", "#redirect"])
+async def test_a_popup_to_another_address_asks_nothing_of_it(
+    site: Site, session: BrowserSession, selector: str
+) -> None:
+    blocked: list[str] = []
+    session.on_popup_blocked = blocked.append
+    await session.goto(site.ok("/popups"))
+    page = await session.click(selector)
+    assert page.url == site.ok("/popups")
+    assert len(page.notes) == 1 and "was blocked: " + site.other("/popup") in page.notes[0]
+    assert len(blocked) == 1 and blocked[0].startswith(site.other("/popup"))
+    assert site.off_scope_hits() == []
+    await _until_closed(session, 1)
+    assert len(await _listing(session)) == 1
+
+
+@pytest.mark.parametrize("selector", ["#empty", "#blank", "#post"])
+async def test_a_popup_with_no_address_or_with_a_form_is_closed(
+    site: Site, session: BrowserSession, selector: str
+) -> None:
+    await session.goto(site.ok("/popups"))
+    page = await session.click(selector)
+    assert not [note for note in page.notes if "new tab" in note]
+    await _until_closed(session, 1)
+    assert len(await _listing(session)) == 1
+    assert not [hit for hit in site.hits if "/popup?" in hit]
+
+
+async def test_a_reopened_popup_is_not_taken_for_the_person_going_there(
+    site: Site, session: BrowserSession
+) -> None:
+    """A page chose the address, maybe in a frame of a site nobody approved."""
+    await session.goto(site.ok("/popups"))
+    await session.click("#approved")
+    assert site.sent["/popup?q=1"] == "lax=1"
+    assert site.clicked["/popup?q=1"] is None  # nor that someone clicked their way there
+
+
+async def test_popups_stop_at_the_limit(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/popups"))
+    for _ in range(9):
+        page = await session.click("#approved")
+    assert page.notes == ("popups beyond the limit of 8 tabs were closed",)
+    assert session.full
+    assert len(await _listing(session)) == 8
+    with pytest.raises(BrowserError, match="already 8 tabs"):
+        await session.tab_open(site.ok("/"))
+    await _until_closed(session, 8)
+    assert len([hit for hit in site.hits if "/popup?" in hit]) == 7
+
+
+async def test_one_click_opens_one_popup(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/popups"))
+    page = await session.click("#flood")
+    assert [note for note in page.notes if "new tab" in note] == [
+        f"a page opened a new tab t2: {site.ok('/popup')}"
+    ]
+    assert len(await _listing(session)) == 2
+    assert [hit for hit in site.hits if "/popup?" in hit] == [f"127.0.0.1:{site.port}/popup?n=0"]
+
+
+def _popups_asked_for(site: Site) -> list[str]:
+    return [hit for hit in site.hits if "/popup?" in hit]
+
+
+async def test_a_popup_nobody_clicked_for_asks_nothing(site: Site, session: BrowserSession) -> None:
+    blocked: list[str] = []
+    session.on_popup_blocked = blocked.append
+    opened = await session.goto(site.ok("/timed"))
+    await asyncio.sleep(0.5)
+    notes = opened.notes + (await session.snapshot()).notes
+    assert len(notes) == 1 and "without a click" in notes[0]
+    assert blocked == [site.ok("/popup?by=timer")]
+    assert _popups_asked_for(site) == []
+    assert len(await _listing(session)) == 1
+
+
+async def test_a_frame_outside_the_scope_opens_no_popup(
+    site: Site, session: BrowserSession
+) -> None:
+    blocked: list[str] = []
+    session.on_popup_blocked = blocked.append
+    await session.goto(site.ok("/with-ads"))
+    await asyncio.sleep(0.5)  # its timer
+    assert session._page is not None
+    for frame in session._page.frames[1:]:  # as the person does: the agent cannot reach them
+        await frame.locator("button").click()
+        await asyncio.sleep(0.5)
+        await session.snapshot()  # one answer each: the two addresses differ only in the query
+    assert _popups_asked_for(site) == []
+    assert blocked == [site.ok("/popup?by=ad-click"), site.ok("/popup?by=boxed")]
+    assert len(await _listing(session)) == 1
+
+
+async def test_a_key_of_the_tools_counts_as_a_click(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/popups"))
+    assert session._page is not None
+    await session._page.focus("#approved")
+    page = await session.press_key("Enter")
+    assert page.notes == (f"a page opened a new tab t2: {site.ok('/popup')}",)
+
+
+async def test_a_sealed_tab_beside_a_usable_one(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/sealed?next=1"))
+    await session.tab_open(site.ok("/form"))
+    await session.tab_select("t1")
+    await _person_types(session)
+    await session.tab_select("t2")
+    assert await _listing(session) == [
+        f"t1: (a password is filled in) {site.ok('/sealed')}",
+        f't2 (selected): "Form" {site.ok("/form")}',
+    ]
+    await session.type("#name", "Ada")
+    assert (await session.accessibility_tree()).text.count("hunter2") == 0
+    assert (await session.screenshot()).png
+    await session.tab_select("t1")
+    for act in (session.snapshot, session.screenshot, lambda: session.click("button")):
+        with pytest.raises(BrowserError, match="a password is filled in"):
+            await act()
+    for tab in ("t1", "t2"):
+        with pytest.raises(BrowserError, match="a password is filled in"):
+            await session.tab_close(tab)
+    await _person_types(session, "")  # signed in, or gave up
+    await session.tab_close("t1")
+    assert len(await _listing(session)) == 1
+
+
+async def test_a_stuck_tab_beside_a_usable_one(site: Site, session: BrowserSession) -> None:
+    await _hang(session, site)
+    await session.tab_open(site.ok("/form"))
+    session.tab_s = 2
+    started = time.monotonic()
+    listed = await _listing(session)
+    assert listed[0] == f"t1: (not answering) {site.ok('/hang')}"
+    await session.type("#name", "Ada")
+    await session.tab_select("t1")
+    await session.tab_select("t2")
+    assert (await session.snapshot()).title == "Form"
+    await session.tab_close("t1")
+    assert time.monotonic() - started < 15
+    await _until_closed(session, 1)
+
+
+async def test_a_page_cannot_close_a_tab_of_ours(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/closer"))
+    await session.click("#b")
+    await asyncio.sleep(2)  # Chrome closes only what a script opened, and no tab here was
+    assert await _listing(session) == [f't1 (selected): "Closer" {site.ok("/closer")}']
+
+
+@pytest.mark.parametrize("closed", [0, 1], ids=["background", "selected"])
+async def test_a_tab_closed_from_outside_the_tools(
+    site: Site, session: BrowserSession, closed: int
+) -> None:
+    await session.goto(site.ok("/"))
+    await session.tab_open(site.ok("/form"))
+    await _pages(session)[closed].close()  # as the person does, in the window
+    if closed:
+        with pytest.raises(BrowserError, match="the selected tab was closed"):
+            await session.click("#out")
+        await session.tab_select("t1")
+    assert (await session.snapshot()).title == ("Home" if closed else "Form")
+    assert len(await _listing(session)) == 1
+
+
+async def test_a_tab_redirected_off_scope_requests_nothing(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/"))
+    with pytest.raises(NavigationBlocked) as blocked:
+        await session.tab_open(site.ok("/chain"))
+    assert blocked.value.url == site.other("/landing")
+    assert site.off_scope_hits() == []
+    assert len(await _listing(session)) == 2
+
+
+async def test_closing_the_last_tab_and_the_session(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/"))
+    await session.tab_close("t1")
+    assert await _listing(session) == ['t2 (selected): "" about:blank']
+    assert (await session.goto(site.ok("/"))).title == "Home"
+
+
+async def test_the_tabs_of_one_agent_are_not_seen_by_another(
+    site: Site, tmp_path: Path, db: Database
+) -> None:
+    agents = AgentStore(db, tmp_path / "home")
+    first, second = agents.create("alpha"), agents.create("beta")
+
+    async def allow(*args: object, **kwargs: object) -> None:
+        pass
+
+    gate: Any = SimpleNamespace(require=allow, denies=lambda *args: False)
+    channel = detect_channel()
+    if channel is None:
+        pytest.skip("no Chrome or Edge installed")
+    manager = BrowserManager(agents=agents, gate=gate, channel=channel, headless=True)
+    registry = ToolRegistry()
+    register_browser_tools(registry, manager)
+    try:
+        await registry.call(first.id, "santo_browser_open", {"url": site.ok("/")})
+        await registry.call(first.id, "santo_browser_tab_open", {"url": site.ok("/form")})
+        await registry.call(second.id, "santo_browser_open", {"url": site.ok("/closer")})
+        other = await registry.call(second.id, "santo_browser_tabs", {})
+        assert other == f't1 (selected): "Closer" {site.ok("/closer")}'
+        with pytest.raises(ToolError, match="no tab with that id"):
+            await registry.call(second.id, "santo_browser_tab_select", {"id": "t2"})
+    finally:
+        await manager.close_all()

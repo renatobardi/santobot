@@ -13,7 +13,7 @@ import itertools
 import json
 import re
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
@@ -369,9 +369,11 @@ async def _require_small_process(session: Any) -> None:
 class References:
     """The latest snapshot's elements; numbers are never reused within a session."""
 
-    def __init__(self, allowed: Callable[[str], bool]) -> None:
+    def __init__(
+        self, allowed: Callable[[str], bool], numbers: Iterator[int] | None = None
+    ) -> None:
         self._allowed = allowed
-        self._numbers = itertools.count(1)
+        self._numbers = itertools.count(1) if numbers is None else numbers
         self._targets: dict[str, _Target] = {}
         self._main: Any = None  # the session of the top page's process
         # (loader, backend node) of every password field seen; a new document has a new loader.
@@ -379,16 +381,16 @@ class References:
         # (loader, "id" or "name", value) of those: a field put in the place of one is one.
         self._names: set[tuple[str, str, str]] = set()
         self._doubtful = False  # a press may have landed elsewhere since the last snapshot
+        # Held while node ids are in use: asking for a document again replaces them all.
+        self._dom = asyncio.Lock()
         self._sessions: list[Any] = []  # one per out-of-process frame
-
-    def forget(self) -> None:
-        """Drop what was noted about the pages: the browser is closing."""
-        self._secrets.clear()
-        self._names.clear()
-        self._doubtful = False
 
     def clear(self) -> None:
         self._targets = {}
+
+    @property
+    def saw_password(self) -> bool:
+        return bool(self._secrets)
 
     def _in_scope(self, frame: dict[str, Any]) -> bool:
         # The origin is what counts: about:blank and srcdoc inherit it, sandboxed and
@@ -396,6 +398,11 @@ class References:
         url = frame["url"]
         web = url.startswith(("http:", "https:"))
         return self._allowed(frame["securityOrigin"]) and (not web or self._allowed(url))
+
+    async def document_in_scope(self, cdp: Any, frame: str) -> bool:
+        """Whether ``frame``, of the session's process, holds a document in scope."""
+        found = (await _frames(cdp)).get(frame)
+        return found is not None and self._in_scope(found[1])
 
     async def snapshot(self, context: Any, page: Any, cdp: Any, selector: str | None) -> str:
         """Render the tree and replace the reference table with its elements."""
@@ -488,6 +495,10 @@ class References:
 
     async def _subtree(self, cdp: Any, selector: str) -> set[int]:
         """DOM node ids of the first element matching ``selector`` and everything in it."""
+        async with self._dom:
+            return await self._under(cdp, selector)
+
+    async def _under(self, cdp: Any, selector: str) -> set[int]:
         document = await cdp.send("DOM.getDocument", {"depth": 0})
         found = await cdp.send(
             "DOM.querySelector", {"nodeId": document["root"]["nodeId"], "selector": selector}
@@ -619,6 +630,10 @@ class References:
         Notes their password fields, as a "show password" button cannot change what they are.
         Returns whether one of them is filled in, which is all that is asked of its value.
         """
+        async with self._dom:
+            return await self._look_through(context, page, cdp)
+
+    async def _look_through(self, context: Any, page: Any, cdp: Any) -> bool:
         sessions: list[Any] = []
         try:
             frames = await self._every_frame(context, page, cdp, sessions)
@@ -933,7 +948,8 @@ class References:
 
     async def _within(self, target: _Target) -> set[int]:
         """The element and what is inside it, frames and what hangs from them left out."""
-        nodes = await _nodes(target.cdp)
+        async with self._dom:
+            nodes = await _nodes(target.cdp)
         parents = _parents(nodes)
         start = next(node["nodeId"] for node in nodes if node["backendNodeId"] == target.node)
         under = {start: True}
