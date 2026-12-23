@@ -58,6 +58,13 @@ _STATES = (
 
 TYPED_BY_PERSON = "password fields are typed by the person, not by the agent"
 OUTSIDE = "a frame outside the approved sites"
+# While the person signs in the agent only watches: whatever it could do or ask with the
+# password on the page is a way to learn it.
+WAITS = (
+    "a password is filled in on this page: the person finishes signing in. You can only look "
+    "(santo_browser_snapshot without a selector) or leave the page (santo_browser_open, back, "
+    "forward, reload)"
+)
 _MASK = "[password]"
 _MIN_MASKED = 4  # characters: hiding every "a" or "12" would blank the page
 # A field with one of these, or of type password, holds what only the person may type and see.
@@ -558,7 +565,7 @@ class References:
         change what they are, and the value is masked wherever the page puts it. ``starting``
         marks the look before an action: on a new top document the values are dropped then, so
         the action that led there is still masked.
-        Returns whether one of them is showing its content as text.
+        Returns whether one of them is filled in.
         """
         sessions: list[Any] = []
         try:
@@ -570,7 +577,7 @@ class References:
             roots: dict[Any, str] = {}  # one process each, and the frame at its root
             for frame, (session, _) in frames.items():
                 roots.setdefault(session, frame)
-            revealed = False
+            filled = False
             for session, root in roots.items():
                 nodes = await _nodes(session)
                 parents = _parents(nodes)
@@ -586,8 +593,8 @@ class References:
                     if frame != main and not self._in_scope(frames[frame][1]):
                         continue  # nothing is read from it
                     loader = frames[frame][1]["loaderId"]
-                    revealed |= await self._shows_secret(session, frame, loader, node)
-            return revealed
+                    filled |= await self._is_filled(session, frame, loader, node)
+            return filled
         finally:
             await _detach(sessions)
 
@@ -606,7 +613,7 @@ class References:
 
     async def _require_no_password(self, context: Any, page: Any, cdp: Any) -> None:
         if await self.survey(context, page, cdp):
-            raise RefError("the picture would show a password field that was revealed")
+            raise RefError(WAITS)
         if not self._values:
             return
         sessions: list[Any] = []
@@ -657,8 +664,8 @@ class References:
         self._names |= called
         return True
 
-    async def _shows_secret(self, cdp: Any, frame: str, loader: str, node: dict[str, Any]) -> bool:
-        """Note a password field, and tell whether what it holds is on the screen."""
+    async def _is_filled(self, cdp: Any, frame: str, loader: str, node: dict[str, Any]) -> bool:
+        """Note a password field, remember what it holds and tell whether it holds anything."""
         if not self._note(loader, node):
             return False
         world = await _world(cdp, frame)
@@ -666,7 +673,7 @@ class References:
         element = await self._object(target, target.node, world)
         value = str(await self._call(target, element, "function () { return this.value; }") or "")
         self._remember(value)
-        return bool(value) and _attributes(node).get("type") != "password"
+        return bool(value)
 
     async def is_secret(self, cdp: Any, element: Any) -> bool:
         """Whether the Playwright element is a field whose value only the person may see."""

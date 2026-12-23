@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
-from santobot.browser.refs import TYPED_BY_PERSON, References, RefError
+from santobot.browser.refs import TYPED_BY_PERSON, WAITS, References, RefError
 from santobot.paths import ensure_private_dir
 
 _MAX_TEXT = 20_000
@@ -231,7 +231,8 @@ class BrowserSession:
         return await self._locked(
             read=lambda page: _bounded(
                 self._refs.snapshot(self._browser_context(), page, self._cdp, selector)
-            )
+            ),
+            looking=selector is None,
         )
 
     async def click_ref(self, ref: str) -> PageSnapshot:
@@ -273,7 +274,7 @@ class BrowserSession:
             await self._survey()
             return await self._visible_text(page)
 
-        return await self._locked(read=read)
+        return await self._locked(read=read, looking=not (text or ref or selector))
 
     async def scroll(
         self, direction: str, amount: int, *, ref: str = "", selector: str = ""
@@ -354,6 +355,9 @@ class BrowserSession:
             assert self._browser is not None
             for number, field in enumerate(fields, 1):
                 await self._check_scope()  # the previous field may have moved the page
+                if number > 1 and await self._survey():  # the person may be typing by now
+                    failure = f"stopped at field {number}: {WAITS}"
+                    return
                 ref, selector = field.get("ref", ""), field.get("selector", "")
                 name = f"ref {ref}" if ref else f"selector {json.dumps(selector)}"
                 try:
@@ -460,6 +464,7 @@ class BrowserSession:
         *,
         read: Callable[[Any], Awaitable[str]] | None = None,
         leaving: bool = False,
+        looking: bool = False,
     ) -> PageSnapshot:
         """``_run`` as the only action on the page, and only until the deadline.
 
@@ -470,7 +475,7 @@ class BrowserSession:
 
         async def action() -> PageSnapshot:
             await self._ensure_page()
-            return await self._run(act, selector, read=read, leaving=leaving)
+            return await self._run(act, selector, read=read, leaving=leaving, looking=looking)
 
         closes = self._closes
         async with self._lock:
@@ -531,6 +536,7 @@ class BrowserSession:
         *,
         read: Callable[[Any], Awaitable[str]] | None = None,
         leaving: bool = False,
+        looking: bool = False,
     ) -> PageSnapshot:
         """Act on the page, then read it, turning any scope violation into an exception."""
         assert self._browser is not None
@@ -540,7 +546,9 @@ class BrowserSession:
                 self._blocked = None  # whatever happened on the page being left
             else:
                 await self._check_scope()  # something may have navigated since the last call
-                await self._survey(starting=True)  # before the agent can change the fields
+                # Before the agent can change the fields, and before it does anything else.
+                if await self._survey(starting=True) and not looking:
+                    raise BrowserError(WAITS)
             loading = False
             if act is not None:
                 await act(page)
@@ -618,11 +626,12 @@ class BrowserSession:
         # Masked before anything is cut, so that no part of a password survives the cut.
         return clean_text(self.redact(await self._on_element(page, "body", "inner_text")))
 
-    async def _survey(self, *, starting: bool = False) -> None:
+    async def _survey(self, *, starting: bool = False) -> bool:
+        """Note the password fields; whether one is filled in."""
         # No timeout of its own: only the deadline closes the browser, and a shorter one here
         # would fail every action on a hung page for ever, never reaching it.
         context = self._browser_context()
-        await self._refs.survey(context, self._page, self._cdp, starting=starting)
+        return await self._refs.survey(context, self._page, self._cdp, starting=starting)
 
     async def _read_element(self, page: Any, selector: str) -> str:
         element = await self._element(page, selector)
