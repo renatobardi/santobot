@@ -487,6 +487,58 @@ async def test_a_follow_up_of_an_open_work_item_runs(box: Box) -> None:
     assert box.messaging.may_run(box.enqueued[-1]) is None
 
 
+class Crash(BaseException):
+    """The process dies: nothing gets to handle it."""
+
+
+def die(*args: object, **kwargs: object) -> None:
+    raise Crash
+
+
+@pytest.mark.parametrize("where", ["firing", "skipping", "starting up"])
+async def test_a_crash_never_strands_a_follow_up(
+    box: Box, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    await box.create()
+    [followup] = box.followups()
+    box.clock.advance(minutes=5)
+    with monkeypatch.context() as patched:
+        if where == "firing":
+            box.on_enqueue = die
+        else:
+            patched.setattr(box.store, "add_run", die)
+        if where == "skipping":
+            box.agents.set_queue_paused("ana", True)
+        with pytest.raises(Crash):
+            if where == "starting up":
+                box.scheduler.start_up()
+            else:
+                await box.scheduler.tick()
+
+    [kept] = box.followups()  # still pending: nothing of the crashed attempt stayed
+    assert (kept.enabled, kept.next_run_at) == (True, followup.next_run_at)
+    box.on_enqueue = lambda: None
+    box.new_scheduler().start_up()  # the next time the app is opened
+    assert box.statuses(followup) == ["missed"]
+
+
+async def test_a_follow_up_that_fails_to_fire_is_not_tried_again(box: Box) -> None:
+    await box.create()
+    [followup] = box.followups()
+
+    def fail() -> None:
+        raise RuntimeError("disco cheio")
+
+    box.on_enqueue = fail
+    await box.fire()
+    assert box.statuses(followup) == ["failed"]
+    box.on_enqueue = lambda: None
+    await box.fire()
+    assert box.enqueued == []
+    assert box.followups() == []
+    assert len(box.audit.list(kind="routine.failed")) == 1
+
+
 # --- through the whole app ---------------------------------------------------------------------
 
 

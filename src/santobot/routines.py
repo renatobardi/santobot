@@ -498,9 +498,10 @@ class Scheduler:
                 )
         at = self._now()
         for routine in self._store.due(at):
-            self._store.advance(routine, at)
-            self._store.add_run(routine.id, "missed")
-            self._record("routine.missed", routine)
+            with self._as_one(routine):
+                self._store.advance(routine, at)
+                self._store.add_run(routine.id, "missed")
+                self._record("routine.missed", routine)
 
     async def tick(self) -> None:
         """Fire everything that is due."""
@@ -508,13 +509,24 @@ class Scheduler:
         at = self._now()
         for routine in self._store.due(at):
             try:
-                # Advance first, so that a crash while firing cannot fire it twice.
-                self._store.advance(routine, at)
-                self._fire(routine)
+                with self._as_one(routine):
+                    # Advance first, so that a crash while firing cannot fire it twice.
+                    self._store.advance(routine, at)
+                    self._fire(routine)
             except Exception as exc:
                 _log.exception("routine %s failed to fire", routine.id)
-                run_id = self._store.add_run(routine.id, "running")
-                self._close(routine, run_id, "failed", error=str(exc))
+                with self._as_one(routine):
+                    self._store.advance(routine, at)  # a follow-up's was rolled back
+                    run_id = self._store.add_run(routine.id, "running")
+                    self._close(routine, run_id, "failed", error=str(exc))
+
+    def _as_one(self, routine: Routine) -> contextlib.AbstractContextManager[None]:
+        """For a follow-up, which is removed once spent, leaving the pending state and getting
+        its run are one transaction: a crash in between leaves it pending.
+        """
+        if routine.origin is None:
+            return contextlib.nullcontext()
+        return self._store.transaction()
 
     async def run_forever(self) -> None:
         while not self._stopping.is_set():
@@ -605,7 +617,9 @@ class Scheduler:
                 self._store.delete(routine.id)
 
     def _remove_spent(self) -> None:
-        """Follow-ups do not pile up: what was missed or left behind by a crash goes."""
+        """Follow-ups do not pile up: what was missed goes, and so does one whose end nobody
+        reported, such as a task finished just before the app died.
+        """
         for routine in self._store.spent_followups():
             last = self._store.runs(routine.id, limit=1)[0]
             if last.status == "missed":
