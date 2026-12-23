@@ -437,6 +437,44 @@ async def test_the_screen_is_captured_after_a_countdown(
     assert len(grabs) == 2
 
 
+async def test_the_capture_leaves_the_page_when_the_server_drops_it(
+    site: Site, context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site.core.create_agent("Ana")
+    monkeypatch.setattr(site.core.screen, "grab", screens.grab)
+    page, errors = await launch(site, context)
+    await page.clock.install()
+    await page.goto(f"{site.origin}/agents/ana")
+    await page.evaluate(
+        """() => {
+            const make = window.createImageBitmap;
+            window.made = [];
+            window.createImageBitmap = async (blob) => {
+                const picture = await make(blob);
+                window.made.push(picture);
+                return picture;
+            };
+        }"""
+    )
+    await page.click("button:text('Perguntar sobre a tela')")
+    await page.wait_for_selector("#captura[width='1280']")
+    await page.fill("#marcar input[name=x]", "100")
+    await page.fill("#marcar input[name=y]", "50")
+    await page.fill("#marcar input[name=width]", "300")
+    await page.fill("#marcar input[name=height]", "200")
+    await page.click("button:text('Ver o recorte')")
+    await page.wait_for_selector("#recorte canvas[width]")
+
+    await page.clock.fast_forward(110_000)
+    await page.clock.run_for(1000)
+    assert await page.locator("#captura").count() == 1
+    await page.clock.fast_forward(10_000)  # by the clock, however few ticks there were
+    await page.wait_for_selector("#tela >> text=A captura expirou. Capture a tela de novo.")
+    assert await page.locator("#tela canvas, #marcar, #recorte").count() == 0
+    assert await page.evaluate("made.map((picture) => picture.width)") == [0, 0]
+    assert errors == []
+
+
 # --- notices ---------------------------------------------------------------------------------
 
 # Headless Chrome has no real notifications, and every page of it has the focus. This stands in

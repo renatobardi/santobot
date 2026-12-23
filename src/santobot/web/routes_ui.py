@@ -28,7 +28,7 @@ from santobot.permissions.modes import MODE_LABELS_PT
 from santobot.routines import Routine
 from santobot.runtime import NO_IMAGES
 from santobot.schedule import ScheduleError
-from santobot.screen import CaptureGone, ScreenError, read_crop, save_crop
+from santobot.screen import TTL_S, CaptureGone, ScreenError, read_crop, save_crop
 from santobot.timeutil import from_iso, local_tz
 from santobot.web.sse import event_stream
 
@@ -475,7 +475,7 @@ async def capture_screen(request: Request, core: CoreDep, agent_id: str) -> Resp
     except ScreenError as exc:
         raise Refused(str(exc)) from exc
     core.audit.record("screen.captured", agent_id=agent_id)
-    return _screen_view(request, core, agent_id, stage="mark", capture_id=capture.id)
+    return _screen_view(request, core, agent_id, stage="mark", capture_id=capture.id, seconds=TTL_S)
 
 
 @router.get("/agents/{agent_id}/screen/{capture_id}")

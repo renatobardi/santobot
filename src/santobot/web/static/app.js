@@ -332,7 +332,32 @@ async function paint(canvas) {
   if (canvas.id === "captura" && document.hidden) noteInTitle("(captura pronta) ");
 }
 
+// The server forgets the whole picture after a while, and so does the page, by the clock.
+const deadlines = new WeakMap(); // marking view -> when it is over
+
+function dropExpired() {
+  const view = document.getElementById("marcar");
+  if (!view) return;
+  if (!deadlines.has(view)) deadlines.set(view, Date.now() + Number(view.dataset.seconds) * 1000);
+  if (Date.now() < deadlines.get(view)) return;
+  for (const canvas of view.parentElement.querySelectorAll("canvas")) {
+    pictures.get(canvas)?.close();
+    canvas.width = canvas.height = 0;
+  }
+  const gone = document.createElement("p");
+  gone.className = "notice warn";
+  gone.setAttribute("role", "status");
+  gone.textContent = "A captura expirou. Capture a tela de novo.";
+  view.replaceWith(gone);
+  document.getElementById("recorte")?.remove();
+  document.getElementById("desistir")?.remove();
+}
+
+setInterval(dropExpired, 1000);
+document.addEventListener("visibilitychange", dropExpired);
+
 new MutationObserver(() => {
+  dropExpired(); // starts the clock of a view as soon as it is there
   for (const canvas of document.querySelectorAll("canvas[data-picture]")) {
     if (pictures.has(canvas)) continue;
     pictures.set(canvas, null);
