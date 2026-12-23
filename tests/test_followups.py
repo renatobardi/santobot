@@ -25,7 +25,7 @@ from santobot.permissions.engine import Effect, decide
 from santobot.permissions.modes import PermissionMode
 from santobot.permissions.policy import OrgPolicy
 from santobot.permissions.rules import Action, RuleKind, parse_rule
-from santobot.routines import Routine
+from santobot.routines import MAX_FOLLOWUPS_PER_ROOT, Routine
 from santobot.taskqueue import Task
 from santobot.timeutil import local_tz, to_iso, utcnow
 from santobot.tools import ToolError, ToolRegistry
@@ -336,6 +336,34 @@ async def test_the_persons_routine_runs_with_proactivity_off(box: Box) -> None:
     await box.fire()
     box.agents.set_proactive("ana", False)
     assert box.messaging.may_run(box.enqueued[0]) is None
+
+
+async def test_one_request_fires_at_most_twenty_follow_ups(box: Box) -> None:
+    for _ in range(2):
+        for _ in range(MAX_PENDING):
+            await box.create(later(box))
+        await box.fire()
+    assert len(box.enqueued) == MAX_FOLLOWUPS_PER_ROOT == 20
+    with pytest.raises(ToolError, match="20 retornos para este pedido"):
+        await box.create(later(box))
+    box.person_turn("ana")  # a new request has its own budget
+    await box.create(later(box))
+
+
+async def test_what_was_already_scheduled_beyond_twenty_does_not_fire(box: Box) -> None:
+    for _ in range(2):
+        for _ in range(MAX_PENDING - 1):
+            await box.create(later(box))
+        await box.fire()
+    for _ in range(3):  # 18 fired; creation counts firings, so these three are accepted
+        await box.create(later(box))
+    last = box.followups()[-1]
+    await box.fire()
+
+    assert len(box.enqueued) == MAX_FOLLOWUPS_PER_ROOT
+    assert box.statuses(last) == ["missed"]
+    [skipped] = box.audit.list(kind="routine.skipped")
+    assert "20 retornos para este pedido" in skipped.payload["reason"]
 
 
 # --- through the whole app ---------------------------------------------------------------------

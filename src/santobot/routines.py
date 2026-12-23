@@ -51,6 +51,9 @@ MAX_CHAIN = 3
 # How much of the previous routine's output goes into the next one's prompt.
 _MAX_CONTEXT = 4000
 _MAX_FILTER = 200
+# How many follow-ups one request (the wake root) may fire, however they are spread.
+MAX_FOLLOWUPS_PER_ROOT = 20
+FOLLOWUP_CEILING = f"limite de {MAX_FOLLOWUPS_PER_ROOT} retornos para este pedido atingido"
 # Text from outside must never drive edits that nobody approves.
 _EVENT_PRINT_EDITS = (
     "Disparada por acontecimento, a execução avulsa é sempre somente leitura: marque a opção."
@@ -220,6 +223,16 @@ class RoutineStore:
             (agent_id,),
         )
         return [_routine(row) for row in rows]
+
+    def followup_firings(self, root: int | None) -> int:
+        """How many follow-ups this request has fired; the audit outlives their rows."""
+        row = self._db.query_one(
+            "SELECT COUNT(*) AS n FROM events WHERE kind = 'routine.fired' "
+            "AND json_extract(payload, '$.origin') = 'followup' "
+            "AND json_extract(payload, '$.root') = ?",
+            (root,),
+        )
+        return int(row["n"])
 
     def now(self) -> datetime:
         return self._now()
@@ -616,6 +629,10 @@ class Scheduler:
             return self._skip(routine, cause, "o agente está pausado")
         if routine.origin is not None and not agent.proactive:
             return self._skip(routine, cause, "a proatividade do agente está desligada")
+        if routine.origin is not None:
+            root = json.loads(routine.origin).get("root")
+            if self._store.followup_firings(root) >= MAX_FOLLOWUPS_PER_ROOT:
+                return self._skip(routine, cause, FOLLOWUP_CEILING)
         editing = routine.runner == "print" and not routine.read_only
         if editing and routine.schedule_kind in EVENT_KINDS:  # stored before it was refused
             return self._skip(routine, cause, _EVENT_PRINT_EDITS)

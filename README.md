@@ -69,7 +69,7 @@ que não impede injeção de prompt: prefira rotinas com poucas permissões.
 
 **Proatividade**: o agente pode agendar o próprio retorno (`santo_followup_create`), uma rotina de
 uma vez marcada “criada pelo agente”, só para si: até 10 pendentes, de 60 s a 30 dias à frente, e
-no máximo 5 retornos seguidos. Em `ask` e `accept_edits` agendar e cancelar pedem aprovação; de
+no máximo 5 retornos seguidos e 20 disparos por pedido original seu. Em `ask` e `accept_edits` agendar e cancelar pedem aprovação; de
 `smart` para cima, não. O retorno roda com as permissões do momento em que roda, e o pedido volta
 marcado como dado não confiável. Se o pedido original veio de outro agente, a regra de quem pode
 acordar quem continua valendo. Cancele em Rotinas ou no painel do agente; a chave

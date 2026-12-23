@@ -13,7 +13,12 @@ from santobot.agents import AgentStore
 from santobot.audit import Audit
 from santobot.messaging import Messaging
 from santobot.redact import redact
-from santobot.routines import Routine, RoutineStore
+from santobot.routines import (
+    FOLLOWUP_CEILING,
+    MAX_FOLLOWUPS_PER_ROOT,
+    Routine,
+    RoutineStore,
+)
 from santobot.schedule import ScheduleError
 from santobot.tools import JsonDict, Tool, ToolError, ToolRegistry
 
@@ -81,6 +86,8 @@ def register_followup_tools(
         origin["followup"] = origin.get("followup", 0) + 1
         if origin["followup"] > MAX_CHAIN_DEPTH:
             raise ToolError(f"Limite de {MAX_CHAIN_DEPTH} retornos seguidos atingido.")
+        if routines.followup_firings(origin["root"]) >= MAX_FOLLOWUPS_PER_ROOT:
+            raise ToolError(f"{FOLLOWUP_CEILING[0].upper()}{FOLLOWUP_CEILING[1:]}.")
         routine = routines.create(
             agent_id,
             name=f"Retorno: {' '.join(request.split())[:_MAX_NAME]}",
