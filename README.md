@@ -70,7 +70,7 @@ redação: uma captura pode mostrar segredos que estejam na tela. A de `santo_sc
 o app aprovado (o resto fica preto); o que estiver visível nele vai junto.
 
 **Perguntar sobre a tela** (no painel do agente, extra `computer`): o clique captura o monitor
-principal (no Linux, a tela X inteira), você marca uma área, confere o recorte e escreve a pergunta.
+principal (no Linux, a tela X inteira: **todos os monitores**, não só o principal), você marca uma área, confere o recorte e escreve a pergunta.
 **Capturar em 5 segundos** dá tempo de trazer outra janela para a frente: a página conta (e mostra
 no título da aba), dá para cancelar, e fechar a página desiste; o período de silêncio vale no clique
 e de novo na hora da captura.
