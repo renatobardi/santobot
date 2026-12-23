@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import itertools
 import os
 import socket
 import time
-from collections.abc import Awaitable, Callable, Collection
+from collections import Counter
+from collections.abc import Awaitable, Callable, Collection, Iterator
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from santobot.agents import AgentStore
 from santobot.audit import Audit
+from santobot.browser.batch import register_batch, step_seen
 from santobot.browser.channels import detect_channel
 from santobot.browser.driver import (
     TABS_FULL,
@@ -23,6 +27,7 @@ from santobot.browser.driver import (
     BrowserUnavailable,
     NavigationBlocked,
     PageSnapshot,
+    site_of,
     url_host,
 )
 from santobot.computer.capture import png_size
@@ -30,7 +35,15 @@ from santobot.gate import Gate
 from santobot.paths import ensure_private_dir
 from santobot.permissions.rules import Action, RuleKind
 from santobot.redact import redact_url
-from santobot.tools import Image, JsonDict, Tool, ToolError, ToolRegistry, ToolResult
+from santobot.tools import (
+    Image,
+    JsonDict,
+    Tool,
+    ToolError,
+    ToolRegistry,
+    ToolResult,
+    caller_gone,
+)
 
 _Operation = Callable[[BrowserSession], Awaitable[PageSnapshot]]
 _REFUSED = " Refused while a password is filled in on the page: the person finishes signing in."
@@ -41,6 +54,9 @@ _MAX_TYPED = 2000
 _MAX_FIELDS = 20
 _KEEP_SHOTS = 20
 _MAX_SCROLL_PX = 5000
+_BATCH_RUNNING = "a batch of yours is running: call again once it has answered"
+# The agent whose batch this task is running: its steps are not other calls.
+_in_batch: ContextVar[str] = ContextVar("santobot_in_batch", default="")
 
 
 def _is_loopback(host: str) -> bool:
@@ -77,6 +93,8 @@ def _scope(url: str) -> str:
 class BrowserManager:
     """One browser session per agent, plus the hosts each one was let into."""
 
+    batch_budget_s = 120.0  # of work: what a person takes to answer is not counted
+
     def __init__(
         self,
         *,
@@ -87,7 +105,9 @@ class BrowserManager:
         session_factory: Callable[..., BrowserSession] = BrowserSession,
         forbidden_ports: Collection[int] = (),
         audit: Audit | None = None,
+        turn: Callable[[str], object] = lambda agent_id: 0,
     ) -> None:
+        """``turn(agent_id)`` changes when the agent's turn does, ``None`` once it is over."""
         self._agents = agents
         self._gate = gate
         self._channel = channel
@@ -99,10 +119,75 @@ class BrowserManager:
         # Scopes (see ``_scope``) that passed the gate; redirects and clicks may go there
         # without asking.
         self._hosts: dict[str, set[str]] = {}
+        self._turn = turn
+        self._changes: Counter[str] = Counter()  # of permissions, and browsers closed
+        # A batch has the agent's browser to itself: no other call may move it under a step.
+        self._calls: Counter[str] = Counter()
+        self._batching: set[str] = set()
+
+    @contextlib.contextmanager
+    def using(self, agent_id: str) -> Iterator[None]:
+        """Around every call that reaches the agent's browser."""
+        if _in_batch.get() == agent_id:
+            yield
+            return
+        if agent_id in self._batching:
+            raise ToolError(_BATCH_RUNNING)
+        self._calls[agent_id] += 1
+        try:
+            yield
+        finally:
+            self._calls[agent_id] -= 1
+
+    def check_free(self, agent_id: str) -> None:
+        """Whether a batch could start now."""
+        if agent_id in self._batching:
+            raise ToolError(_BATCH_RUNNING)
+        if self._calls[agent_id]:
+            raise ToolError("another call to your browser is still running: wait for its answer")
+
+    @contextlib.contextmanager
+    def batching(self, agent_id: str) -> Iterator[None]:
+        """Around a batch. Refused, never queued: waiting here could last for hours."""
+        self.check_free(agent_id)
+        self._batching.add(agent_id)
+        token = _in_batch.set(agent_id)
+        try:
+            yield
+        finally:
+            _in_batch.reset(token)
+            self._batching.discard(agent_id)
+
+    def watch(self, agent_id: str) -> Callable[[], str | None]:
+        """Why a batch that starts now may not take its next step, asked before each one."""
+        changes, turn = self._changes[agent_id], self._turn(agent_id)
+        paused = self._agents.get(agent_id).queue_paused
+        opened = False
+        gone = caller_gone.get()
+
+        def interrupted() -> str | None:
+            nonlocal opened
+            if gone is not None and gone.is_set():
+                return "nobody is waiting for the answer"
+            if self._changes[agent_id] != changes:
+                return "your permissions changed or your browser was closed"
+            if turn is None or self._turn(agent_id) != turn:
+                return "the request was cancelled or is over"
+            if not paused and self._agents.get(agent_id).queue_paused:
+                return "the agent was paused"
+            session = self._sessions.get(agent_id)
+            alive = session is not None and session.alive
+            if opened and not alive:
+                return "your browser was closed"
+            opened = alive
+            return None
+
+        return interrupted
 
     async def open(self, agent_id: str, url: str) -> PageSnapshot:
         await self._approve(agent_id, url)
-        return await self._following(agent_id, self._session(agent_id), lambda s: s.goto(url))
+        session = self._session(agent_id)
+        return await self._following(agent_id, session, lambda s: s.goto(url), url)
 
     async def open_tab(self, agent_id: str, url: str) -> PageSnapshot:
         existing = self._sessions.get(agent_id)
@@ -110,7 +195,16 @@ class BrowserManager:
             raise ToolError(TABS_FULL)
         await self._approve(agent_id, url)
         session = self._session(agent_id)
-        return await self._following(agent_id, session, lambda s: s.tab_open(url))
+        return await self._following(agent_id, session, lambda s: s.tab_open(url), url)
+
+    def site(self, agent_id: str) -> str | None:
+        """The site the agent's selected tab is on, if it has one."""
+        session = self._sessions.get(agent_id)
+        return None if session is None else session.site
+
+    def leading_away(self, agent_id: str) -> bool:
+        session = self._sessions.get(agent_id)
+        return session is not None and session.leading_away
 
     async def on_page(self, agent_id: str, operation: _Operation) -> PageSnapshot:
         """Run ``operation`` on the page the agent already has open."""
@@ -130,9 +224,14 @@ class BrowserManager:
         )
         return ToolResult(text, (Image(page.png, str(path)),))
 
-    def forget_agent(self, agent_id: str) -> None:
-        """Ask again from now on; call when an agent's permissions change."""
+    def forget_agent(self, agent_id: str, *, interrupts: bool = True) -> None:
+        """Ask again from now on; call when an agent's permissions change.
+
+        ``interrupts`` a batch under way, unless the change is a person's answer to it.
+        """
         self._hosts.pop(agent_id, None)
+        if interrupts:
+            self._changes[agent_id] += 1
 
     async def close_agent(self, agent_id: str) -> None:
         self.forget_agent(agent_id)
@@ -208,12 +307,19 @@ class BrowserManager:
             self._audit.record("browser.popup_blocked", agent_id=agent_id, payload=payload)
 
     async def _following(
-        self, agent_id: str, session: BrowserSession, operation: _Operation
+        self, agent_id: str, session: BrowserSession, operation: _Operation, named: str = ""
     ) -> PageSnapshot:
-        """Run ``operation``; if it was led off scope, ask about that URL and go there once."""
+        """Run ``operation``; if it was led off scope, ask about that URL and go there once.
+
+        ``named`` is the address the operation itself asked for, if it did.
+        """
+        before = session.site
         try:
             return await operation(session)
         except NavigationBlocked as blocked:
+            step, there = step_seen.get(), site_of(blocked.url)
+            if step is not None and not (named and site_of(named) == there):
+                step.led(elsewhere=there != before)
             await self._approve(agent_id, blocked.url)
             try:
                 return await session.goto(blocked.url, blocked.tab)
@@ -282,6 +388,15 @@ def _fields(arguments: JsonDict) -> list[dict[str, str]]:
     return list(fields)
 
 
+def _choice(arguments: JsonDict) -> tuple[str, str, JsonDict]:
+    """What ``select`` acts on, ``(ref, selector)``, and what it does there."""
+    ref, selector = _target(arguments)
+    given: JsonDict = {k: arguments[k] for k in ("value", "label", "checked") if k in arguments}
+    if len(given) != 1:
+        raise ToolError("give exactly one of 'value', 'label' or 'checked'")
+    return ref, selector, given
+
+
 def _shown(page: PageSnapshot) -> str:
     return f"Title: {page.title}\nURL: {page.url}\n\n{page.text}"
 
@@ -304,6 +419,8 @@ def _save_screenshot(folder: Path, png: bytes) -> Path:
 def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> None:
     text: JsonDict = {"type": "string", "minLength": 1}
     content: JsonDict = {"type": "string", "maxLength": _MAX_TYPED}
+    # What a step of a batch may be, and what its schema cannot say of its arguments.
+    checks: dict[str, Callable[[JsonDict], object]] = {}
 
     def tool(
         name: str,
@@ -313,10 +430,12 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         *,
         read_only: bool = False,
         show: Callable[[str, PageSnapshot], str | ToolResult] = lambda agent, page: _shown(page),
+        check: Callable[[JsonDict], object] = lambda arguments: None,
     ) -> None:
         async def handler(agent_id: str, arguments: JsonDict) -> str | ToolResult:
             try:
-                page = await run(agent_id, arguments)
+                with manager.using(agent_id):
+                    page = await run(agent_id, arguments)
             except BrowserUnavailable as error:
                 raise ToolError(str(error)) from error
             except ValueError as error:
@@ -327,11 +446,14 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
             if not page.notes:
                 return shown
             news = "".join(f"\n[{note}]" for note in page.notes)
+            if (step := step_seen.get()) is not None:
+                step.news = news
             if isinstance(shown, ToolResult):
                 return replace(shown, text=shown.text + news)
             return shown + news
 
         registry.register(Tool(name, description, schema, handler, read_only))
+        checks[name] = check
 
     tool(
         "santo_browser_open",
@@ -383,6 +505,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         "first match of a selector, and return the page." + _REFUSED,
         _schema([], ref=text, selector=text),
         click,
+        check=_target,
     )
     tool(
         "santo_browser_type",
@@ -393,6 +516,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         _schema(["text"], ref=text, selector=text, text=content),
         type_text,
         show=lambda agent, page: page.text,
+        check=_target,
     )
 
     async def wait(agent: str, args: JsonDict) -> PageSnapshot:
@@ -421,6 +545,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         ),
         wait,
         read_only=True,
+        check=lambda arguments: _optional_target(arguments, "text"),
     )
     # Not read-only: scrolling makes pages load more, mark things as seen and so on.
     tool(
@@ -436,6 +561,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
             selector=text,
         ),
         scroll,
+        check=_optional_target,
     )
 
     tool(
@@ -451,10 +577,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
     )
 
     async def select(agent: str, args: JsonDict) -> PageSnapshot:
-        ref, selector = _target(args)
-        given: JsonDict = {k: args[k] for k in ("value", "label", "checked") if k in args}
-        if len(given) != 1:
-            raise ToolError("give exactly one of 'value', 'label' or 'checked'")
+        ref, selector, given = _choice(args)
         target: JsonDict = {"ref": ref} if ref else {"selector": selector}
         return await manager.on_page(agent, lambda s: s.select(**target, **given))
 
@@ -477,6 +600,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
             checked={"type": "boolean"},
         ),
         select,
+        check=_choice,
     )
     field: JsonDict = _schema(["text"], ref=text, selector=text, text=content)
     tool(
@@ -489,6 +613,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         _schema(["fields"], fields={"type": "array", "items": field, "maxItems": _MAX_FIELDS}),
         fill,
         show=lambda agent, page: page.text,
+        check=_fields,
     )
 
     async def screenshot(agent: str, args: JsonDict) -> PageSnapshot:
@@ -505,6 +630,7 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         screenshot,
         read_only=True,
         show=manager.save_screenshot,
+        check=_optional_target,
     )
 
     tool(
@@ -563,3 +689,5 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
             _schema([]),
             _history(manager, move),
         )
+
+    register_batch(registry, manager, checks)

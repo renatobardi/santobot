@@ -10,6 +10,7 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -19,6 +20,10 @@ from santobot.db import Database
 from santobot.permissions.rules import Action, Rule, narrowest_rule
 from santobot.redact import redact, redact_obj
 from santobot.timeutil import to_iso, utcnow
+
+# For whoever budgets the time of its own work: when set, gets the seconds that each wait for a
+# person took in this task (and in those it starts).
+waited: ContextVar[list[float] | None] = ContextVar("santobot_waited", default=None)
 
 
 @dataclass(frozen=True)
@@ -106,6 +111,8 @@ class ApprovalBroker:
         self._raw[approval_id] = raw
         if covered_by is not None:
             self._standing[approval_id] = (tuple(actions), covered_by)
+        loop = asyncio.get_running_loop()
+        began = loop.time()
         try:
             return await waiter
         except asyncio.CancelledError:
@@ -115,6 +122,8 @@ class ApprovalBroker:
             self._waiters.pop(approval_id, None)
             self._raw.pop(approval_id, None)
             self._standing.pop(approval_id, None)
+            if (spent := waited.get()) is not None:
+                spent.append(loop.time() - began)
 
     def decide(
         self, approval_ids: Iterable[int], *, approve: bool, decided_by: str = "human"

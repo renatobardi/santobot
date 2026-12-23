@@ -88,6 +88,7 @@ async def test_every_santo_read_tool_of_the_category_is_registered(core: Core) -
         "santo_send_message",
         "santo_task_delegate",
         "santo_browser_open",
+        "santo_browser_batch",
         "santo_screen_capture",
     } <= names
     read_only = {tool.name for tool in core.tools.list() if tool.read_only}
@@ -340,7 +341,9 @@ async def test_permission_changes_forget_approved_sites_and_apps(
     forgotten: list[tuple[str, str]] = []
     for name in ("browser", "computer"):
         monkeypatch.setattr(
-            getattr(core, name), "forget_agent", lambda a, name=name: forgotten.append((name, a))
+            getattr(core, name),
+            "forget_agent",
+            lambda a, name=name, **kwargs: forgotten.append((name, a)),
         )
     core.add_rule(agent.id, "deny", "Browser(domain:a.com)")
     assert sorted(forgotten) == [("browser", agent.id), ("computer", agent.id)]

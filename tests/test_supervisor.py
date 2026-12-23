@@ -553,3 +553,40 @@ async def test_over_the_real_acp_adapter(tmp_path: Path, devin: FakeDevin) -> No
     assert chosen == {"outcome": "selected", "optionId": "allow_once"}
     assert "error" in answers["fs/write_text_file"]
     await app.close()
+
+
+async def test_a_turn_under_way_is_told_apart_from_a_cancelled_one(
+    app: App, devin: FakeDevin
+) -> None:
+    seen: list[int | None] = []
+    gate = Gate()
+    devin.script = gate
+    await app.supervisor.start()
+    assert app.supervisor.turn("ana") is None
+    task = app.supervisor.enqueue("ana", "um")
+    await gate.wait_turn()
+    seen.append(app.supervisor.turn("ana"))
+    cancel = asyncio.create_task(app.supervisor.cancel(task.id))
+    await asyncio.sleep(0.01)
+    seen.append(app.supervisor.turn("ana"))  # cancelled, though the turn is not over yet
+    gate.go.set()
+    await cancel
+    assert seen[0] is not None and seen[1] is None
+    assert app.supervisor.turn("zé") is None
+
+
+async def test_each_attempt_at_a_task_is_a_turn_of_its_own(app: App, devin: FakeDevin) -> None:
+    seen: list[int | None] = []
+
+    async def crash_once(provider: FakeProvider, prompt: str) -> None:
+        seen.append(app.supervisor.turn("ana"))
+        if len(seen) == 1:
+            await provider.crash()
+        await say_ok(provider, prompt)
+
+    devin.script = crash_once
+    await app.supervisor.start()
+    task = app.supervisor.enqueue("ana", "um")
+    await app.supervisor.wait_idle("ana")
+    assert app.queue.get(task.id).attempts == 2
+    assert None not in seen and seen[0] != seen[1]

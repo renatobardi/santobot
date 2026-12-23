@@ -186,13 +186,20 @@ class Core:
         self._permissions_changed(agent_id, {"categories": chosen})
 
     def add_rule(self, agent_id: str, effect: str, rule: str) -> AgentRule:
+        return self._add_rule(agent_id, effect, rule)
+
+    def _add_rule(
+        self, agent_id: str, effect: str, rule: str, *, interrupts: bool = True
+    ) -> AgentRule:
         # Stored canonical: a rule the engine cannot parse would be skipped, i.e. silently lost.
         canonical = parse_rule(rule).text
         before = self.agents.rules(agent_id)
         added = self.agents.add_rule(agent_id, effect, canonical)
         if effect != "allow" and added not in before:
             self.supervisor.permissions_tightened(agent_id)
-        self._permissions_changed(agent_id, {"rule_added": canonical, "effect": effect})
+        self._permissions_changed(
+            agent_id, {"rule_added": canonical, "effect": effect}, interrupts=interrupts
+        )
         return added
 
     def approve_always(self, approval_id: int, rule: str) -> AgentRule:
@@ -205,7 +212,8 @@ class Core:
         approval = next((a for a in self.approvals.pending() if a.id == approval_id), None)
         if approval is None or not self.approvals.covers(approval_id, wanted):
             raise ValueError("rule does not cover the request")
-        added = self.add_rule(approval.agent_id, "allow", wanted.text)
+        # An answer to what waits, so what waits goes on.
+        added = self._add_rule(approval.agent_id, "allow", wanted.text, interrupts=False)
         self.audit.record(
             "approval.rule_created",
             agent_id=approval.agent_id,
@@ -223,9 +231,11 @@ class Core:
             self._permissions_changed(agent_id, {"rule_removed": rule_id})
         return removed
 
-    def _permissions_changed(self, agent_id: str, payload: dict[str, object]) -> None:
+    def _permissions_changed(
+        self, agent_id: str, payload: dict[str, object], *, interrupts: bool = True
+    ) -> None:
         # Session-scoped approvals of sites and screen apps were granted under the old rules.
-        self.browser.forget_agent(agent_id)
+        self.browser.forget_agent(agent_id, interrupts=interrupts)
         self.computer.forget_agent(agent_id)
         self.audit.record("permissions.changed", agent_id=agent_id, payload=payload)
 
@@ -322,7 +332,7 @@ def build_core(
             detail={"arguments": arguments},
         )
 
-    tools = ToolRegistry(guard=guard_tool)
+    tools = ToolRegistry(guard=guard_tool, audit=audit)
 
     memory = MemoryStore(db)
     register_memory_tools(tools, memory)
@@ -342,7 +352,13 @@ def build_core(
     # The panel is where the human approves things: no agent may ever open it.
     panel_port = urlsplit(bridge_url).port
     assert panel_port is not None
-    browser = BrowserManager(agents=agents, gate=gate, audit=audit, forbidden_ports=(panel_port,))
+    browser = BrowserManager(
+        agents=agents,
+        gate=gate,
+        audit=audit,
+        forbidden_ports=(panel_port,),
+        turn=supervisor.turn,
+    )
     register_browser_tools(tools, browser)
     computer = ComputerController(
         gate=gate,

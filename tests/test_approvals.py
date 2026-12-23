@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from santobot.approvals import ApprovalBroker
+from santobot.approvals import ApprovalBroker, waited
 from santobot.audit import Audit
 from santobot.db import Database
 from santobot.permissions.rules import Action, Rule, RuleKind, parse_rule
@@ -268,3 +268,13 @@ async def test_the_second_action_may_be_the_one_that_names_the_rule(
     [approval] = broker.pending()
     assert broker.standing_rule(approval.id) == "Write(/work/notes.md)"
     task.cancel()
+
+
+async def test_the_time_spent_waiting_for_a_person_is_told(broker: ApprovalBroker) -> None:
+    spent: list[float] = []
+    waited.set(spent)  # this test's task and those it starts
+    task = await ask(broker)
+    await asyncio.sleep(0.05)
+    broker.decide([broker.pending()[0].id], approve=True)
+    assert await answer(task)
+    assert len(spent) == 1 and 0.04 < spent[0] < 5
