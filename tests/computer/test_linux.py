@@ -1235,3 +1235,55 @@ def test_a_window_of_nobody_below_counts_as_somebody_else() -> None:
         linux.Stacked(50, (0, 0, 100, 100), see_through=True), linux.Stacked(99, (0, 0, 5, 5))
     )[0]
     assert window.shows == ()
+
+
+def release_with(tmp_path: Path, *held: int, spare: int | None = 200) -> list[tuple[int, int]]:
+    """(keycode, down) of what releasing sends while the keys ``held`` are down."""
+    server = Server()
+    codes = {b"Shift_L": 50, b"Control_L": 37, b"Alt_L": 64, b"Super_L": 133, b"Meta_R": 108}
+    names: list[bytes] = []
+
+    def keysym(name: bytes) -> int:
+        names.append(name)
+        return 1000 + len(names) - 1
+
+    def keymap(display: int, keys: Any) -> int:
+        for code in held:
+            keys._obj[code // 8] |= 1 << (code % 8)
+        return 1
+
+    def limits(display: int, low: Any, high: Any) -> int:
+        low._obj.value, high._obj.value = 8, 255
+        return 1
+
+    def mapping(display: int, first: int, count: int, per: Any) -> int:
+        per._obj.value = 1
+        symbols = (ctypes.c_ulong * count)(*([5] * count))
+        if spare is not None:
+            symbols[spare - first] = 0
+        server.alive.append(symbols)
+        return ctypes.addressof(symbols)
+
+    server.x11.results.update(
+        XStringToKeysym=keysym,
+        XKeysymToKeycode=lambda display, sym: codes.get(names[sym - 1000], 0),
+        XQueryKeymap=keymap,
+        XDisplayKeycodes=limits,
+        XGetKeyboardMapping=mapping,
+    )
+    server.native(tmp_path).release_modifiers()
+    return [(call[1], call[2]) for call in server.named("XTestFakeKeyEvent")]
+
+
+@pytest.mark.parametrize("key", [133, 64, 108])
+def test_a_lone_menu_key_is_not_released_alone(tmp_path: Path, key: int) -> None:
+    """Super or Alt let go with nothing in between opens the overview or the menu bar."""
+    assert release_with(tmp_path, key) == [(200, 1), (200, 0), (key, 0)]
+
+
+def test_without_a_spare_key_control_is_what_goes_in_between(tmp_path: Path) -> None:
+    assert release_with(tmp_path, 133, spare=None) == [(37, 1), (37, 0), (133, 0)]
+
+
+def test_shift_and_control_need_nothing_in_between(tmp_path: Path) -> None:
+    assert release_with(tmp_path, 50, 37) == [(37, 0), (50, 0)]

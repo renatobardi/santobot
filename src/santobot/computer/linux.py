@@ -97,6 +97,7 @@ _FROM_PAGER = 2  # window managers honour activation requests that say so
 _XKB_CORE_KEYBOARD = 0x100
 _LOCK_MASK = 2
 _MAX_DESCENDANTS = 64
+_MENU_KEYSYMS = ("Alt_L", "Alt_R", "Meta_L", "Meta_R", "Super_L", "Super_R", "Hyper_L", "Hyper_R")
 _MAX_TOPLEVEL = 2048
 _INPUT_OUTPUT, _IS_VIEWABLE = 1, 2
 LAUNCH_ENVIRONMENT = (
@@ -251,17 +252,28 @@ class X11Native:
             self._display = None
 
     def release_modifiers(self) -> None:
-        """Let go of every modifier the person holds: ours are pressed one by one."""
+        """Let go of every modifier the person holds: ours are pressed one by one.
+
+        Super or Alt released with nothing in between opens the overview or a menu, so a key
+        that does nothing is tapped first, while it is still down.
+        """
         with self._locked() as display:
             keys = (ctypes.c_ubyte * 32)()  # one bit per keycode
             self._x11.XQueryKeymap(display, ctypes.byref(keys))
             codes = {
-                self._x11.XKeysymToKeycode(display, self._x11.XStringToKeysym(name.encode()))
+                name: self._x11.XKeysymToKeycode(display, self._x11.XStringToKeysym(name.encode()))
                 for name in _HELD_KEYSYMS
             }
-            for code in sorted(codes - {0}):
-                if keys[code // 8] & (1 << code % 8):
-                    self._xtst.XTestFakeKeyEvent(display, code, False, 0)
+            held = sorted(
+                {code for code in codes.values() if code and keys[code // 8] & (1 << code % 8)}
+            )
+            if any(codes[name] in held for name in _MENU_KEYSYMS):
+                mask = self.spare_keycode() or codes["Control_L"]
+                if mask:
+                    self._xtst.XTestFakeKeyEvent(display, mask, True, 0)
+                    self._xtst.XTestFakeKeyEvent(display, mask, False, 0)
+            for code in held:
+                self._xtst.XTestFakeKeyEvent(display, code, False, 0)
             self._x11.XSync(display, False)
 
     def stacked(self) -> list[Stacked]:
