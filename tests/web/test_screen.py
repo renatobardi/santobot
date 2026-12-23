@@ -400,3 +400,56 @@ async def test_an_agent_deleted_while_the_screen_was_being_captured_keeps_nothin
     assert (await site.post(BASE, hx=True)).status == 404
     assert not site.core.screen.pending
     assert site.core.audit.list(kind="screen.captured") == []
+
+
+async def test_a_linked_crops_folder_is_refused(site: Site, ana: str, tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    crop_id = f"{1:020d}-{1:06d}"
+    (elsewhere / f"{crop_id}.png").write_bytes(PNG)
+    folder = site.core.agents.agent_dir(ana)
+    try:
+        (folder / "crops").symlink_to(elsewhere, target_is_directory=True)
+    except OSError:
+        pytest.skip("cannot make links here")
+    before = elsewhere.stat().st_mode
+    with pytest.raises(screen.ScreenError):
+        screen.save_crop(folder, PNG)
+    with pytest.raises(screen.ScreenError):
+        screen.read_crop(folder, crop_id)
+    assert [p.name for p in elsewhere.iterdir()] == [f"{crop_id}.png"]
+    assert elsewhere.stat().st_mode == before
+
+
+async def test_a_linked_crop_is_not_read(site: Site, ana: str, tmp_path: Path) -> None:
+    folder = site.core.agents.agent_dir(ana)
+    screen.save_crop(folder, PNG)
+    (tmp_path / "other").write_bytes(b"not a crop")
+    crop_id = f"{1:020d}-{1:06d}"
+    try:
+        (folder / "crops" / f"{crop_id}.png").symlink_to(tmp_path / "other")
+    except OSError:
+        pytest.skip("cannot make links here")
+    with pytest.raises(screen.ScreenError):
+        screen.read_crop(folder, crop_id)
+
+
+async def test_pruning_takes_only_crops(site: Site, ana: str) -> None:
+    folder = site.core.agents.agent_dir(ana)
+    screen.save_crop(folder, PNG)
+    (folder / "crops" / "0-mine.png").write_bytes(PNG)
+    for _ in range(screen.KEEP):
+        screen.save_crop(folder, PNG)
+    assert (folder / "crops" / "0-mine.png").exists()
+    assert len(list((folder / "crops").glob("*.png"))) == screen.KEEP + 1
+
+
+async def test_a_crop_that_cannot_be_kept_is_said(site: Site, fake: Screen, tmp_path: Path) -> None:
+    shot = await take(site)
+    try:
+        (site.core.agents.agent_dir("ana") / "crops").symlink_to(tmp_path)
+    except OSError:
+        pytest.skip("cannot make links here")
+    reply = await send(site, shot)
+    assert reply.status == 422 and "não é uma pasta comum" in reply.text
+    assert site.core.screen.pending and site.core.queue.list("ana") == []

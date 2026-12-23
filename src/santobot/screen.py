@@ -39,15 +39,25 @@ class CaptureGone(ScreenError):
 
 def save_crop(folder: Path, png: bytes) -> str:
     """Keep ``png`` in the agent's ``folder`` and return the id it is asked for by."""
-    crops = ensure_private_dir(folder / "crops")
+    crops = ensure_private_dir(_crops(folder))  # checked first: it changes modes
     # Fixed-width fields, so that name order is age order.
     crop_id = f"{time.time_ns():020d}-{next(_sequence):06d}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(crops / f"{crop_id}.png", flags, 0o600), "wb") as file:
         file.write(png)
-    for old in sorted(crops.glob("*.png"))[:-KEEP]:
+    ours = [path for path in crops.glob("*.png") if _ID.fullmatch(path.stem)]
+    for old in sorted(ours)[:-KEEP]:
         old.unlink(missing_ok=True)
     return crop_id
+
+
+def _crops(folder: Path) -> Path:
+    """Where the crops of ``folder`` go: never through a link, which an agent could have left."""
+    crops = folder / "crops"
+    # Resolved, so that a junction of Windows is caught as well.
+    if crops.is_symlink() or crops.resolve() != folder.resolve() / "crops":
+        raise ScreenError("A pasta dos recortes deste agente não é uma pasta comum.")
+    return crops
 
 
 def delete_crops(folder: Path) -> None:
@@ -57,10 +67,9 @@ def delete_crops(folder: Path) -> None:
 
 def read_crop(folder: Path, crop_id: str) -> bytes:
     if _ID.fullmatch(crop_id):
-        try:
-            return (folder / "crops" / f"{crop_id}.png").read_bytes()
-        except FileNotFoundError:
-            pass
+        path = _crops(folder) / f"{crop_id}.png"
+        if not path.is_symlink() and path.is_file():
+            return path.read_bytes()
     raise ScreenError("O recorte da tela deste pedido não está mais guardado.")
 
 

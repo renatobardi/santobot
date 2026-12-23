@@ -530,7 +530,10 @@ async def ask_about_screen(
     png = _cut(core, agent_id, capture_id, {"x": x, "y": y, "width": width, "height": height})
     if not prompt.strip():
         raise Refused("Escreva a pergunta antes de enviar.")
-    crop_id = save_crop(core.agents.agent_dir(agent_id), png)
+    try:
+        crop_id = save_crop(core.agents.agent_dir(agent_id), png)
+    except ScreenError as exc:
+        raise Refused(str(exc)) from exc
     core.screen.drop(capture_id)  # nothing awaits since it was cut: it is used once
     size = png_size(png)
     core.audit.record(
