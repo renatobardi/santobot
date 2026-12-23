@@ -20,10 +20,6 @@ from santobot.runtime import ProviderFactory
 from santobot.web.app import create_app
 from santobot.web.auth import Keys
 
-# Fixed, so that a webhook keeps its address across restarts. In a range that IANA lists as
-# unassigned (28590-28999), below the ports any system hands out by itself (32768 and up).
-DEFAULT_PORT = 28657
-
 
 class PortUnavailable(Exception):
     """The port to serve on could not be had."""
@@ -97,7 +93,7 @@ async def serve(
     home: Path,
     *,
     command: Sequence[str] = ("devin",),
-    port: int = DEFAULT_PORT,
+    port: int = 0,  # a random one: see "--port" in the README before fixing it
     open_browser: bool = False,
     scripts: bool = False,
     provider_factory: ProviderFactory | None = None,

@@ -10,7 +10,7 @@ import pytest
 
 from santobot import __version__, cli
 from santobot.doctor import CheckResult, DoctorReport, Status
-from santobot.web.server import DEFAULT_PORT, Running
+from santobot.web.server import Running
 
 
 def test_version(capsys: pytest.CaptureFixture[str]) -> None:
@@ -85,7 +85,7 @@ def test_serve_prints_the_link(
         ready: Callable[[Running], None],
         scripts: bool = False,
     ) -> None:
-        assert port == DEFAULT_PORT
+        assert port == 0
         calls.append((home, open_browser, scripts))
         ready(Running("http://127.0.0.1:5/?token=abc", "abc", 5, scripts))
         raise KeyboardInterrupt
@@ -109,7 +109,7 @@ def test_serve_prints_the_link(
 @pytest.mark.parametrize(
     ("flags", "port"),
     [
-        ([], DEFAULT_PORT),
+        ([], 0),
         (["--port", "0"], 0),
         (["--port", "1024"], 1024),
         (["--port", "65535"], 65535),

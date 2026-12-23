@@ -13,7 +13,7 @@ from pathlib import Path
 from santobot import __version__, client
 from santobot.doctor import exit_code, render, run_doctor
 from santobot.paths import santobot_home
-from santobot.web.server import DEFAULT_PORT, PortUnavailable, Running, serve
+from santobot.web.server import PortUnavailable, Running, serve
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -58,9 +58,9 @@ def _parser() -> argparse.ArgumentParser:
     serve_.add_argument(
         "--port",
         type=_port,
-        default=DEFAULT_PORT,
+        default=0,
         metavar="N",
-        help=f"porta em 127.0.0.1, de 1024 a 65535 (padrão: {DEFAULT_PORT}; 0 sorteia uma)",
+        help="porta em 127.0.0.1, de 1024 a 65535 (padrão: 0, que sorteia uma a cada vez)",
     )
     serve_.add_argument("--open", action="store_true", help="abre o link no navegador")
     serve_.add_argument(

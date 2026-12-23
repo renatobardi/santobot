@@ -23,7 +23,7 @@ from santobot import credential as credential_module
 from santobot.db import Database
 from santobot.web import server
 from santobot.web.auth import Keys
-from santobot.web.server import DEFAULT_PORT, PortUnavailable, Running, serve
+from santobot.web.server import PortUnavailable, Running, serve
 from web import COOKIE, Reply, Site, eventually, fetch
 
 
@@ -143,9 +143,9 @@ def free_port() -> int:
     return port
 
 
-def test_the_port_is_fixed_by_default() -> None:
-    assert DEFAULT_PORT == 28657
-    assert inspect.signature(serve).parameters["port"].default == DEFAULT_PORT
+def test_nobody_can_tell_the_default_port_beforehand() -> None:
+    """A page served on a known address before us could leave a service worker waiting there."""
+    assert inspect.signature(serve).parameters["port"].default == 0
 
 
 async def test_port_zero_asks_the_system_for_a_random_one(tmp_path: Path) -> None:
@@ -181,7 +181,7 @@ async def test_everything_follows_the_chosen_port(
     await browser.post("/agents/ana/messages", "prompt=oi")
     await eventually(lambda: bool(devin.spawned and devin.last.prompts))
     assert devin.last.mcp_servers[0].env["SANTOBOT_BRIDGE_URL"] == f"http://127.0.0.1:{port}"
-    for host, status in ((f"localhost:{port}", 200), (f"127.0.0.1:{DEFAULT_PORT}", 400)):
+    for host, status in ((f"localhost:{port}", 200), (f"127.0.0.1:{port - 1}", 400)):
         reply = await asyncio.to_thread(
             fetch, port, "GET", "/", headers={**browser._headers, "Host": host}
         )
