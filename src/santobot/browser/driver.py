@@ -190,6 +190,12 @@ def _address(url: str) -> str:
     return shown if len(shown) <= _MAX_ADDRESS else shown[:_MAX_ADDRESS] + "…"
 
 
+def _give_up(task: asyncio.Future[Any]) -> None:
+    """Cancel without waiting: it may not let go. What it ends with is taken all the same."""
+    task.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
+    task.cancel()
+
+
 def _overlap(box: Mapping[str, float] | None, area: Mapping[str, float]) -> dict[str, float] | None:
     """The part of ``box`` inside ``area``, both as Playwright boxes; ``None`` if there is none."""
     if box is None:
@@ -980,7 +986,7 @@ class BrowserSession:
         task = asyncio.ensure_future(survey)
         done, _ = await asyncio.wait({task}, timeout=self.tab_s)
         if not done:
-            task.cancel()
+            _give_up(task)
             return tab.refs.saw_password
         try:
             return task.result()
@@ -1001,7 +1007,7 @@ class BrowserSession:
         name = f"{tab.id} (selected)" if tab is self._selected else tab.id
         if done:
             return f"{name}: {task.result()}"
-        task.cancel()  # not awaited: it may not let go either
+        _give_up(task)
         return f"{name}: (not answering) {_address(str(tab.page.url))}"
 
     async def _glance(self, tab: Tab) -> str:

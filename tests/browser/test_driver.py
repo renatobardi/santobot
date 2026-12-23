@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -1167,3 +1168,23 @@ async def test_a_survey_does_not_replace_the_node_ids_a_snapshot_is_using() -> N
 
         _, found = await asyncio.gather(refs.survey(None, page, cdp), snapshot_of_a_part())
         assert found == {7}
+
+
+async def test_a_look_given_up_on_leaves_no_error_unheard(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.tab_s = 0.01
+
+    async def late(*args: object) -> bool:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("the page was gone by then") from None
+        return False
+
+    session._refs.survey = late  # type: ignore[method-assign]
+    unheard: list[object] = []
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: unheard.append(context))
+    assert "not answering" in (await session.tabs()).text
+    await asyncio.sleep(0.01)
+    gc.collect()
+    assert unheard == []
