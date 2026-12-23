@@ -469,6 +469,15 @@ async def test_a_tab_is_sent_alone_and_what_follows_is_checked(screen: Screen) -
         {"key": "space"},
         {"key": "v", "modifiers": ["cmd"]},
         {"key": "v", "modifiers": ["ctrl"]},
+        {"key": "a", "modifiers": ["alt"]},
+        {"key": "e", "modifiers": ["ctrl", "alt"]},
+        {"key": "y", "modifiers": ["ctrl"]},
+        {"key": "backspace", "modifiers": ["alt"]},
+        {"key": "tab", "modifiers": ["ctrl"]},
+        {"key": "enter", "modifiers": ["shift"]},
+        {"key": "delete"},
+        {"key": "left"},
+        {"key": "f5"},
     ],
 )
 async def test_keys_that_write_are_refused_in_a_secure_field(
@@ -480,11 +489,16 @@ async def test_keys_that_write_are_refused_in_a_secure_field(
     assert screen.backend.events == []
 
 
-@pytest.mark.parametrize("key", ["tab", "enter", "escape", "backspace"])
-async def test_other_keys_still_work_in_a_secure_field(screen: Screen, key: str) -> None:
+@pytest.mark.parametrize(
+    ("key", "modifiers"),
+    [("tab", []), ("tab", ["shift"]), ("enter", []), ("escape", []), ("backspace", [])],
+)
+async def test_the_listed_keys_work_in_a_secure_field(
+    screen: Screen, key: str, modifiers: list[str]
+) -> None:
     screen.ui.focus_on = screen.ui.password
-    await screen.call("santo_screen_key", {"key": key})
-    assert screen.backend.events == [("key", key, ())]
+    await screen.call("santo_screen_key", {"key": key, "modifiers": modifiers})
+    assert screen.backend.events == [("key", key, tuple(modifiers))]
 
 
 async def test_ordinary_typing_goes_on_when_nothing_has_the_focus(screen: Screen) -> None:

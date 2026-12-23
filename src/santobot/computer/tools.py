@@ -86,6 +86,10 @@ _UNREADABLE = "não foi possível ler os elementos da tela: tente de novo"
 _NOT_FOCUSED = "o foco não está no elemento pedido"
 _UNTOLD = "não foi possível saber se o foco é um campo de senha"
 _SECURE = "é um campo seguro (senha): quem digita nele é a pessoa"
+# The only keys that may be pressed with a password field in focus.
+_HARMLESS_KEYS = frozenset(
+    [("tab", ()), ("tab", ("shift",)), ("enter", ()), ("escape", ()), ("backspace", ())]
+)
 _SETTLE_S = 0.1  # after a tab or a newline, for the focus to show where it went
 _NO_ELEMENTS = "a leitura de elementos da tela não é suportada neste sistema"
 _PREVIEW = 200
@@ -807,9 +811,8 @@ class ComputerController:
         produces_text = key not in SPECIAL_KEYS and set(modifiers) <= {"shift"}
         shown = "(caractere)" if produces_text else key
         record = {"tool": "santo_screen_key", "app": app.target, **detail, "key": shown}
-        # What would put something into the field: a character, the space bar or a paste.
-        writes = produces_text or (key == "space" and set(modifiers) <= {"shift"})
-        writes = writes or (key.lower() == "v" and bool({"cmd", "ctrl"} & set(modifiers)))
+        # Anything else may put something into a field: alt+a, ctrl+y, a paste...
+        writes = (key, modifiers) not in _HARMLESS_KEYS
         await self._send(
             backend,
             app,
