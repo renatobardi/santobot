@@ -13,6 +13,7 @@ from pathlib import Path
 import uvicorn
 from fastapi import FastAPI
 
+from santobot import credential
 from santobot.core import build_core
 from santobot.runtime import ProviderFactory
 from santobot.web.app import create_app
@@ -59,6 +60,7 @@ class Running:
     url: str  # opens the UI, once
     token: str
     port: int
+    scripts: bool = False
 
 
 async def serve(
@@ -66,6 +68,7 @@ async def serve(
     *,
     command: Sequence[str] = ("devin",),
     open_browser: bool = False,
+    scripts: bool = False,
     provider_factory: ProviderFactory | None = None,
     ready: Callable[[Running], None] | None = None,
 ) -> None:
@@ -81,18 +84,24 @@ async def serve(
             provider_factory=provider_factory,
         )
         try:
+            credential.discard(home)  # a crash leaves it, and this run may not write another
             keys = Keys()
-            for secret in (keys.launch, keys.session, keys.csrf):
+            for secret in (keys.launch, keys.session, keys.csrf, keys.cli):
                 core.audit.add_secret(secret)
-            running = Running(f"http://127.0.0.1:{port}/?token={keys.launch}", keys.launch, port)
+            url = f"http://127.0.0.1:{port}/?token={keys.launch}"
+            running = Running(url, keys.launch, port, scripts)
 
             def started() -> None:
+                if scripts:
+                    credential.write(home, url=f"http://127.0.0.1:{port}", token=keys.cli)
                 if ready is not None:
                     ready(running)
                 if open_browser:
                     webbrowser.open(running.url)
 
-            server = WebServer(create_app(core, keys=keys, port=port), on_started=started)
+            server = WebServer(
+                create_app(core, keys=keys, port=port, scripts=scripts), on_started=started
+            )
             await core.start()
             serving = asyncio.create_task(server.serve(sockets=[sock]))
             try:
@@ -101,5 +110,7 @@ async def serve(
                 server.should_exit = True
                 await serving
                 raise
+            finally:
+                credential.remove(home, keys.cli)
         finally:
             await core.stop()

@@ -74,20 +74,26 @@ def test_doctor_colour_on_a_terminal(
 def test_serve_prints_the_link(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    calls: list[tuple[Path, bool]] = []
+    calls: list[tuple[Path, bool, bool]] = []
 
     async def fake_serve(
-        home: Path, *, open_browser: bool, ready: Callable[[Running], None]
+        home: Path, *, open_browser: bool, ready: Callable[[Running], None], scripts: bool = False
     ) -> None:
-        calls.append((home, open_browser))
-        ready(Running("http://127.0.0.1:5/?token=abc", "abc", 5))
+        calls.append((home, open_browser, scripts))
+        ready(Running("http://127.0.0.1:5/?token=abc", "abc", 5, scripts))
         raise KeyboardInterrupt
 
     monkeypatch.setattr(cli, "serve", fake_serve)
     monkeypatch.setenv("SANTOBOT_HOME", str(tmp_path / "padrao"))
     assert cli.main(["serve"]) == 0
     assert cli.main(["serve", "--home", str(tmp_path), "--open"]) == 0
-    assert calls == [(tmp_path / "padrao", False), (tmp_path, True)]
-    first, second, *_ = capsys.readouterr().out.splitlines()
+    assert calls == [(tmp_path / "padrao", False, False), (tmp_path, True, False)]
+    plain = capsys.readouterr().out
+    assert "em seu nome" not in plain
+    first, second, *_ = plain.splitlines()
     assert first == "SantoBot em http://127.0.0.1:5/?token=abc"
     assert "Ctrl-C" in second
+    assert cli.main(["serve", "--scripts"]) == 0
+    assert calls[-1] == (tmp_path / "padrao", False, True)
+    warning = capsys.readouterr().out.splitlines()[2]
+    assert "em seu nome" in warning and "Total (perigoso)" in warning
