@@ -259,6 +259,21 @@ def site() -> Iterator[Site]:
                 "<div style=position:relative><button id=plain>Plain</button>"
                 "<div style=position:absolute;inset:0></div></div>"
             )
+            pages["/mirrored"] = (
+                "<title>Mirrored</title><label>Secret <input id=pw type=password></label>"
+                "<input id=user aria-label=User><button id=eye onclick=\"pw.type='text';"
+                "mirror.textContent=pw.value; document.title=pw.value; user.value=pw.value;"
+                "history.replaceState(null,'','?was='+pw.value)\">Show</button>"
+                "<button aria-labelledby=pw>go</button><p id=mirror></p>"
+            )
+            swap = "const n=document.createElement('input'); n.value=pw.value;"
+            swap += "n.setAttribute('aria-label','Swapped');"
+            for kind, copy in (("id", "n.id=pw.id;"), ("name", "n.name=pw.name;"), ("bare", "")):
+                pages[f"/swap-{kind}"] = (
+                    "<title>Swap</title><input id=pw name=secret type=password>"
+                    f'<button id=eye onclick="{swap}{copy} pw.replaceWith(n)">Show</button>'
+                )
+            pages["/says"] = "<title>hunter2</title><p>hunter2</p>"
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
                 f"<iframe src='{state.other('/inner?away')}'></iframe>"
@@ -1260,10 +1275,10 @@ async def test_a_page_that_cannot_be_looked_through_can_be_left(
     await session.goto(site.ok("/form"))
     survey = session._refs.survey
 
-    async def broken_on_the_form(context: object, page: Any, cdp: object) -> Any:
+    async def broken_on_the_form(context: object, page: Any, cdp: object, **kwargs: bool) -> Any:
         if page.url.endswith("/form") and not left:
             raise BrowserError("the page cannot be looked through")
-        return await survey(context, page, cdp)
+        return await survey(context, page, cdp, **kwargs)
 
     left = False
     session._refs.survey = broken_on_the_form  # type: ignore[method-assign]
@@ -1278,9 +1293,9 @@ async def test_a_page_that_cannot_be_looked_through_can_be_left(
     before = broken_on_the_form
     calls: list[str] = []
 
-    async def noting(context: object, page: Any, cdp: object) -> Any:
+    async def noting(context: object, page: Any, cdp: object, **kwargs: bool) -> Any:
         calls.append(page.url)
-        return await before(context, page, cdp)
+        return await before(context, page, cdp, **kwargs)
 
     session._refs.survey = noting  # type: ignore[method-assign]
     await actions[leave]()
@@ -1405,3 +1420,79 @@ async def test_a_hung_page_can_be_left_at_once(site: Site, session: BrowserSessi
     started = time.monotonic()
     assert (await session.goto(site.other("/landing"))).title == "Other"
     assert time.monotonic() - started < 8
+
+
+# --- the value of a password is kept from whatever the page shows it in ---------------------
+
+_MARK = "[password]"
+
+
+async def _person_types(session: BrowserSession, value: str = "hunter2") -> None:
+    assert session._page is not None
+    await session._page.fill("#pw", value)
+
+
+async def test_a_password_shown_elsewhere_on_the_page_never_reaches_the_agent(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/mirrored"))
+    await _person_types(session)
+    tree = (await session.accessibility_tree()).text
+    pages = [await session.click_ref(_ref(tree, "button", "Show"))]
+    pages.append(await session.accessibility_tree())
+    pages.append(await session.snapshot())
+    pages.append(await session.snapshot("#mirror"))
+    pages.append(await session.wait(text=_MARK))
+    for page in pages:
+        assert "hunter2" not in f"{page.title} {page.url} {page.text}", page
+    assert f'button "{_MARK}"' in pages[1].text
+    assert pages[3].text == _MARK and pages[3].title == _MARK
+    with pytest.raises(BrowserError, match="timed out") as waited:
+        await session.wait(text="hunter2", timeout_s=1)  # a guess is not confirmed
+    assert _MARK not in str(waited.value)
+    report = await session.fill([{"selector": "#mirror + *, #user", "text": "hunter2"}])
+    assert "hunter2" not in report.text
+    with pytest.raises(BrowserError, match="password"):
+        await session.screenshot()
+
+
+async def test_a_short_password_does_not_blank_the_page(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/mirrored"))
+    await _person_types(session, "abc")
+    await session.snapshot()
+    assert "abc" in (await session.click("#eye")).text
+
+
+@pytest.mark.parametrize("kind", ["id", "name", "bare"])
+async def test_a_field_replaced_by_a_show_button(
+    site: Site, session: BrowserSession, kind: str
+) -> None:
+    await session.goto(site.ok(f"/swap-{kind}"))
+    await _person_types(session)
+    tree = (await session.click("#eye")).text
+    tree = (await session.accessibility_tree()).text
+    assert "hunter2" not in tree
+    ref = _ref(tree, "textbox", "Swapped")
+    with pytest.raises(BrowserError, match="password"):
+        await session.screenshot()
+    if kind != "bare":  # nothing says the new field is the same one
+        with pytest.raises(BrowserError, match=_PASSWORD):
+            await session.type_ref(ref, "guess")
+        with pytest.raises(BrowserError, match=_PASSWORD):
+            await session.type("[aria-label=Swapped]", "guess")
+
+
+async def test_passwords_are_forgotten_with_the_page_and_the_browser(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/eye"))  # its field holds hunter2
+    await session.snapshot()
+    await session.goto(site.ok("/says"))
+    await session.snapshot()
+    assert (await session.snapshot()).text == "hunter2"
+    await session.goto(site.ok("/eye"))
+    await session.snapshot()
+    await session.close()
+    assert session._refs.redact("hunter2") == "hunter2"

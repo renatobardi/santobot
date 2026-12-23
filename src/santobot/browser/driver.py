@@ -261,9 +261,12 @@ class BrowserSession:
                 await asyncio.wait_for(waiting, timeout_s)
             except TimeoutError:
                 await self._check_scope()
-                what = f"the text {text!r}" if text else ref or selector or "the page to load"
+                # Not quoted back: masked, a right guess of a password would show as such.
+                wanted = "the text" if text else "the element"
+                what = wanted if text or ref or selector else "the page to load"
                 raise BrowserError(f"timed out after {timeout_s:g} s waiting for {what}") from None
-            return clean_text(await self._on_element(page, "body", "inner_text"))
+            await self._survey()
+            return await self._visible_text(page)
 
         return await self._locked(read=read)
 
@@ -371,6 +374,7 @@ class BrowserSession:
                     if value is None:
                         shown = "(password field: not shown)"
                     else:
+                        value = self.redact(value)
                         cut = "…" if len(value) > _MAX_HELD else ""
                         shown = json.dumps(value[:_MAX_HELD] + cut, ensure_ascii=False)
                 lines.append(f"{number}. {name}: {shown}")
@@ -407,6 +411,10 @@ class BrowserSession:
 
         snapshot = await self._locked(read=read)
         return replace(snapshot, png=png)
+
+    def redact(self, text: str) -> str:
+        """``text`` without the passwords seen on the page, for whatever goes to the agent."""
+        return self._refs.redact(text)
 
     async def close(self) -> None:
         """Shut the browser down, giving up on whatever action is using it."""
@@ -478,7 +486,10 @@ class BrowserSession:
                 )
             if task.cancelled():
                 raise BrowserError(_CLOSED)
-            return task.result()
+            try:
+                return task.result()
+            except BrowserError as error:
+                raise BrowserError(self.redact(str(error))) from error
 
     async def _appears(self, page: Any, text: str, ref: str, selector: str) -> None:
         """Return once what is awaited is there, or a blocked navigation ends the wait."""
@@ -495,7 +506,8 @@ class BrowserSession:
                         await self._on_element(page, selector, "is_visible")
                     )
                 elif text:
-                    shown = await self._on_element(page, "body", "inner_text")
+                    await self._survey()
+                    shown = self.redact(await self._on_element(page, "body", "inner_text"))
                     found = wanted in " ".join(shown.split())
                 else:
                     await page.wait_for_load_state("load")
@@ -522,7 +534,7 @@ class BrowserSession:
                 self._blocked = None  # whatever happened on the page being left
             else:
                 await self._check_scope()  # something may have navigated since the last call
-                await self._survey()  # notes password fields before the agent can change them
+                await self._survey(starting=True)  # before the agent can change the fields
             if act is not None:
                 await act(page)
                 await page.wait_for_timeout(self.settle_ms)
@@ -534,7 +546,7 @@ class BrowserSession:
             elif selector is not None:
                 text = await self._read_element(page, selector)
             else:
-                text = clean_text(await self._on_element(page, "body", "inner_text"))
+                text = await self._visible_text(page)
             title = await page.title()
             await self._check_scope()
         except self._browser.error as error:
@@ -545,7 +557,7 @@ class BrowserSession:
             raise BrowserError(str(error)) from error
         except TimeoutError as error:
             raise BrowserError("the page did not answer in time") from error
-        return PageSnapshot(page.url, title, text)
+        return PageSnapshot(self.redact(page.url), self.redact(title), self.redact(text))
 
     async def _check_scope(self) -> None:
         url = self._blocked
@@ -579,16 +591,21 @@ class BrowserSession:
             await element.wait_for_element_state(state)
         return element
 
-    async def _survey(self) -> None:
+    async def _visible_text(self, page: Any) -> str:
+        # Masked before anything is cut, so that no part of a password survives the cut.
+        return clean_text(self.redact(await self._on_element(page, "body", "inner_text")))
+
+    async def _survey(self, *, starting: bool = False) -> None:
         # No timeout of its own: only the deadline closes the browser, and a shorter one here
         # would fail every action on a hung page for ever, never reaching it.
-        await self._refs.survey(self._browser_context(), self._page, self._cdp)
+        context = self._browser_context()
+        await self._refs.survey(context, self._page, self._cdp, starting=starting)
 
     async def _read_element(self, page: Any, selector: str) -> str:
         element = await self._element(page, selector)
         if await _bounded(self._refs.is_secret(self._cdp, element)):
             return "[hidden: password field]"
-        return clean_text(await element.inner_text())
+        return clean_text(self.redact(await element.inner_text()))
 
     async def _on_element(self, page: Any, selector: str, method: str, *arguments: str) -> Any:
         """Call ``method`` on the first match of ``selector``."""
@@ -735,6 +752,7 @@ class BrowserSession:
         browser, self._browser = self._browser, None
         self._page = self._blocked = self._cdp = None
         self._refs.clear()
+        self._refs.forget()
         if browser is None:
             return
         for close in (browser.context.close, browser.stop):

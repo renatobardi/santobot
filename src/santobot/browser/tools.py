@@ -191,7 +191,7 @@ class BrowserManager:
                 return await session.goto(blocked.url)
             except NavigationBlocked as again:
                 raise ToolError(
-                    f"navigation blocked again, on the way to {again.url}; "
+                    f"navigation blocked again, on the way to {session.redact(again.url)}; "
                     "open that URL with santo_browser_open if you need it"
                 ) from again
 

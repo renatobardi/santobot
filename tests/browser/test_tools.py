@@ -155,6 +155,9 @@ class FakeSession:
         self._load(self.world.links.get("screenshot", self.url))
         return PageSnapshot(self.url, "Title", "", png=PNG)
 
+    def redact(self, text: str) -> str:
+        return text
+
     async def close(self) -> None:
         self.closed = True
 

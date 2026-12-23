@@ -10,7 +10,9 @@ import base64
 import contextlib
 import itertools
 import json
+import re
 import secrets
+import urllib.parse
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
@@ -61,6 +63,8 @@ _NO_PICTURE = (
     "not, could be made to show in it; read the page with santo_browser_snapshot instead"
 )
 _SCRIPTS = "Emulation.setScriptExecutionDisabled"
+_MASK = "[password]"
+_MIN_MASKED = 4  # characters: hiding every "a" or "12" would blank the page
 # A field with one of these, or of type password, holds what only the person may type and see.
 _AUTOCOMPLETE = frozenset(("current-password", "new-password"))
 # Never by tag name: a prefix (``x:input``) or an XHTML document changes how it reads.
@@ -298,7 +302,32 @@ class References:
         self._main: Any = None  # the session of the top page's process
         # (loader, backend node) of every password field seen; a new document has a new loader.
         self._secrets: set[tuple[str, int]] = set()
+        # (loader, "id" or "name", value) of those: a field put in the place of one is one.
+        self._names: set[tuple[str, str, str]] = set()
+        self._values: set[str] = set()  # what they held; never logged, never handed out
+        self._document = ""  # the top page's loader when those were last dropped
         self._sessions: list[Any] = []  # one per out-of-process frame
+
+    def redact(self, text: str) -> str:
+        """``text`` without any password seen on the page, however it is capitalised."""
+        for value in sorted(self._values, key=len, reverse=True):  # longest first
+            text = re.sub(re.escape(value), _MASK, text, flags=re.IGNORECASE)
+        return text
+
+    def _remember(self, value: str) -> None:
+        """Keep a password, in memory only, as it may come back: page text, address, title."""
+        if len(value) < _MIN_MASKED:
+            return
+        spellings = (" ".join(value.split()), urllib.parse.quote(value, safe=""))
+        forms = (value, *spellings, urllib.parse.quote_plus(value))
+        self._values.update(form for form in forms if len(form) >= _MIN_MASKED)
+
+    def forget(self) -> None:
+        """Drop everything about passwords: the browser is closing."""
+        self._secrets.clear()
+        self._names.clear()
+        self._values.clear()
+        self._document = ""
 
     def clear(self) -> None:
         self._targets = {}
@@ -361,9 +390,10 @@ class References:
                 interactive = role in _INTERACTIVE or _properties(node).get("focusable") is True
                 value = _value(node, "value")
                 if role == "StaticText":
-                    line = "" if " ".join(name.split()) in said else f"- text {_quote(name)}"
+                    seen = " ".join(name.split()) in said
+                    line = "" if seen else f"- text {_quote(self.redact(name))}"
                 elif role not in _HIDDEN and (interactive or name or role not in _PLAIN):
-                    line = f"- {role}" + (f" {_quote(name)}" if name else "")
+                    line = f"- {role}" + (f" {_quote(self.redact(name))}" if name else "")
                     if interactive and backend:
                         ref = f"e{next(self._numbers)}"
                         targets[ref] = _Target(
@@ -371,7 +401,7 @@ class References:
                         )
                         line += f" [{ref}]"
                     if value and not secret:
-                        line += f" value={_quote(value)}"
+                        line += f" value={_quote(self.redact(value))}"
                     line += _states(node)
                     said = f"{' '.join(name.split())}\n{' '.join(value.split())}"
             if line:
@@ -518,16 +548,22 @@ class References:
             left, top, cdp = left + content[0], top + content[1], parent
         return left, top
 
-    async def survey(self, context: Any, page: Any, cdp: Any) -> bool:
+    async def survey(self, context: Any, page: Any, cdp: Any, *, starting: bool = False) -> bool:
         """Look through the documents in scope, closed shadow roots included.
 
-        Remembers their password fields: a "show password" button cannot change what they are.
+        Remembers their password fields, and what they hold: a "show password" button cannot
+        change what they are, and the value is masked wherever the page puts it. ``starting``
+        marks the look before an action: on a new top document the values are dropped then, so
+        the action that led there is still masked.
         Returns whether one of them is showing its content as text.
         """
         sessions: list[Any] = []
         try:
             frames = await self._every_frame(context, page, cdp, sessions)
             main = next(iter(frames))
+            if starting and frames[main][1]["loaderId"] != self._document:
+                self._values.clear()
+                self._document = frames[main][1]["loaderId"]
             roots: dict[Any, str] = {}  # one process each, and the frame at its root
             for frame, (session, _) in frames.items():
                 roots.setdefault(session, frame)
@@ -588,14 +624,27 @@ class References:
         sessions: list[Any] = []
         try:
             frames = await self._every_frame(context, page, cdp, sessions)
+            inner = list(frames.values())[1:]
+            # A frame that Playwright knows of and CDP does not show cannot be vouched for.
+            unknown = len(frames) < len(page.frames)
+            if unknown or not all(self._in_scope(info) for _, info in inner):
+                raise RefError(_NO_PICTURE)
+            if await self.survey(context, page, cdp):
+                raise RefError("the picture would show a password field that was revealed")
+            if self._values and await self._shows_value(frames):
+                raise RefError("the picture would show a password that the page displays")
         finally:
             await _detach(sessions)
-        inner = list(frames.values())[1:]
-        # A frame that Playwright knows of and CDP does not show cannot be vouched for.
-        if len(frames) < len(page.frames) or not all(self._in_scope(info) for _, info in inner):
-            raise RefError(_NO_PICTURE)
-        if await self.survey(context, page, cdp):
-            raise RefError("the picture would show a password field that was revealed")
+
+    async def _shows_value(self, frames: dict[str, tuple[Any, dict[str, Any]]]) -> bool:
+        """Whether any text, name or value the page exposes holds a remembered password."""
+        for frame, (session, _) in frames.items():
+            tree = await session.send("Accessibility.getFullAXTree", {"frameId": frame})
+            for node in tree["nodes"]:
+                for text in (_value(node, "name"), _value(node, "value")):
+                    if not node.get("ignored") and self.redact(text) != text:
+                        return True
+        return False
 
     async def _every_frame(
         self, context: Any, page: Any, cdp: Any, sessions: list[Any]
@@ -613,19 +662,24 @@ class References:
         secret = (loader, node["backendNodeId"])
         attributes = _attributes(node)
         hints = set(attributes.get("autocomplete", "").split())
-        if attributes.get("type") == "password" or _AUTOCOMPLETE & hints:
+        called = {(loader, key, attributes[key]) for key in ("id", "name") if attributes.get(key)}
+        if attributes.get("type") == "password" or _AUTOCOMPLETE & hints or called & self._names:
             self._secrets.add(secret)
-        return secret in self._secrets
+        if secret not in self._secrets:
+            return False
+        self._names |= called
+        return True
 
     async def _shows_secret(self, cdp: Any, frame: str, loader: str, node: dict[str, Any]) -> bool:
         """Note a password field, and tell whether what it holds is on the screen."""
-        is_password = _attributes(node).get("type") == "password"
-        if not self._note(loader, node) or is_password:
+        if not self._note(loader, node):
             return False
         world = await _world(cdp, frame)
         target = _Target(cdp, frame, loader, node["backendNodeId"], "", "")
         element = await self._object(target, target.node, world)
-        return bool(await self._call(target, element, "function () { return this.value !== ''; }"))
+        value = str(await self._call(target, element, "function () { return this.value; }") or "")
+        self._remember(value)
+        return bool(value) and _attributes(node).get("type") != "password"
 
     async def is_secret(self, cdp: Any, element: Any) -> bool:
         """Whether the Playwright element is a field whose value only the person may see."""
