@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -158,3 +159,54 @@ def test_anything_else_is_made_inert(name: str) -> None:
 def test_an_inert_name_still_fits() -> None:
     name = inert_name(safe_name("x" * 500 + ".py"))
     assert name.endswith(".py.download") and len(name.encode()) <= 200
+
+
+class _Swapping:
+    """A source that, while it is being copied, has the folder swapped for a link."""
+
+    def __init__(self, workspace: Path, outside: Path, fail: bool) -> None:
+        self.workspace, self.outside, self.fail = workspace, outside, fail
+        self.left = [b"hello"]
+
+    def open(self, mode: str) -> _Swapping:
+        return self
+
+    def __enter__(self) -> _Swapping:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+    def read(self, size: int) -> bytes:
+        folder = self.workspace / "downloads"
+        if not folder.is_symlink():
+            folder.rename(self.workspace / "moved")
+            folder.symlink_to(self.outside)
+        if self.fail:
+            raise OSError(28, "no space left")
+        return self.left.pop() if self.left else b""
+
+
+def _quarantined(path: Path) -> bool:
+    command = ["xattr", "-p", "com.apple.quarantine", str(path)]
+    return subprocess.run(command, capture_output=True).returncode == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links need a privilege there")
+@pytest.mark.parametrize("fail", [True, False], ids=["removing", "marking"])
+def test_a_folder_swapped_while_saving_leads_nowhere_else(tmp_path: Path, fail: bool) -> None:
+    workspace, outside = tmp_path / "work", tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    (outside / "a.txt").write_bytes(b"theirs")
+    source = _Swapping(workspace, outside, fail)
+    if fail:
+        with pytest.raises(OSError, match="no space"):
+            save_into(workspace, "a.txt", source)  # type: ignore[arg-type]
+        assert not (workspace / "moved" / "a.txt").exists()
+    else:
+        assert save_into(workspace, "a.txt", source).marked == (sys.platform == "darwin")  # type: ignore[arg-type]
+    assert (outside / "a.txt").read_bytes() == b"theirs"
+    if sys.platform == "darwin":
+        assert not _quarantined(outside / "a.txt")
+        assert fail or _quarantined(workspace / "moved" / "a.txt")

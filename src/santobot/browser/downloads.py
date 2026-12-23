@@ -105,16 +105,31 @@ def _cut(name: str, limit: int) -> str:
     return cut.rstrip(". ") + ending
 
 
-def mark_from_internet(path: Path, platform: str = sys.platform) -> bool:
-    """Mark the file as browsers do, so that the system checks it before it is run."""
+def _is_it(descriptor: int, path: str | Path, folder: int | None = None) -> bool:
+    """Whether ``path`` still names the open file, and no link to it or another one."""
+    with contextlib.suppress(OSError):
+        ours, named = os.fstat(descriptor), os.stat(path, dir_fd=folder, follow_symlinks=False)
+        return (ours.st_dev, ours.st_ino) == (named.st_dev, named.st_ino)
+    return False
+
+
+def mark_from_internet(path: Path, platform: str = sys.platform, descriptor: int = -1) -> bool:
+    """Mark the file as browsers do, so that the system checks it before it is run.
+
+    By its open ``descriptor`` where that can be done: the path may lead elsewhere by now.
+    """
     try:
         if platform == "darwin":
             libc = ctypes.CDLL(None, use_errno=True)
             value = f"0081;{int(time.time()):x};SantoBot;".encode()
             name = b"com.apple.quarantine"
             size = ctypes.c_size_t(len(value))
-            return int(libc.setxattr(os.fsencode(path), name, value, size, 0, 0)) == 0
+            if descriptor < 0:
+                return int(libc.setxattr(os.fsencode(path), name, value, size, 0, 0)) == 0
+            return int(libc.fsetxattr(descriptor, name, value, size, 0, 0)) == 0
         if platform == "win32":
+            if descriptor >= 0 and not _is_it(descriptor, path):
+                return False
             with open(f"{path}:Zone.Identifier", "w", encoding="ascii") as stream:
                 stream.write("[ZoneTransfer]\nZoneId=3\n")
             return True
@@ -184,17 +199,25 @@ def save_into(workspace: Path, name: str, source: Path) -> Saved:
             except FileExistsError:
                 continue
             path = folder / taken
-            try:
-                size, digest = 0, hashlib.sha256()
-                with os.fdopen(descriptor, "wb") as target, source.open("rb") as content:
-                    while chunk := content.read(_CHUNK):
-                        target.write(chunk)
-                        digest.update(chunk)
-                        size += len(chunk)
-            except BaseException:
-                path.unlink(missing_ok=True)
-                raise
-            return Saved(taken, size, digest.hexdigest(), mark_from_internet(path))
+            named: str | Path = taken if held is not None else path
+            with os.fdopen(descriptor, "wb") as target:
+                try:
+                    size, digest = 0, hashlib.sha256()
+                    with source.open("rb") as content:
+                        while chunk := content.read(_CHUNK):
+                            target.write(chunk)
+                            digest.update(chunk)
+                            size += len(chunk)
+                    target.flush()
+                except BaseException:
+                    # Only what was made here, by the folder held.
+                    if _is_it(target.fileno(), named, held):
+                        if held is None:
+                            target.close()  # an open file is not removed there
+                        os.unlink(named, dir_fd=held)
+                    raise
+                marked = mark_from_internet(path, descriptor=target.fileno())
+            return Saved(taken, size, digest.hexdigest(), marked)
         raise OSError("too many files of that name")
     finally:
         if held is not None:
