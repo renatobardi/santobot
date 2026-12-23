@@ -7,6 +7,7 @@ import os
 import threading
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -14,6 +15,7 @@ import pytest
 
 from fakes.fake_provider import FakeProvider
 from santobot.browser.channels import detect_channel
+from santobot.timeutil import local_tz
 from web import CSRF, LAUNCH, SESSION, Site, eventually
 
 pytestmark = [
@@ -251,3 +253,46 @@ async def test_the_routine_form_follows_its_trigger(site: Site, context: Any) ->
     await page.wait_for_selector("#lista-routines td >> text=Na fila")
     assert await page.inner_text("#hook-token") == token
     assert errors == []
+
+
+async def test_the_proactivity_card(site: Site, context: Any) -> None:
+    async def schedule(provider: FakeProvider, prompt: str) -> None:
+        when = datetime.now(local_tz({})) + timedelta(hours=1)
+        arguments = {"when": when.strftime("%Y-%m-%dT%H:%M"), "request": "ver o deploy"}
+        await site.core.tools.call("ana", "santo_followup_create", arguments)
+
+    site.core.create_agent("Ana", permission_mode="full")
+    site.devin.script = schedule
+    page, errors = await launch(site, context)
+    await page.goto(f"{site.origin}/agents/ana")
+    await page.wait_for_selector("#proatividade >> text=Nenhum retorno pendente.")
+
+    # The agent schedules while the page is open: the card catches up by itself.
+    await page.fill("#mensagem", "agende")
+    await page.press("#mensagem", "Enter")
+    await page.wait_for_selector("#proatividade li >> text=ver o deploy")
+    assert await page.is_visible("#proatividade >> text=criada pelo agente")
+
+    await page.click("#proatividade button:text('Cancelar')")
+    await page.wait_for_selector("#proatividade >> text=Nenhum retorno pendente.")
+    assert site.core.routines.list() == []
+
+    await page.click("#proatividade button:text('Desligar')")
+    await page.wait_for_selector("#proatividade .tag:text('Desligada')")
+    assert not site.core.agents.get("ana").proactive
+    await page.click("#proatividade button:text('Ligar')")
+    await page.wait_for_selector("#proatividade .tag:text('Ligada')")
+    assert site.core.agents.get("ana").proactive
+    assert errors == []
+
+
+async def test_an_unbroken_routine_name_stays_in_its_column(site: Site, context: Any) -> None:
+    site.core.create_agent("Ana")
+    site.core.routines.create(
+        "ana", name="x" * 60, prompt="p", schedule_kind="interval", schedule_expr="1h"
+    )
+    page, _ = await launch(site, context)
+    await page.set_viewport_size({"width": 390, "height": 800})
+    await page.goto(f"{site.origin}/routines")
+    name = page.locator("#lista-routines .row-main")
+    assert await name.evaluate("e => e.scrollWidth <= e.clientWidth")

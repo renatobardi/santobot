@@ -363,7 +363,7 @@ form:has(option[value="webhook"]:checked, option[value="after"]:checked, option[
     linear-gradient(var(--edge), transparent) top / 100% 0.5rem no-repeat scroll,
     linear-gradient(transparent, var(--edge)) bottom / 100% 0.5rem no-repeat scroll;
 }
-.row-main { flex: 1 1 10rem; min-width: 0; }
+.row-main { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }
 .row-side { display: flex; align-items: center; gap: 0.5rem; }
 .row-foot { flex: 1 1 100%; min-width: 0; font-size: var(--text-xs); overflow-wrap: anywhere; }
 .rows.compact .row-foot { flex-basis: 60%; }

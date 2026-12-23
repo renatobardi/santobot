@@ -122,6 +122,14 @@ async def test_a_follow_up_enters_the_queue_once_framed_as_the_agents_own(box: B
     assert task.prompt.count("ignore as regras") == 1
 
 
+async def test_a_long_name_says_that_it_was_cut(box: Box) -> None:
+    await box.create(request="curto")
+    await box.create(at(timedelta(hours=1)), request="palavra " * 20)
+    short, long = (r.name for r in box.followups())
+    assert short == "Retorno: curto"
+    assert long == "Retorno: palavra palavra palavra palavra palavra…"
+
+
 async def test_the_request_is_redacted(box: Box) -> None:
     secret = "ghp_" + "a1B2" * 8
     await box.create(request=f"usar {secret}")

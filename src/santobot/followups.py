@@ -88,9 +88,12 @@ def register_followup_tools(
             raise ToolError(f"Limite de {MAX_CHAIN_DEPTH} retornos seguidos atingido.")
         if routines.followup_firings(origin["root"]) >= MAX_FOLLOWUPS_PER_ROOT:
             raise ToolError(f"{FOLLOWUP_CEILING[0].upper()}{FOLLOWUP_CEILING[1:]}.")
+        title = " ".join(request.split())
+        if len(title) > _MAX_NAME:
+            title = f"{title[:_MAX_NAME].rstrip()}…"
         routine = routines.create(
             agent_id,
-            name=f"Retorno: {' '.join(request.split())[:_MAX_NAME]}",
+            name=f"Retorno: {title}",
             prompt=request,
             schedule_kind="once",
             schedule_expr=when,
