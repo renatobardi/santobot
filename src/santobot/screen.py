@@ -8,6 +8,7 @@ import itertools
 import os
 import re
 import secrets
+import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +48,11 @@ def save_crop(folder: Path, png: bytes) -> str:
     for old in sorted(crops.glob("*.png"))[:-KEEP]:
         old.unlink(missing_ok=True)
     return crop_id
+
+
+def delete_crops(folder: Path) -> None:
+    """For an agent that is going away. Its folder stays, as the workspace may be in it."""
+    shutil.rmtree(folder / "crops", ignore_errors=True)  # absent, or a link: left alone
 
 
 def read_crop(folder: Path, crop_id: str) -> bytes:

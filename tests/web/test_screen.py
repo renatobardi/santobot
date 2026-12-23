@@ -349,3 +349,23 @@ async def test_no_countdown_for_a_model_known_to_see_no_images(site: Site, fake:
     await site.core.supervisor.wait_idle("ana")
     reply = await site.post(COUNTDOWN, hx=True)
     assert reply.status == 422 and "não recebe imagens" in reply.text
+
+
+# --- deleting the agent ----------------------------------------------------------------------
+
+
+async def test_deleting_an_agent_deletes_its_crops_and_only_those(
+    site: Site, fake: Screen
+) -> None:
+    await send(site, await take(site))
+    await site.core.supervisor.wait_idle("ana")
+    folder = site.core.agents.agent_dir("ana")
+    (folder / "workspace" / "keep.png").write_bytes(PNG)
+    site.core.create_agent("Bia")
+    other = screen.save_crop(site.core.agents.agent_dir("bia"), PNG)
+
+    await site.core.delete_agent("ana")
+
+    assert not (folder / "crops").exists()
+    assert (folder / "workspace" / "keep.png").exists()
+    assert screen.read_crop(site.core.agents.agent_dir("bia"), other) == PNG

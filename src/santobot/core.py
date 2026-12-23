@@ -41,7 +41,7 @@ from santobot.providers.acp import AcpProvider
 from santobot.providers.base import McpServerSpec
 from santobot.routines import RoutineStore, Scheduler, make_print_runner
 from santobot.runtime import AgentRuntime, ProviderFactory, RuntimeDeps
-from santobot.screen import ScreenAsks
+from santobot.screen import ScreenAsks, delete_crops
 from santobot.supervisor import Supervisor
 from santobot.taskqueue import Task, TaskQueue
 from santobot.timeutil import local_tz
@@ -151,6 +151,7 @@ class Core:
         # Last, with no other await before the row goes: a due routine could start a new run.
         await self.scheduler.cancel_agent(agent_id)
         self.agents.delete(agent_id)
+        delete_crops(self.agents.agent_dir(agent_id))  # pictures of the person's screen
         self.audit.record("agent.deleted", agent_id=agent_id)
 
     def send(
