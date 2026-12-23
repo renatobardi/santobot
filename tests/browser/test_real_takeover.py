@@ -18,7 +18,12 @@ from browser.conftest import _channel
 from browser.test_batch import App
 from fakes.fake_provider import FakeDevin
 from santobot.browser.downloads import Downloads
-from santobot.browser.driver import BrowserError, BrowserSession, url_host
+from santobot.browser.driver import (
+    BrowserError,
+    BrowserSession,
+    BrowserUnavailable,
+    url_host,
+)
 from santobot.core import build_core
 
 pytestmark = site.REAL
@@ -505,3 +510,22 @@ async def test_after_a_takeover_no_document_counts_as_looked_at(
     await until(lambda: tab.dialogs.open)
     said = tab.dialogs.describe()
     assert "withheld" in said and "MARKER" not in said
+
+
+async def test_a_hidden_browser_stays_hidden_after_it_could_not_be_shown(
+    real: BrowserSession, web: site.Web, asked_headless: list[bool]
+) -> None:
+    await real.goto(web.ok("/"))
+    launch = real._launch
+
+    async def no_display() -> Any:
+        raise BrowserUnavailable("no display")
+
+    real._launch = no_display  # type: ignore[method-assign]
+    real.control.hold()
+    with pytest.raises(BrowserUnavailable):
+        await real.take_over()
+    real.control.release()
+    real._launch = launch  # type: ignore[method-assign]
+    await real.goto(web.ok("/"))
+    assert asked_headless == [True, True]

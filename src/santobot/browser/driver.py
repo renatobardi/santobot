@@ -936,7 +936,11 @@ class BrowserSession:
         kept = [(tab.id, str(tab.page.url), tab is self._selected) for tab in self._live()]
         await self._shutdown()
         self._shown = True
-        await self._ensure_page()
+        try:
+            await self._ensure_page()
+        except BaseException:  # nothing was launched: the next one is hidden as chosen
+            self._shown = False
+            raise
         assert self._browser is not None
         first = self._selected
         assert first is not None
