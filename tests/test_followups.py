@@ -547,6 +547,47 @@ async def test_no_routine_can_wait_for_a_follow_up(box: Box) -> None:
         box.routine("after", str(followup.id), name="depois", event_filter="any")
 
 
+def relayed_to_cy(box: Box) -> None:
+    """From bob's running turn: bob wakes ana, who wakes cy, whose turn is then running."""
+    box.messaging.send("bob", "ana", "passe adiante")
+    box.run_next("ana")
+    box.messaging.send("ana", "cy", "faça")
+    box.run_next("cy")
+
+
+@pytest.mark.parametrize("begun_by", ["the person", "bob's follow-up"])
+@pytest.mark.parametrize("change", ["none", "bob deleted", "cy raised above bob"])
+async def test_whoever_started_the_chain_is_checked_again(
+    box: Box, begun_by: str, change: str
+) -> None:
+    box.agents.create("cy")
+    box.person_turn("bob")
+    if begun_by == "bob's follow-up":
+        await box.create(who="bob")
+        await box.fire()
+        box.run_next("bob")
+    relayed_to_cy(box)
+    await box.create(later(box), who="cy")
+    await box.fire()
+    task = box.enqueued[-1]
+    assert task.agent_id == "cy"
+    if change == "bob deleted":
+        box.agents.delete("bob")
+    elif change == "cy raised above bob":  # ana still may wake cy; bob may not
+        box.agents.set_permission_mode("ana", "full")
+        box.agents.set_permission_mode("cy", "full")
+
+    reason = box.messaging.may_run(task)
+
+    if change == "none":
+        assert reason is None
+    else:
+        assert reason is not None
+        [blocked] = box.audit.list(kind="routine.blocked")
+        # Refused on account of who started it, not of ana, who woke cy.
+        assert (blocked.task_id, blocked.agent_id) == (task.id, "bob")
+
+
 # --- through the whole app ---------------------------------------------------------------------
 
 

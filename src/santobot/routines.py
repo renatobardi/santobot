@@ -59,7 +59,7 @@ _EVENT_PRINT_EDITS = (
     "Disparada por acontecimento, a execução avulsa é sempre somente leitura: marque a opção."
 )
 # What a fired routine inherits from whoever woke it, for the wake rule and its limits.
-_WAKE_FIELDS = ("by", "depth", "root", "followup")
+_WAKE_FIELDS = ("by", "depth", "root", "root_by", "followup")
 # Compared when there is no token to compare with, so that every refusal does the same work.
 _NO_TOKEN = "0" * 64
 _DEVIN_KINDS = frozenset(
@@ -470,7 +470,7 @@ class Scheduler:
         audit: Audit,
         enqueue: Callable[..., Task],
         print_runner: PrintRunner,
-        authorize_wake: Callable[[str, str], dict[str, int]],
+        authorize_wake: Callable[[str, str], dict[str, Any]],
         check_wake: Callable[[str, str], str | None],
         now: Callable[[], datetime] = utcnow,
         tick_s: float = 15.0,
