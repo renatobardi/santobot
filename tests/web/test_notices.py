@@ -114,6 +114,14 @@ async def test_the_end_of_the_persons_own_request_is_told(
     }
 
 
+async def test_a_request_from_the_command_line_is_the_persons_too(site: Site) -> None:
+    site.core.create_agent("Ana")
+    async with stream(site, "/events") as events:
+        site.core.send("ana", "oi", source="cli")
+        notice = (await next_of(events, "task.finished")).get("notice")
+    assert notice is not None and notice["text"] == "Pedido para Ana concluído"
+
+
 @pytest.mark.parametrize("source", ["agent:bia", "routine:1", "channel:geral"])
 async def test_what_others_asked_for_is_not_told(site: Site, source: str) -> None:
     site.core.create_agent("Ana")

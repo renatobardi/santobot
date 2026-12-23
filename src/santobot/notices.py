@@ -52,8 +52,8 @@ class Notices:
         agent = self._agents.find(event["agent_id"])
         if agent is None or kind not in self.enabled():
             return None
-        # "user" is the person, from the panel or the CLI.
-        if kind == "requests" and self._queue.get(event["task_id"]).source != "user":
+        # The person's own, by the panel or by the command line.
+        if kind == "requests" and self._queue.get(event["task_id"]).source not in ("user", "cli"):
             return None
         own = f"/agents/{agent.id}"
         url, seen_on = {
