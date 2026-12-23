@@ -39,12 +39,13 @@ ACCESSIBILITY_HELP = (
 _MOUSE = {"left": (1, 2, 0), "right": (3, 4, 1)}  # down event, up event, button number
 _MOVED, _DRAGGED = 5, 6
 LAUNCH_ENVIRONMENT = ("HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "LANG", "LC_*")
-# Where applications are launched from. Safari is a link into the sealed cryptexes.
+# Where applications are launched from. Safari lives in a sealed cryptex, under either name.
 _APP_DIRS = (
     "/Applications",
     "/System/Applications",
     "/System/Library/CoreServices",
     "/System/Cryptexes",
+    "/System/Volumes/Preboot/Cryptexes",
 )
 _BUNDLE_ID = re.compile(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
 # Wheel notches as (vertical, horizontal): positive is up and left.

@@ -637,8 +637,20 @@ def test_apps_of_the_standard_folders(path: str) -> None:
 
 
 def test_safari_lives_in_a_sealed_system_volume() -> None:
-    backend, _ = installed_at("/Applications/Tool.app", "/System/Cryptexes/App/Tool.app")
-    assert backend.resolve_app("com.example.tool").ask_reason is None
+    """This is where a real Mac says Safari is; ``/Applications/Safari.app`` only points there."""
+    safari = "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"
+    backend, _ = installed_at(safari)
+    resolved = backend.resolve_app("com.example.tool")
+    assert resolved.ask_reason is None and resolved.path == safari
+
+
+@pytest.mark.parametrize(
+    "path", ["/System/Volumes/Data/Users/me/Tool.app", "/System/Volumes/x.app"]
+)
+def test_the_rest_of_the_system_volumes_is_not_trusted(path: str) -> None:
+    backend, _ = installed_at(path)
+    with pytest.raises(ValueError, match="pastas padrão"):
+        backend.resolve_app("com.example.tool")
 
 
 @pytest.mark.parametrize(
