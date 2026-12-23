@@ -398,8 +398,10 @@ async def test_a_follow_up_is_removed_when_its_run_ends(box: Box, status: str) -
     assert [r.id for r in box.store.list()] == [after.id, mine.id]
     kind = "routine.finished" if status == "done" else "routine.failed"
     assert followup.id in [e.payload["routine_id"] for e in box.audit.list(kind=kind)]
-    # What waited for its end still fired.
-    assert (box.statuses(after) != []) is (status != "cancelled")
+    # A follow-up is the agent's own doing: it starts none of the person's routines. The
+    # person's one-shot that ended in the same way does.
+    fired = [run.status for run in box.store.runs(after.id)]
+    assert len(fired) == (0 if status == "cancelled" else 1)
 
 
 @pytest.mark.parametrize("why", ["closed", "paused", "off"])
@@ -435,6 +437,19 @@ async def test_a_follow_up_still_waiting_is_not_removed(box: Box) -> None:
     await box.scheduler.tick()
     assert [r.id for r in box.followups()] == [queued.id, disabled.id]
     assert box.audit.list(kind="routine.followup_missed") == []
+
+
+@pytest.mark.parametrize("status", ["done", "failed"])
+async def test_a_follow_up_fires_no_followers(box: Box, status: str) -> None:
+    await box.create()
+    [followup] = box.followups()
+    after = box.routine("after", "", name="depois", event_filter="any")
+    await box.fire()
+    task = box.run_next()
+    box.scheduler.handle_task_finished(box.queue.finish(task.id, status=status, result="x"))
+
+    assert box.statuses(after) == []
+    assert [t.source for t in box.enqueued] == [f"routine:{followup.id}"]
 
 
 # --- through the whole app ---------------------------------------------------------------------

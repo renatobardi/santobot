@@ -73,9 +73,9 @@ máximo 5 retornos seguidos e 20 disparos por pedido original seu. Em `ask` e `a
 e cancelar pedem aprovação; de `smart` para cima, não. O retorno roda com as permissões do momento
 em que roda, e o pedido volta como anotação do próprio agente, delimitada: não é um pedido seu nem
 concede nada. Se o pedido original veio de outro agente, a regra de quem pode acordar quem continua
-valendo. O retorno sai da lista de Rotinas quando termina, ou logo depois de perdido; a auditoria
-guarda o registro. Cancele em Rotinas ou no painel do agente; a chave **Proatividade** do agente
-impede agendar e disparar.
+valendo. Um retorno não dispara rotinas “depois de outra rotina”. O retorno sai da lista de Rotinas
+quando termina, ou logo depois de perdido; a auditoria guarda o registro. Cancele em Rotinas ou no
+painel do agente; a chave **Proatividade** do agente impede agendar e disparar.
 
 ## Arquitetura
 

@@ -281,7 +281,13 @@ class RoutineStore:
         return _routine(row) if matches and row is not None else None
 
     def followers(self, source: Routine, result: str) -> builtins.list[Routine]:
-        """Enabled routines to fire when ``source`` ends in ``result`` ("done" or "failed")."""
+        """Enabled routines to fire when ``source`` ends in ``result`` ("done" or "failed").
+
+        None for a follow-up: the agent schedules those, and must not start the person's
+        routines that way.
+        """
+        if source.origin is not None:
+            return []
         rows = self._db.query(
             "SELECT * FROM routines WHERE enabled = 1 AND schedule_kind = 'after' "
             "AND agent_id = ? AND id <> ? AND schedule_expr IN ('', ?) "
