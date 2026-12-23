@@ -75,7 +75,10 @@ em que roda, e o pedido volta como anotação do próprio agente, delimitada: n�
 concede nada. Se o pedido original veio de outro agente, a regra de quem pode acordar quem continua
 valendo. Um retorno não dispara rotinas “depois de outra rotina”. O retorno sai da lista de Rotinas
 quando termina, ou logo depois de perdido; a auditoria guarda o registro. Cancele em Rotinas ou no
-painel do agente; a chave **Proatividade** do agente impede agendar e disparar.
+painel do agente; a chave **Proatividade** do agente impede agendar e disparar. Os limites valem por
+pedido, e cada pedido seu começa uma conta nova: os freios são a chave **Proatividade**, pausar o
+agente e a lista visível de retornos. Em “Automático” e acima, os retornos são agendados sem
+aprovação.
 
 ## Arquitetura
 
