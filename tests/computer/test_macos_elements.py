@@ -139,6 +139,14 @@ def test_an_attribute_that_fails_is_left_empty() -> None:
     assert source.read({"AXRole": "AXButton", "AXDescription": "Ok"}).name == "Ok"
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_a_position_that_is_not_a_number_is_left_out(bad: float) -> None:
+    source, _ = reader()
+    for position, size in (((bad, 1.0), (2.0, 2.0)), ((1.0, 1.0), (2.0, bad))):
+        element = {"AXRole": "AXButton", "AXPosition": position, "AXSize": size}
+        assert source.read(element).bounds is None
+
+
 def test_the_menu_bar_is_not_part_of_the_tree() -> None:
     # Its Apple menu names other applications and their documents, and no click reaches it.
     source, native = reader()

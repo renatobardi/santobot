@@ -1042,6 +1042,9 @@ def _audited(controller: ComputerController, tool: str, handler: _Handler) -> _H
         except ToolError as error:
             controller.refused(agent_id, tool, getattr(error, "why", str(error)))
             raise
+        except Exception as error:  # its text may carry what was on the screen
+            controller.refused(agent_id, tool, f"erro interno: {type(error).__name__}")
+            raise
 
     return call
 

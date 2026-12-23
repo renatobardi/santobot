@@ -740,3 +740,17 @@ async def test_redaction_and_formatting_stay_off_the_event_loop(
     monkeypatch.setattr(elements, "redact", spy)
     await screen.tree()
     assert on_loop and not any(on_loop)
+
+
+async def test_a_refusal_that_comes_from_an_error_is_audited(screen: Screen) -> None:
+    def broken(target: object) -> object:
+        raise KeyError("password=hunter2")
+
+    screen.ui.root = broken  # type: ignore[method-assign]
+    with pytest.raises(Exception):  # noqa: B017
+        await screen.tree()
+    assert screen.audit.events[-1] == (
+        "computer.refused",
+        "bot",
+        {"tool": "santo_screen_elements", "reason": "erro interno: KeyError"},
+    )

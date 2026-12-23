@@ -505,8 +505,8 @@ class MacElements:
         if position is None or size is None:
             return None
         point, extent = self._native.ax_point(position), self._native.ax_size(size)
-        if point is None or extent is None:
-            return None
+        if point is None or extent is None or not all(map(math.isfinite, (*point, *extent))):
+            return None  # an application can report anything
         return round(point[0]), round(point[1]), round(extent[0]), round(extent[1])
 
     def children(self, handle: object, limit: int, deadline: float) -> Sequence[object]:
