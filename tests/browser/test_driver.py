@@ -18,6 +18,7 @@ from santobot.browser.driver import (
     route_decision,
     url_host,
 )
+from santobot.browser.refs import RefError
 
 OK = "https://ok.example/"
 BAD = "https://evil.example/x"
@@ -137,6 +138,7 @@ class FakePage(Emitter):
         self.visited: list[str] = []
         self.filled: list[tuple[str, str]] = []
         self.fail: str | None = None
+        self.password = False  # whether the elements found are password fields
 
     async def _navigate(self, url: str) -> None:
         self.visited.append(url)
@@ -150,7 +152,7 @@ class FakePage(Emitter):
                 return
             url = self.redirects[url]
 
-    async def goto(self, url: str) -> None:
+    async def goto(self, url: str, wait_until: str = "load") -> None:
         if url == "about:blank":
             self.url = url
             return
@@ -167,7 +169,7 @@ class FakePage(Emitter):
     async def wait_for_timeout(self, ms: float) -> None:
         pass
 
-    async def wait_for_load_state(self, state: str) -> None:
+    async def wait_for_load_state(self, state: str, **options: float) -> None:
         pass
 
     def set_default_timeout(self, ms: float) -> None:
@@ -202,6 +204,12 @@ class Element:
     async def owner_frame(self) -> Frame:
         return self.page.main_frame
 
+    async def count(self) -> int:
+        return 1
+
+    async def wait_for_element_state(self, state: str) -> None:
+        pass
+
     async def click(self) -> None:
         page = self.page
         if page.fail:
@@ -209,9 +217,6 @@ class Element:
         if page.on_click:
             with contextlib.suppress(FakeError):  # a click does not report a failed navigation
                 await page._navigate(page.on_click)
-
-    async def fill(self, text: str) -> None:
-        self.page.filled.append((self.selector, text))
 
     async def inner_text(self) -> str:
         return self.page.text if self.selector == "body" else f"inside {self.selector}"
@@ -270,6 +275,24 @@ class FakeSession(BrowserSession):
         super().__init__(profile_dir, channel="chrome", headless=True, is_allowed=_allowed)
         self.contexts: list[FakeContext] = []
         self.stopped = 0
+        self._refs.type_element = self._type_element  # type: ignore[method-assign]
+        self._refs.survey = self._nothing_to_note  # type: ignore[method-assign]
+        self._refs.is_secret = self._is_secret  # type: ignore[method-assign]
+        self._refs.click_element = self._click_element  # type: ignore[method-assign]
+
+    async def _click_element(self, cdp: object, element: Element) -> None:
+        await element.click()
+
+    async def _nothing_to_note(self, *args: object, **kwargs: object) -> bool:
+        return False
+
+    async def _is_secret(self, cdp: object, element: Element) -> bool:
+        return element.page.password
+
+    async def _type_element(self, cdp: object, element: Element, text: str) -> None:
+        if element.page.password:
+            raise RefError("password fields are typed by the person, not by the agent")
+        element.page.filled.append((element.selector, text))
 
     async def _launch(self) -> Launched:
         context = FakeContext()
@@ -299,7 +322,7 @@ async def test_start_is_lazy_and_intercepts_documents(session: FakeSession) -> N
     snapshot = await session.goto(OK)
     assert (snapshot.url, snapshot.title, snapshot.text) == (OK, "Title", "hello world")
     assert session.profile_dir.is_dir()
-    assert session.page.navigation_timeout == 30_000
+    assert session.page.navigation_timeout == 15_000
     assert session.context.route_handler is not None
     enable = dict(session.context.cdp.sent)["Fetch.enable"]
     assert enable["patterns"][0]["resourceType"] == "Document"
@@ -399,6 +422,54 @@ async def test_snapshot_selector_click_and_type(session: FakeSession) -> None:
     assert (await session.click("button")).url == OK
     await session.type("input", "abc")
     assert session.page.filled == [("input", "abc")]
+
+
+async def test_password_field_is_not_filled(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.page.password = True
+    with pytest.raises(BrowserError, match="typed by the person"):
+        await session.type("input", "abc")
+    assert session.page.filled == []
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "a",
+        "A",
+        "1",
+        " ",
+        "Space",
+        "F5",
+        "Insert",
+        "Shift+a",
+        "Alt+a",
+        "Control+v",
+        "Meta+c",
+        "Control+x",
+        "Control+w",
+        "Control+k",  # kill and yank carry text from one field into another
+        "Control+y",
+        "Meta+y",
+        "Control+z",  # undo brings text back
+        "Meta+Shift+z",
+        "Control+b",
+        "Control+i",
+        "Alt+Backspace",
+        "Alt+Enter",
+        "Shift+Delete",
+        "Shift+Insert",
+        "Hyper+Enter",
+        "Control+Control+a",
+        "Control+",
+        "+",
+        "Enter ",
+    ],
+)
+async def test_a_key_outside_the_list_is_refused(session: FakeSession, key: str) -> None:
+    with pytest.raises(BrowserError, match="key not allowed"):
+        await session.press_key(key)
+    assert session.contexts == []
 
 
 async def test_unknown_reference_asks_for_a_new_snapshot(session: FakeSession) -> None:
@@ -560,3 +631,64 @@ async def test_cancelled_launch_stops_playwright(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert Driver.stopped
+
+
+# --- selectors that would test a value ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        'input[value^="h"]',
+        "input[ value = x ]",
+        "input[VALUE]",
+        "[*|value$=z]",
+        "[|value]",
+        r"input[\76 alue^=h]",
+        r"input[val\ue^=h]",
+        "input[/**/value^=h]",
+        "form:has([value*=h]) button",
+        "//input[@value]",
+        "//input[starts-with(@ value,'h')]",
+        "xpath=//input[attribute::value='h']",
+        "//input[attribute :: value]",
+        "//input[@*[name()='value']='h']",
+        "//input[attribute::node()='h']",
+        'internal:attr=[value="h"]',
+        r'body >> internal:has="input[\u0076alue^=h]"',
+        "_react=Input[value^='h']",
+        "_vue=input[name='x']",
+    ],
+)
+async def test_a_selector_may_not_test_a_value(session: FakeSession, selector: str) -> None:
+    await session.goto(OK)
+    attempts = (
+        session.snapshot(selector),
+        session.accessibility_tree(selector),
+        session.click(selector),
+        session.type(selector, "x"),
+        session.wait(selector=selector, timeout_s=1),
+    )
+    for attempt in attempts:
+        with pytest.raises(BrowserError, match="may not test an element's value"):
+            await attempt
+
+
+@pytest.mark.parametrize(
+    "selector",
+    ["#value", ".value", "[data-value=x]", "[aria-valuenow]", "text=value", "//a[@href]"],
+)
+async def test_other_selectors_that_mention_value_are_taken(
+    session: FakeSession, selector: str
+) -> None:
+    await session.goto(OK)
+    assert (await session.snapshot(selector)).text == f"inside {selector}"
+
+
+async def test_a_remembered_password_is_taken_out_of_error_messages(session: FakeSession) -> None:
+    await session.goto(OK)
+    session._refs._remember("hunter2")
+    session.page.fail = 'Element <input value="HUNTER2"> is not visible'
+    with pytest.raises(BrowserError) as error:
+        await session.click("#nope")
+    assert str(error.value) == 'Element <input value="[password]"> is not visible'
