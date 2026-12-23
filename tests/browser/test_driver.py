@@ -18,7 +18,7 @@ from santobot.browser.driver import (
     route_decision,
     url_host,
 )
-from santobot.browser.refs import RefError
+from santobot.browser.refs import References, RefError
 
 OK = "https://ok.example/"
 BAD = "https://evil.example/x"
@@ -278,9 +278,13 @@ class FakeSession(BrowserSession):
         super().__init__(profile_dir, channel="chrome", headless=True, is_allowed=_allowed)
         self.contexts: list[FakeContext] = []
         self.stopped = 0
-        self._refs.type_element = self._type_element  # type: ignore[method-assign]
-        self._refs.survey = self._nothing_to_note  # type: ignore[method-assign]
-        self._refs.click_element = self._click_element  # type: ignore[method-assign]
+
+    def _new_refs(self) -> References:
+        refs = super()._new_refs()
+        refs.type_element = self._type_element  # type: ignore[method-assign]
+        refs.survey = self._nothing_to_note  # type: ignore[method-assign]
+        refs.click_element = self._click_element  # type: ignore[method-assign]
+        return refs
 
     async def _click_element(self, cdp: object, element: Element) -> None:
         await element.click()

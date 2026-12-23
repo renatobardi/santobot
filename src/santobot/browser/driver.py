@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -228,6 +229,17 @@ def _reason(error: BaseException) -> str:
     return re.sub(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+", "(address)", str(error).partition("\n")[0])
 
 
+@dataclass(eq=False)
+class Tab:
+    """One page and what guards it: nothing here is shared between pages."""
+
+    id: str
+    page: Any
+    cdp: Any
+    refs: References
+    blocked: str | None = None  # the address this page was stopped from going to
+
+
 class BrowserSession:
     """Lazily started browser with a persistent profile of its own."""
 
@@ -253,10 +265,35 @@ class BrowserSession:
         self._running: asyncio.Future[PageSnapshot] | None = None  # the action holding the lock
         self._closes = 0  # how many times ``close`` was called: queued actions give up
         self._browser: Launched | None = None
-        self._page: Any = None
-        self._blocked: str | None = None
-        self._cdp: Any = None
-        self._refs = References(self._frame_allowed)
+        self._selected: Tab | None = None
+        self._tab_numbers = itertools.count(1)  # never reused, relaunches included
+        self._ref_numbers = itertools.count(1)  # shared, so that no two tabs number alike
+
+    # The selected tab, which the actions act on: it only changes between them.
+    @property
+    def _page(self) -> Any:
+        return None if self._selected is None else self._selected.page
+
+    @property
+    def _cdp(self) -> Any:
+        return None if self._selected is None else self._selected.cdp
+
+    @property
+    def _refs(self) -> References:
+        assert self._selected is not None
+        return self._selected.refs
+
+    @property
+    def _blocked(self) -> str | None:
+        return None if self._selected is None else self._selected.blocked
+
+    @_blocked.setter
+    def _blocked(self, url: str | None) -> None:
+        assert self._selected is not None
+        self._selected.blocked = url
+
+    def _new_refs(self) -> References:
+        return References(self._frame_allowed, self._ref_numbers)
 
     async def goto(self, url: str) -> PageSnapshot:
         url_host(url)
@@ -710,16 +747,8 @@ class BrowserSession:
         try:
             context = browser.context
             page = context.pages[0] if context.pages else await context.new_page()
-            page.set_default_timeout(_ACTION_TIMEOUT_MS)
-            page.set_default_navigation_timeout(_NAVIGATION_TIMEOUT_MS)
-            await self._guard(context, page)
-
-            def on_navigated(frame: Any) -> None:
-                if frame is page.main_frame:
-                    self._refs.clear()  # also same-document navigations (history, hash)
-
-            page.on("framenavigated", on_navigated)
-            self._page = page  # only a fully guarded page is ever reused
+            await self._guard_context(context)
+            self._selected = await self._guard_page(context, page)  # only a guarded one is used
         except browser.error as error:
             await self._shutdown()
             raise BrowserError(_reason(error)) from error
@@ -757,8 +786,8 @@ class BrowserSession:
             raise
         return Launched(context, playwright.stop, Error)
 
-    async def _guard(self, context: Any, page: Any) -> None:
-        """Install the scope checks: popups are inert, off-scope documents are never requested."""
+    async def _guard_context(self, context: Any) -> None:
+        """Install what holds for every page: popups are inert."""
         assert self._browser is not None
         errors = self._browser.error
 
@@ -771,14 +800,15 @@ class BrowserSession:
                 except errors:  # a popup that has no page yet
                     decision = "abort"
                 else:
-                    if frame.page is not page:
+                    tab = self._tab_of(frame.page)
+                    if tab is None:
                         decision = "abort"
                     else:
-                        main = frame is page.main_frame
+                        main = frame is tab.page.main_frame
                         if route_decision(request.url, True, main, self.is_allowed) == "abort":
                             decision = "abort"
                         if main and decision == "abort":
-                            self._blocked = request.url
+                            tab.blocked = request.url
             with contextlib.suppress(errors):  # the page may be gone already
                 if decision == "abort":
                     await route.abort("blockedbyclient")
@@ -786,13 +816,23 @@ class BrowserSession:
                     await route.continue_()
 
         async def on_page(other: Any) -> None:
-            if other is not page:
+            if self._tab_of(other) is None:
                 with contextlib.suppress(errors):
                     await other.close()
 
-        cdp = self._cdp = await context.new_cdp_session(page)
+        await context.route("**/*", on_route)
+        context.on("page", on_page)
+
+    async def _guard_page(self, context: Any, page: Any) -> Tab:
+        """Make ``page`` a tab: off-scope documents are never requested by it."""
+        assert self._browser is not None
+        errors = self._browser.error
+        page.set_default_timeout(_ACTION_TIMEOUT_MS)
+        page.set_default_navigation_timeout(_NAVIGATION_TIMEOUT_MS)
+        cdp = await context.new_cdp_session(page)
         tree = await cdp.send("Page.getFrameTree")
         main_frame_id = tree["frameTree"]["frame"]["id"]
+        tab = Tab(f"t{next(self._tab_numbers)}", page, cdp, self._new_refs())
 
         async def on_paused(event: Any) -> None:
             url = event["request"]["url"]
@@ -802,22 +842,28 @@ class BrowserSession:
             out_of_scope = route_decision(url, True, main, self.is_allowed) == "abort"
             if out_of_scope or self.is_forbidden(url):
                 if main:
-                    self._blocked = url
+                    tab.blocked = url
                 method, answer["errorReason"] = "Fetch.failRequest", "BlockedByClient"
             with contextlib.suppress(errors):
                 await cdp.send(method, answer)
 
+        def on_navigated(frame: Any) -> None:
+            if frame is page.main_frame:
+                tab.refs.clear()  # also same-document navigations (history, hash)
+
         cdp.on("Fetch.requestPaused", on_paused)
         document = {"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}
         await cdp.send("Fetch.enable", {"patterns": [document]})
-        await context.route("**/*", on_route)
-        context.on("page", on_page)
+        page.on("framenavigated", on_navigated)
+        return tab
+
+    def _tab_of(self, page: Any) -> Tab | None:
+        tab = self._selected
+        return tab if tab is not None and tab.page is page else None
 
     async def _shutdown(self) -> None:
         browser, self._browser = self._browser, None
-        self._page = self._blocked = self._cdp = None
-        self._refs.clear()
-        self._refs.forget()
+        self._selected = None
         if browser is None:
             return
         for close in (browser.context.close, browser.stop):

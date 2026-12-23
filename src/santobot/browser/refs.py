@@ -13,7 +13,7 @@ import itertools
 import json
 import re
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
@@ -369,9 +369,11 @@ async def _require_small_process(session: Any) -> None:
 class References:
     """The latest snapshot's elements; numbers are never reused within a session."""
 
-    def __init__(self, allowed: Callable[[str], bool]) -> None:
+    def __init__(
+        self, allowed: Callable[[str], bool], numbers: Iterator[int] | None = None
+    ) -> None:
         self._allowed = allowed
-        self._numbers = itertools.count(1)
+        self._numbers = itertools.count(1) if numbers is None else numbers
         self._targets: dict[str, _Target] = {}
         self._main: Any = None  # the session of the top page's process
         # (loader, backend node) of every password field seen; a new document has a new loader.
@@ -380,12 +382,6 @@ class References:
         self._names: set[tuple[str, str, str]] = set()
         self._doubtful = False  # a press may have landed elsewhere since the last snapshot
         self._sessions: list[Any] = []  # one per out-of-process frame
-
-    def forget(self) -> None:
-        """Drop what was noted about the pages: the browser is closing."""
-        self._secrets.clear()
-        self._names.clear()
-        self._doubtful = False
 
     def clear(self) -> None:
         self._targets = {}
