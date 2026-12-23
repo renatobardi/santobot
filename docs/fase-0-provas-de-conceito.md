@@ -103,6 +103,40 @@ o binário do Devin está num diretório do usuário; as pastas de dados são
 graváveis; a máquina está sob MDM/Intune (se sim, modos e regras podem estar
 travados — o `doctor` mostra os modos realmente oferecidos pelo `acp`).
 
+## Execução avulsa (`devin -p`) somente leitura
+
+Verificado em 2026-12-22 (Devin CLI 3000.17.27, macOS, issue #73): cinco prompts numa pasta
+temporária, com um servidor HTTP local como alvo. Configuração igual à que o SantoBot dava a uma
+rotina `print` somente leitura na época: `deny` de `Write(**)` e `Exec(*)`, modo `auto`.
+
+| Ação pedida ao Devin | Resultado |
+|---|---|
+| Ler um arquivo da pasta de trabalho | permitido |
+| Ler um arquivo fora da pasta (`/etc/hosts`) | **permitido** |
+| Busca na web (`web_search`) | **permitido** |
+| Pré-visualização de navegador de uma URL qualquer | **permitido**; o pedido chegou ao servidor local |
+| Listar os servidores MCP do usuário | **permitido** |
+| Subagentes (`run_subagent`) | disponíveis |
+| `webfetch` | recusado: pede confirmação, e em modo não interativo não há quem confirme |
+
+Outros fatos da mesma sondagem:
+
+- `auto` é apelido de `normal` (a ajuda do CLI lista `normal`, `accept-edits`, `smart`,
+  `dangerous`, `autonomous`); o modo `normal` deu o mesmo resultado.
+- **Negam de fato**, na lista `deny` da configuração: `web_search` pelo nome; `Read(<caminho
+  absoluto>/**)`, inclusive quando o caminho real é outro (`/etc` → `/private/etc`); e
+  `"subagents_enabled": false` tira `run_subagent` da lista de ferramentas.
+- **Não nega:** `browser_preview` pelo nome continuou permitido, e a documentação do CLI não traz
+  regra para essa ferramenta.
+
+Consequência no SantoBot: a rotina `print` somente leitura passou a negar também `web_search`,
+`webfetch`, `mcp__*` e subagentes, e a leitura fica confinada à pasta de trabalho por regras para
+cada irmão da pasta e de cada pasta acima dela (`routines.print_config`). Como a pré-visualização
+não pôde ser negada, rotina disparada por acontecimento roda só na fila do agente.
+
+Não verificado: a configuração final inteira contra o Devin real; e se, em ACP, os agentes usam
+busca e pré-visualização sem que o SantoBot seja consultado.
+
 ## Outros fatos úteis observados
 
 - `session/load` funciona (`agentCapabilities.loadSession: true`) e reenvia o

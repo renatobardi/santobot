@@ -289,12 +289,12 @@ async def test_a_routine_fired_by_hand_has_the_usual_guards(site: Site, ana: Non
     assert site.core.queue.list("ana") == []
 
 
-async def test_an_event_routine_that_edits_is_still_refused(site: Site, ana: None) -> None:
-    number = routine(site, schedule_kind="webhook", schedule_expr="", runner="print")
-    site.core.db.execute("UPDATE routines SET read_only = 0")  # stored before it was refused
+async def test_an_event_routine_is_never_run_by_print(site: Site, ana: None) -> None:
+    number = routine(site, schedule_kind="webhook", schedule_expr="")
+    site.core.db.execute("UPDATE routines SET runner = 'print'")  # stored before it was refused
     assert (await post(site, f"/routines/{number}/run")).status == 409
     (event,) = site.core.audit.list(kind="routine.skipped")
-    assert "somente leitura" in event.payload["reason"].lower()
+    assert "não se isola da rede" in event.payload["reason"]
 
 
 async def test_changes_wait_for_the_input_to_settle_and_reads_do_not(

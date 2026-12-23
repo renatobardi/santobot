@@ -54,9 +54,11 @@ _MAX_FILTER = 200
 # How many follow-ups one request (the wake root) may fire, however they are spread.
 MAX_FOLLOWUPS_PER_ROOT = 20
 FOLLOWUP_CEILING = f"limite de {MAX_FOLLOWUPS_PER_ROOT} retornos para este pedido atingido"
-# Text from outside must never drive edits that nobody approves.
-_EVENT_PRINT_EDITS = (
-    "Disparada por acontecimento, a execução avulsa é sempre somente leitura: marque a opção."
+# The prompt of an event carries text from outside, and a print run, even a read-only one, can
+# still load any address: nobody would see it send the workspace out.
+_EVENT_PRINT = (
+    "Rotina disparada por acontecimento só roda na fila do agente: o texto vem de fora, "
+    "e a execução avulsa não se isola da rede."
 )
 # What a fired routine inherits from whoever woke it, for the wake rule and its limits.
 _WAKE_FIELDS = ("by", "depth", "root", "root_by", "followup")
@@ -195,8 +197,8 @@ class RoutineStore:
             raise ValueError("somente leitura só vale para rotinas Print")
         if read_only is None:
             read_only = runner == "print"
-        if schedule_kind in EVENT_KINDS and runner == "print" and not read_only:
-            raise ScheduleError(_EVENT_PRINT_EDITS)
+        if schedule_kind in EVENT_KINDS and runner == "print":
+            raise ScheduleError(_EVENT_PRINT)
         if timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
         if not self._db.query_opt("SELECT 1 FROM agents WHERE id = ?", (agent_id,)):
@@ -697,9 +699,8 @@ class Scheduler:
             root = json.loads(routine.origin).get("root")
             if self._store.followup_firings(root) >= MAX_FOLLOWUPS_PER_ROOT:
                 return self._skip(routine, cause, FOLLOWUP_CEILING)
-        editing = routine.runner == "print" and not routine.read_only
-        if editing and routine.schedule_kind in EVENT_KINDS:  # stored before it was refused
-            return self._skip(routine, cause, _EVENT_PRINT_EDITS)
+        if routine.runner == "print" and routine.schedule_kind in EVENT_KINDS:
+            return self._skip(routine, cause, _EVENT_PRINT)  # stored before it was refused
         if self._busy(routine):
             return self._skip(routine, cause)
         self._store.mark_fired(routine.id)
@@ -804,21 +805,59 @@ class Scheduler:
         ).payload
 
 
+# Denied to a read-only run whatever the rules say. Checked against the real CLI (3000.17.27):
+# in print mode it read any file, searched the web and started sub-agents without asking.
+_READ_ONLY_DENY = ("Write(**)", "Exec(*)", "mcp__*", "web_search", "webfetch")
+_NO_PATTERN = str.maketrans(dict.fromkeys("*?[]{}!\\", "?"))
+
+
+def _outside(workspace: Path) -> list[str]:
+    """Read rules that deny every file except the workspace and the folders on the way to it.
+
+    A deny always wins in Devin, so "everything but the workspace" cannot be one rule: it is
+    the siblings of the workspace and of each folder above it, as they are right now.
+    """
+    rules = []
+    inside = workspace.resolve()
+    for parent in inside.parents:
+        try:
+            names = sorted(entry.name for entry in os.scandir(parent))
+        except OSError:  # what we cannot list, the run cannot list either
+            names = []
+        for name in names:
+            if name != inside.name:
+                # A character that means something in a pattern becomes "any one character".
+                shown = (parent / name.translate(_NO_PATTERN)).as_posix()
+                rules += [f"Read({shown})", f"Read({shown}/**)"]
+        inside = parent
+    return rules
+
+
 def print_config(
-    read_only: bool, *, org: OrgPolicy, agent_rules: Sequence[AgentRule]
+    read_only: bool,
+    *,
+    org: OrgPolicy,
+    agent_rules: Sequence[AgentRule],
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     """Devin config of one print run. Nobody can answer an ask here, so asks are denied too.
 
-    Read-only also denies writing and running commands.
+    Read-only also denies writing, running commands, the network tools that can be denied, the
+    MCP servers of the user and sub-agents, and reading anything outside ``workspace``.
     """
     rules = [*org.deny, *org.ask]
     rules += [parse_rule(r.rule) for r in agent_rules if r.effect in ("deny", "ask")]
-    deny = ["Write(**)", "Exec(*)"] if read_only else []
+    deny = list(_READ_ONLY_DENY) if read_only else []
     deny += [rule.text for rule in rules if rule.kind in _DEVIN_KINDS]
-    return {
+    if read_only and workspace is not None:
+        deny += _outside(workspace)
+    config: dict[str, Any] = {
         "version": 1,
         "permissions": {"allow": [], "ask": [], "deny": list(dict.fromkeys(deny))},
     }
+    if read_only:
+        config["subagents_enabled"] = False
+    return config
 
 
 def make_print_runner(
@@ -832,7 +871,12 @@ def make_print_runner(
             org = org_policy()
         except PolicyError as exc:
             raise ProviderError("Política da organização ilegível: rotina bloqueada.") from exc
-        config_data = print_config(routine.read_only, org=org, agent_rules=agents.rules(agent.id))
+        config_data = print_config(
+            routine.read_only,
+            org=org,
+            agent_rules=agents.rules(agent.id),
+            workspace=agent.workspace,
+        )
         fd, name = tempfile.mkstemp(  # created 0600
             prefix="routine-", suffix=".json", dir=agents.agent_dir(agent.id)
         )
