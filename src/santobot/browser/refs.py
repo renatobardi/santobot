@@ -1064,8 +1064,14 @@ class References:
             url = info["securityOrigin"]
         return FileInput(target, url, kind == "many")
 
-    async def set_files(self, wanted: FileInput, paths: list[str]) -> None:
-        """Give ``paths`` to the input, if it is still the one of the same document."""
+    async def set_files(
+        self, wanted: FileInput, paths: list[str], sending: Callable[[], None]
+    ) -> None:
+        """Give ``paths`` to the input, if it is still the one of the same document.
+
+        ``sending`` is called right before: from then on the page may have the files, as its
+        scripts run before Chrome answers.
+        """
         target = wanted.target
         try:
             found = (await frames_of(target.cdp)).get(target.frame)
@@ -1078,12 +1084,13 @@ class References:
                 raise RefError(_CHANGED_INPUT)
             if (await self._file_input(target, element)).url != wanted.url:
                 raise RefError(_CHANGED_INPUT)
-            given = {"files": paths, "backendNodeId": target.node}
-            await target.cdp.send("DOM.setFileInputFiles", given)
         except RefError:
             raise
         except Exception as error:  # the node or its frame no longer exists
             raise RefError(_CHANGED_INPUT) from error
+        sending()
+        given = {"files": paths, "backendNodeId": target.node}
+        await target.cdp.send("DOM.setFileInputFiles", given)
 
     async def type(self, ref: str, text: str) -> None:
         """Replace the content of a text field or editable element."""

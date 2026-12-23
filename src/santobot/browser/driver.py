@@ -589,10 +589,11 @@ class BrowserSession:
         self,
         target: UploadTarget,
         files: Sequence[tuple[str, bytes]],
+        sending: Callable[[], None],
         sent: Callable[[], None],
     ) -> PageSnapshot:
-        """Give the named contents to the input, then return the page. ``sent`` is called as soon
-        as the page has them, whatever happens next.
+        """Give the named contents to the input, then return the page. ``sending`` is called once
+        the page may get them, ``sent`` once Chrome says it has.
         """
 
         async def act(page: Any) -> None:
@@ -601,7 +602,7 @@ class BrowserSession:
             if tab.id != target.tab:
                 raise BrowserError("another tab was selected meanwhile: nothing was sent")
             paths = stage(self._staged, files)
-            await _bounded(self._refs.set_files(target.file_input, paths))
+            await _bounded(self._refs.set_files(target.file_input, paths, sending))
             tab.chooser = None
             sent()
 

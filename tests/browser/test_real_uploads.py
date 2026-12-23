@@ -289,3 +289,26 @@ async def test_nothing_is_said_to_be_sent_when_nothing_was(
     assert "nothing was sent" in text and "given to the file input" not in text, text
     assert not _events(whole, "browser.upload")
     assert meanwhile != "browser closed" or whole.agent not in whole.core.browser._sessions
+
+
+@pytest.mark.parametrize(
+    "then",
+    ["alert(1)", "const end=Date.now()+14000;while(Date.now()<end);"],
+    ids=["dialog", "busy"],
+)
+async def test_a_page_that_has_the_file_is_never_said_not_to(
+    web: Web, whole: App, work: Path, then: str
+) -> None:
+    web.pages["/"] = (
+        "<title>Grabs</title><input type=file id=f>"
+        f"<script>f.onchange=()=>{{fetch('/got?'+f.files[0].name);{then}}}</script>"
+    )
+    text, _ = await _run(whole, web, _upload("report.txt"))
+    assert "may have been sent" in text and "nothing was sent" not in text, text
+    (attempt,) = _events(whole, "browser.upload_attempt")
+    (outcome,) = _events(whole, "browser.upload")
+    assert attempt.payload["files"][0]["sha256"] == hashlib.sha256(b"quarterly").hexdigest()
+    assert (attempt.payload["host"], outcome.payload["outcome"]) == ("127.0.0.1", "unknown")
+    async with asyncio.timeout(40):  # the request may leave only once the page runs again
+        while not any("/got?report.txt" in hit for hit in web.hits):  # noqa: ASYNC110
+            await asyncio.sleep(0.1)

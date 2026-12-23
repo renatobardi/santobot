@@ -28,6 +28,7 @@ from santobot.browser.driver import (
     BrowserUnavailable,
     NavigationBlocked,
     PageSnapshot,
+    UploadTarget,
     site_of,
     url_host,
 )
@@ -275,29 +276,72 @@ class BrowserManager:
             raise ToolError("the page is leaving the approved sites: nothing was sent") from blocked
         if self._sessions.get(agent_id) is not session:  # closed: none is started for this
             raise ToolError("the browser was closed while waiting: nothing was sent")
-        sent = [
-            {"path": str(path), "bytes": len(content), "sha256": uploads.digest(content)}
-            for path, content in files
-        ]
-
-        given = False
-
-        def audit() -> None:
-            nonlocal given
-            given = True
-            if self._audit is not None:
-                payload = {"url": url, "host": host, "files": sent}
-                self._audit.record("browser.upload", agent_id=agent_id, payload=payload)
+        payload = {
+            "url": url,
+            "host": host,
+            "files": [
+                {"path": str(path), "bytes": len(content), "sha256": uploads.digest(content)}
+                for path, content in files
+            ],
+        }
 
         named = [(path.name, content) for path, content in files]
-        page = await self._following(agent_id, session, lambda s: s.upload(target, named, audit))
-        if not given:  # led off the approved sites and back: the page shown is not the one
-            raise ToolError("the page had left the approved sites: nothing was sent, ask again")
+        page = await self._send(agent_id, session, target, named, payload)
         listed = "\n".join(f"{path.name} ({len(content)} bytes)" for path, content in files)
         said = f"given to the file input of {host}:\n{listed}"
         if page.text.startswith("["):  # a dialog, or the page still loading
             said = f"{said}\n{page.text.partition(chr(10))[0]}"
         return replace(page, text=said, notes=(*seen.notes, *page.notes))
+
+    async def _send(
+        self,
+        agent_id: str,
+        session: BrowserSession,
+        target: UploadTarget,
+        files: list[tuple[str, bytes]],
+        payload: JsonDict,
+    ) -> PageSnapshot:
+        """Give the files to the page, audited before it can get them and again with what came
+        of it. Once it can, a failure is never told as nothing having been sent.
+        """
+        attempted = given = False
+
+        def record(kind: str, more: JsonDict) -> None:
+            if self._audit is not None:
+                self._audit.record(kind, agent_id=agent_id, payload=payload | more)
+
+        def sending() -> None:
+            nonlocal attempted
+            record("browser.upload_attempt", {})
+            attempted = True
+
+        def sent() -> None:
+            nonlocal given
+            given = True
+
+        failure: BaseException | None = None
+        try:
+            page = await self._following(
+                agent_id, session, lambda s: s.upload(target, files, sending, sent)
+            )
+        except BaseException as error:
+            failure = error
+            if not attempted:
+                raise
+        if attempted:
+            record("browser.upload", {"outcome": "given" if given else "unknown"})
+        if failure is not None and not isinstance(failure, Exception):  # cancelled
+            raise failure
+        if given and failure is None:
+            return page
+        if not attempted:  # led off the approved sites and back: not the page that was meant
+            raise ToolError("the page had left the approved sites: nothing was sent, ask again")
+        why = f"{failure}" if failure else page.text
+        notes = "" if failure else "".join(f"\n[{note}]" for note in page.notes)
+        raise ToolError(
+            f"the file may have been sent: the page got it, or could have, before this: {why}"
+            f"{notes}"
+        ) from failure
 
     def _unmoved(self, agent_id: str, path: str, real: Path) -> Path:
         """``real``, if ``path`` still leads there and may still be read."""
