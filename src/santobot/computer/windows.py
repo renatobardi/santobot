@@ -32,6 +32,8 @@ from santobot.computer.backend import (
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _GA_ROOT = 2
 _SW_RESTORE = 9
+_SE_FILE_OBJECT, _OWNER_INFORMATION = 1, 1
+_TOKEN_QUERY, _TOKEN_USER = 0x8, 1
 _GWL_EXSTYLE, _WS_EX_LAYERED = -20, 0x80000
 _FRAME_HOST = "applicationframehost.exe"
 _CORE_WINDOW = "Windows.UI.Core.CoreWindow"
@@ -274,6 +276,51 @@ def owner_of(window: int, process: str | None) -> str | None:
     return None if not window else process or UNIDENTIFIED
 
 
+def owned_by_user(path: str, advapi32: Any, kernel32: Any) -> bool:
+    """Whether the user of this process owns ``path``, and so may rewrite its permissions.
+
+    ``True`` whenever it cannot be told.
+    """
+    from ctypes import wintypes
+
+    pointer, handle, dword = ctypes.c_void_p, wintypes.HANDLE, wintypes.DWORD
+    reference = ctypes.c_void_p  # anything passed by reference
+    for function, arguments in (
+        (advapi32.GetNamedSecurityInfoW, [wintypes.LPCWSTR, ctypes.c_int, dword, *[reference] * 5]),
+        (advapi32.OpenProcessToken, [handle, dword, reference]),
+        (advapi32.GetTokenInformation, [handle, ctypes.c_int, pointer, dword, reference]),
+        (advapi32.EqualSid, [pointer, pointer]),
+        (kernel32.CloseHandle, [handle]),
+        (kernel32.LocalFree, [pointer]),
+    ):
+        function.argtypes = arguments
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = handle
+
+    owner, descriptor = pointer(), pointer()
+    references = (ctypes.byref(owner), None, None, None, ctypes.byref(descriptor))
+    if advapi32.GetNamedSecurityInfoW(path, _SE_FILE_OBJECT, _OWNER_INFORMATION, *references):
+        return True
+    try:
+        token = handle()
+        process = kernel32.GetCurrentProcess()
+        if not advapi32.OpenProcessToken(process, _TOKEN_QUERY, ctypes.byref(token)):
+            return True
+        try:
+            needed = dword()
+            information = advapi32.GetTokenInformation
+            information(token, _TOKEN_USER, None, 0, ctypes.byref(needed))
+            buffer = ctypes.create_string_buffer(max(needed.value, ctypes.sizeof(pointer)))
+            if not information(token, _TOKEN_USER, buffer, needed, ctypes.byref(needed)):
+                return True
+            user = ctypes.cast(buffer, ctypes.POINTER(pointer))[0]  # TOKEN_USER starts with it
+            return bool(advapi32.EqualSid(owner, user))
+        finally:
+            kernel32.CloseHandle(token)
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
 def modifier_releases(held: Callable[[int], bool]) -> list[tuple[int, bool]]:
     """(virtual key, down) events that let go of every modifier ``held`` reports."""
     down = [key for key in _MODIFIER_KEYS if held(key)]
@@ -404,6 +451,11 @@ class WindowsNative:
             trusted=protected,
             realpath=self.real_path,
         )
+
+    def owned(self, path: str) -> bool:
+        if sys.platform != "win32":
+            return True
+        return owned_by_user(path, ctypes.WinDLL("advapi32"), ctypes.WinDLL("kernel32"))
 
     def real_path(self, path: str) -> str:
         return os.path.realpath(path)
@@ -581,7 +633,23 @@ class WindowsBackend:
         except OSError as error:
             raise ValueError(f"não foi possível ler o programa: {identifier}") from error
         files = tuple(dict.fromkeys((path, identity[0])))
+        if reason is None and self._user_owns(identity[0]):
+            reason = "Sua conta é dona deste programa ou de uma pasta acima dele: confira."
         return Resolved(app, path=path, handle=identity, ask_reason=reason, files=files)
+
+    def _user_owns(self, path: str) -> bool:
+        """The program or a folder above it that is not one of Windows' own."""
+        root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+        programs = ("PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432")
+        folders = [root, ntpath.join(root, "System32")]
+        folders += [os.environ[key] for key in programs if os.environ.get(key)]
+        standard = {ntpath.normcase(folder) for folder in folders}
+        place = path
+        while ntpath.dirname(place) != place:  # up to the drive
+            if ntpath.normcase(place) not in standard and self._native.owned(place):
+                return True
+            place = ntpath.dirname(place)
+        return False
 
     def _identity(self, path: str) -> tuple[str, tuple[int, ...]]:
         real = self._native.real_path(path)

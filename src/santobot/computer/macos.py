@@ -10,6 +10,7 @@ import os
 import posixpath
 import re
 from collections.abc import Callable, Iterator, Sequence
+from pathlib import PurePosixPath
 from typing import Any, cast
 
 from santobot.computer.backend import (
@@ -38,6 +39,17 @@ ACCESSIBILITY_HELP = (
 
 # CoreGraphics constants (checked against Quartz by the tests).
 _MOUSE = {"left": (1, 2, 0), "right": (3, 4, 1)}  # down event, up event, button number
+_STANDARD_DIRS = frozenset(
+    [
+        "/",
+        "/Applications",
+        "/Applications/Utilities",
+        "/Library",
+        "/System",
+        "/System/Applications",
+        "/System/Library",
+    ]
+)
 _MOVED, _DRAGGED = 5, 6
 LAUNCH_ENVIRONMENT = ("HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "LANG", "LC_*")
 # Where applications are launched from. Safari lives in a sealed cryptex, under either name.
@@ -206,6 +218,14 @@ class PyObjCNative:
 
     def identity(self, path: str) -> tuple[int, ...]:
         return file_identity(path)
+
+    def owned(self, path: str) -> bool:
+        """Whether the user owns it, and so may change its mode whenever they like."""
+        user = getattr(os, "getuid", None)
+        try:
+            return user is None or os.lstat(path).st_uid == user()
+        except OSError:
+            return True
 
     def writable(self, path: str) -> bool:
         return os.access(path, os.W_OK)
@@ -479,7 +499,7 @@ class MacBackend:
         path = self._native.path_of(url)
         files, identity = self._bundle(url)
         reasons = [self._location(path, files[0])]
-        if any(self._native.writable(file) for file in files):
+        if self._user_controls(files):
             reasons.append("Sua conta pode alterar este app sem senha: confira o caminho.")
         app = self._app(name, bundle_id)
         aliases = tuple(dict.fromkeys((*app.aliases, *self._native.bundle_names(url))))
@@ -490,6 +510,15 @@ class MacBackend:
             ask_reason=" ".join(filter(None, reasons)) or None,
             files=files,
         )
+
+    def _user_controls(self, files: Sequence[str]) -> bool:
+        """Writable as they are, or owned: the files and every folder above that is not the
+        system's own."""
+        if any(self._native.writable(file) for file in files):
+            return True
+        above = (str(folder) for file in files for folder in PurePosixPath(file).parents)
+        places = [*files, *(folder for folder in above if folder not in _STANDARD_DIRS)]
+        return any(self._native.owned(place) for place in places)
 
     def _location(self, path: str, real: str) -> str | None:
         """Why a person has to look at where this bundle is; raises if it is never launched."""

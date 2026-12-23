@@ -232,7 +232,10 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
   abertos por um agente**. Um programa que você pode alterar sempre pergunta; entradas
   `DBusActivatable` não são abertas e `Terminal=true` sempre pergunta. Nada dentro da pasta de um
   agente ou de `~/.santobot` é aberto. O que mudou entre a aprovação e a abertura não é aberto (no
-  macOS a assinatura de código **não** é conferida).
+  macOS a assinatura de código **não** é conferida). "Poder alterar" inclui ser o dono do arquivo ou
+  de uma pasta acima dele, qualquer que seja o modo. Limite no macOS: um app de root direto em
+  `/Applications` pode ser renomeado e substituído por um usuário administrador, o que o SantoBot não
+  impede.
 - **Ambiente do app aberto**: só uma lista fixa de variáveis (`LAUNCH_ENVIRONMENT` de cada
   backend: casa, usuário, `PATH`, idioma, sessão gráfica); nenhuma chave ou `SANTOBOT_*`.
 - **Arrasto**: o app da frente e o dono de cada ponto são conferidos de novo a cada passo, e o

@@ -1463,3 +1463,18 @@ def test_a_hidden_entry_does_not_exist(tmp_path: Path, value: str) -> None:
     raw(tmp_path, HEAD + f"Exec=a\nHidden={value}\n".encode())
     with pytest.raises(ValueError, match="não encontrado"):
         applications(tmp_path)[0].resolve_app("t")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="needs a user that is not root",
+)
+def test_owning_a_file_is_enough_whatever_its_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``chmod`` 0555 hides nothing: whoever owns it changes the mode back."""
+    program = tmp_path / "bin"
+    program.write_text("")
+    monkeypatch.setattr(linux.os, "access", lambda path, mode: False)
+    assert linux.user_writable(program, "/home/nobody")
+    assert not linux.user_writable(Path("/etc/hosts"), "/home/nobody")

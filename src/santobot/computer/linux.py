@@ -665,13 +665,23 @@ def _files_of(entry: _Entry, program: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(filter(None, paths)))
 
 
+def _controls(folder: Path) -> bool:
+    """Whether the user owns it (and so may change its mode) or may write it as it is."""
+    user = getattr(os, "getuid", None)
+    try:
+        owned = user is not None and os.lstat(folder).st_uid == user()
+    except OSError:
+        owned = False
+    return owned or os.access(folder, os.W_OK)
+
+
 def user_writable(path: Path, home: str) -> bool:
     """Whether the user, and so an agent with a shell, can put something else at ``path``."""
     mine = Path(home).resolve()
     return any(
         place.is_relative_to(mine)
         # Every folder above counts: renaming one puts another tree at the same path.
-        or any(os.access(folder, os.W_OK) for folder in (place, *place.parents))
+        or any(_controls(folder) for folder in (place, *place.parents))
         for place in (path, path.resolve())
     )
 

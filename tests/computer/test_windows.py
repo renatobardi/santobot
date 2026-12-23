@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -26,6 +27,7 @@ class FakeNative:
         self.may_activate = True
         self.trusted = True
         self.version = 1
+        self.owned_paths: set[str] = set()
         self.stack: list[tuple[str | None, tuple[int, int, int, int] | None, bool]] = [
             ("Code.exe", (0, 0, 10, 10), False),
             (None, (0, 0, 5, 5), False),
@@ -61,6 +63,9 @@ class FakeNative:
     def executable(self, name: str) -> tuple[str, bool] | None:
         path = self.installed.get(name.casefold())
         return None if path is None else (path, self.trusted)
+
+    def owned(self, path: str) -> bool:
+        return path in self.owned_paths
 
     def real_path(self, path: str) -> str:
         return self.link or path
@@ -595,3 +600,79 @@ def test_interpreters_and_remote_clients_are_always_asked_about() -> None:
     wanted = {f"{name}.exe" for name in names}
     wanted |= {f"systemproperties{name}.exe" for name in properties}
     assert wanted <= windows.WindowsBackend.always_ask
+
+
+@pytest.mark.parametrize(
+    ("owned", "asked"),
+    [
+        (r"C:\Program Files\A\a.exe", True),
+        (r"C:\Program Files\A", True),
+        (r"C:\Program Files", False),
+        ("C:\\", False),
+        (r"C:\Windows", False),
+    ],
+)
+def test_a_program_the_user_owns_is_always_asked(
+    monkeypatch: pytest.MonkeyPatch, owned: str, asked: bool
+) -> None:
+    monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
+    monkeypatch.setenv("PROGRAMFILES", r"C:\Program Files")
+    native = FakeNative()
+    native.installed = {"a.exe": r"C:\Program Files\A\a.exe"}
+    native.owned_paths = {owned}
+    resolved = windows.WindowsBackend(native).resolve_app("a.exe")
+    assert (resolved.ask_reason is not None) is asked
+
+
+class Call:
+    def __init__(self, result: Any) -> None:
+        self.result = result
+        self.argtypes: list[Any] | None = None
+        self.restype: Any = None
+
+    def __call__(self, *args: Any) -> Any:
+        assert self.argtypes is not None and len(args) == len(self.argtypes)
+        return self.result(*args) if callable(self.result) else self.result
+
+
+class Security:
+    """The few functions of advapi32 and kernel32 that telling an owner takes."""
+
+    def __init__(self, *, owner: int = 7, user: int = 7, failing: str = "") -> None:
+        self.freed: list[str] = []
+
+        def named(path: str, kind: int, what: int, sid: Any, *rest: Any) -> int:
+            assert (kind, what) == (1, 1)  # a file, its owner
+            sid._obj.value, rest[-1]._obj.value = owner, 99
+            return 5 if failing == "GetNamedSecurityInfoW" else 0
+
+        def information(token: Any, kind: int, buffer: Any, size: Any, needed: Any) -> int:
+            assert kind == 1  # TokenUser
+            needed._obj.value = 16
+            if buffer is None:
+                return 0
+            ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0] = user
+            return int(failing != "GetTokenInformation")
+
+        self.GetNamedSecurityInfoW = Call(named)
+        self.OpenProcessToken = Call(int(failing != "OpenProcessToken"))
+        self.GetTokenInformation = Call(information)
+        self.EqualSid = Call(lambda one, other: int(one.value == other))
+        self.GetCurrentProcess = Call(-1)
+        self.CloseHandle = Call(lambda handle: self.freed.append("token"))
+        self.LocalFree = Call(lambda pointer: self.freed.append("descriptor"))
+
+
+@pytest.mark.parametrize(("user", "owned"), [(7, True), (8, False)])
+def test_the_owner_is_compared_with_the_user_of_the_process(user: int, owned: bool) -> None:
+    library = Security(user=user)
+    assert windows.owned_by_user("a.exe", library, library) is owned
+    assert sorted(library.freed) == ["descriptor", "token"]
+
+
+@pytest.mark.parametrize(
+    "failing", ["GetNamedSecurityInfoW", "OpenProcessToken", "GetTokenInformation"]
+)
+def test_an_owner_that_cannot_be_told_counts_as_the_user(failing: str) -> None:
+    library = Security(user=8, failing=failing)
+    assert windows.owned_by_user("a.exe", library, library)
