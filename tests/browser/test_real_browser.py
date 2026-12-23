@@ -383,6 +383,10 @@ def site() -> Iterator[Site]:
                 "<button onclick=\"this.textContent='pressed'\">Press</button>"
             )
             pages["/private"] = pages["/private?box"] = "<button>TOPSECRET</button>"
+            pages["/closer"] = (
+                "<title>Closer</title>"
+                "<button id=b onclick='setTimeout(()=>window.close(),1500)'>bye</button>"
+            )
             body = pages.get(self.path, "<title>Other</title>other page").encode()
             self.send_response(200)
             kind = "application/xhtml+xml" if self.path.endswith(".xhtml") else "text/html"
@@ -2232,3 +2236,130 @@ async def test_a_huge_frame_outside_the_scope_costs_nothing(
     stall = await _longest_stall(look)
     await look
     assert stall < 1
+
+
+# --- tabs ----------------------------------------------------------------------------------
+
+
+async def _listing(session: BrowserSession) -> list[str]:
+    return (await session.tabs()).text.splitlines()
+
+
+def _pages(session: BrowserSession) -> list[Any]:
+    assert session._browser is not None
+    return list(session._browser.context.pages)
+
+
+async def _until_closed(session: BrowserSession, count: int) -> None:
+    """Popups that are closed go a moment after the action answered."""
+    async with asyncio.timeout(5):
+        while len(_pages(session)) != count:  # noqa: ASYNC110 - no event for one already gone
+            await asyncio.sleep(0.05)
+
+
+async def test_two_tabs_each_keep_their_state(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/"))
+    await session.type("#q", "kept here")
+    opened = await session.tab_open(site.ok("/form"))
+    assert (opened.title, opened.notes) == ("Form", ("now on tab t2",))
+    await session.type("#name", "Ada")
+    assert await _listing(session) == [
+        f't1: "Home" {site.ok("/")}',
+        f't2 (selected): "Form" {site.ok("/form")}',
+    ]
+    await session.tab_select("t1")
+    assert (await session.snapshot("#echo")).text == "kept here"
+    assert (await session.screenshot(selector="h1")).png
+    await session.tab_select("t2")
+    assert 'value="Ada"' in (await session.accessibility_tree()).text
+
+
+async def test_a_reference_of_one_tab_is_refused_in_another(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/form"))
+    first = _ref((await session.accessibility_tree()).text, "button", "Send")
+    await session.tab_open(site.ok("/form"))
+    with pytest.raises(BrowserError, match="stale or unknown reference"):
+        await session.click_ref(first)
+    second = _ref((await session.accessibility_tree()).text, "button", "Send")
+    assert first != second
+    await session.tab_select("t1")
+    with pytest.raises(BrowserError, match="stale or unknown reference"):
+        await session.click_ref(second)
+    assert "sent" in (await session.click_ref(first)).text  # still its own
+
+
+async def test_a_sealed_tab_beside_a_usable_one(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/sealed?next=1"))
+    await _person_types(session)
+    await session.tab_open(site.ok("/form"))
+    assert await _listing(session) == [
+        f"t1: (a password is filled in) {site.ok('/sealed')}",
+        f't2 (selected): "Form" {site.ok("/form")}',
+    ]
+    await session.type("#name", "Ada")
+    assert (await session.accessibility_tree()).text.count("hunter2") == 0
+    assert (await session.screenshot()).png
+    await session.tab_select("t1")
+    for act in (session.snapshot, session.screenshot, lambda: session.click("button")):
+        with pytest.raises(BrowserError, match="a password is filled in"):
+            await act()
+    await session.tab_close("t1")
+    assert len(await _listing(session)) == 1
+
+
+async def test_a_stuck_tab_beside_a_usable_one(site: Site, session: BrowserSession) -> None:
+    await _hang(session, site)
+    await session.tab_open(site.ok("/form"))
+    session.tab_s = 2
+    started = time.monotonic()
+    listed = await _listing(session)
+    assert listed[0] == f"t1: (not answering) {site.ok('/hang')}"
+    await session.type("#name", "Ada")
+    await session.tab_select("t1")
+    await session.tab_select("t2")
+    assert (await session.snapshot()).title == "Form"
+    await session.tab_close("t1")
+    assert time.monotonic() - started < 15
+    await _until_closed(session, 1)
+
+
+async def test_a_page_cannot_close_a_tab_of_ours(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/closer"))
+    await session.click("#b")
+    await asyncio.sleep(2)  # Chrome closes only what a script opened, and no tab here was
+    assert await _listing(session) == [f't1 (selected): "Closer" {site.ok("/closer")}']
+
+
+@pytest.mark.parametrize("closed", [0, 1], ids=["background", "selected"])
+async def test_a_tab_closed_from_outside_the_tools(
+    site: Site, session: BrowserSession, closed: int
+) -> None:
+    await session.goto(site.ok("/"))
+    await session.tab_open(site.ok("/form"))
+    await _pages(session)[closed].close()  # as the person does, in the window
+    if closed:
+        with pytest.raises(BrowserError, match="the selected tab was closed"):
+            await session.click("#out")
+        await session.tab_select("t1")
+    assert (await session.snapshot()).title == ("Home" if closed else "Form")
+    assert len(await _listing(session)) == 1
+
+
+async def test_a_tab_redirected_off_scope_requests_nothing(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/"))
+    with pytest.raises(NavigationBlocked) as blocked:
+        await session.tab_open(site.ok("/chain"))
+    assert blocked.value.url == site.other("/landing")
+    assert site.off_scope_hits() == []
+    assert len(await _listing(session)) == 2
+
+
+async def test_closing_the_last_tab_and_the_session(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/"))
+    await session.tab_close("t1")
+    assert await _listing(session) == ['t2 (selected): "" about:blank']
+    assert (await session.goto(site.ok("/"))).title == "Home"

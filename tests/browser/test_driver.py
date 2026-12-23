@@ -129,6 +129,8 @@ class FakePage(Emitter):
     def __init__(self, context: FakeContext) -> None:
         super().__init__()
         self.context = context
+        self.cdp = FakeCdp()
+        self.fronted = 0
         self.main_frame = Frame(self)
         self.url = "about:blank"
         self.text = "hello   world"
@@ -142,15 +144,15 @@ class FakePage(Emitter):
 
     async def _navigate(self, url: str) -> None:
         self.visited.append(url)
-        cdp = self.context.cdp
+        cdp = self.cdp
         while True:
             if await cdp.pause(url) == "Fetch.failRequest":
                 self.url = "chrome-error://chromewebdata/"
                 raise FakeError("net::ERR_BLOCKED_BY_CLIENT")
-            if url not in self.redirects:
+            if url not in self.context.redirects | self.redirects:
                 self.url = url
                 return
-            url = self.redirects[url]
+            url = (self.context.redirects | self.redirects)[url]
 
     async def goto(self, url: str, wait_until: str = "load") -> None:
         if url == "about:blank":
@@ -187,10 +189,14 @@ class FakePage(Emitter):
     async def close(self) -> None:
         self.closed = True
 
+    async def bring_to_front(self) -> None:
+        self.fronted += 1
+
 
 class Frame:
     def __init__(self, page: FakePage) -> None:
         self.page = page
+        self.parent_frame: Frame | None = None
 
 
 class Element:
@@ -228,17 +234,21 @@ class Element:
 class FakeContext(Emitter):
     def __init__(self) -> None:
         super().__init__()
-        self.cdp = FakeCdp()
+        self.redirects: dict[str, str] = {}  # as a page's, for those not yet made
         self.pages: list[FakePage] = [FakePage(self)]
         self.route_handler: Callable[..., Any] | None = None
         self.closed = False
+
+    @property
+    def cdp(self) -> FakeCdp:
+        return self.pages[0].cdp
 
     async def new_page(self) -> FakePage:
         self.pages.append(FakePage(self))
         return self.pages[-1]
 
     async def new_cdp_session(self, page: FakePage) -> FakeCdp:
-        return self.cdp
+        return page.cdp
 
     async def route(self, pattern: str, handler: Callable[..., Any]) -> None:
         self.route_handler = handler
@@ -250,8 +260,11 @@ class FakeContext(Emitter):
 
 
 class FakeRoute:
-    def __init__(self, url: str, frame: Frame | None, navigation: bool = True) -> None:
+    def __init__(
+        self, url: str, frame: Frame | None, navigation: bool = True, method: str = "GET"
+    ) -> None:
         self.url = url
+        self.method = method
         self._frame = frame
         self._navigation = navigation
         self.request = self
@@ -276,21 +289,25 @@ class FakeRoute:
 class FakeSession(BrowserSession):
     def __init__(self, profile_dir: Path) -> None:
         super().__init__(profile_dir, channel="chrome", headless=True, is_allowed=_allowed)
+        self.sealed: set[object] = set()  # pages with a filled password
+        self.stuck: set[object] = set()  # pages that answer nothing
         self.contexts: list[FakeContext] = []
         self.stopped = 0
 
     def _new_refs(self) -> References:
         refs = super()._new_refs()
         refs.type_element = self._type_element  # type: ignore[method-assign]
-        refs.survey = self._nothing_to_note  # type: ignore[method-assign]
+        refs.survey = self._survey_page  # type: ignore[method-assign]
         refs.click_element = self._click_element  # type: ignore[method-assign]
         return refs
 
     async def _click_element(self, cdp: object, element: Element) -> None:
         await element.click()
 
-    async def _nothing_to_note(self, *args: object, **kwargs: object) -> bool:
-        return False
+    async def _survey_page(self, context: object, page: object, cdp: object) -> bool:
+        if page in self.stuck:
+            await asyncio.Event().wait()
+        return page in self.sealed
 
     async def _type_element(self, cdp: object, element: Element, text: str) -> None:
         if element.page.password:
@@ -757,3 +774,125 @@ async def test_a_block_is_over_only_once_the_blank_page_is_in_place(
         await session.goto(BAD if path == "direct" else OK + "chain")
     assert page.url == "about:blank"
     assert (await session.goto(OK)).url == OK
+
+
+# --- tabs ----------------------------------------------------------------------------------
+
+
+async def _listing(session: FakeSession) -> list[str]:
+    return (await session.tabs()).text.splitlines()
+
+
+async def test_a_second_tab_is_guarded_and_each_keeps_its_page(session: FakeSession) -> None:
+    await session.goto(OK)
+    opened = await session.tab_open(OK + "two")
+    assert (opened.url, opened.notes) == (OK + "two", ("now on tab t2",))
+    second = session.context.pages[1]
+    assert dict(second.cdp.sent)["Fetch.enable"]
+    assert await second.cdp.pause(BAD) == "Fetch.failRequest"
+    second.cdp.sent.clear()
+    assert await _listing(session) == [
+        f't1: "Title" {OK}',
+        f"t2 (selected): (stopped on its way off the approved sites) {BAD}",
+    ]
+    await session.tab_select("t1")
+    assert (await session.snapshot()).url == OK  # the other tab's block is not this one's
+    assert session.context.pages[0].fronted
+
+
+async def test_tab_ids_are_never_used_again(session: FakeSession) -> None:
+    await session.goto(OK)
+    await session.tab_open(OK)
+    await session.tab_close("t2")
+    assert (await session.tab_open(OK)).notes == ("now on tab t3",)
+    await session.close()
+    await session.goto(OK)
+    assert await _listing(session) == [f't4 (selected): "Title" {OK}']
+
+
+async def test_an_unknown_tab_is_refused_without_quoting_it(session: FakeSession) -> None:
+    await session.goto(OK)
+    for act in (session.tab_select, session.tab_close):
+        with pytest.raises(BrowserError, match="no tab with that id") as refused:
+            await act("hunter2")
+        assert "hunter2" not in str(refused.value)
+
+
+async def test_tabs_are_limited_and_none_is_closed_for_another(session: FakeSession) -> None:
+    await session.goto(OK)
+    for _ in range(7):
+        await session.tab_open(OK)
+    assert session.full
+    with pytest.raises(BrowserError, match="already 8 tabs"):
+        await session.tab_open(OK)
+    assert len(await _listing(session)) == 8
+    assert not any(page.closed for page in session.context.pages)
+
+
+async def test_closing_the_last_tab_leaves_a_blank_one(session: FakeSession) -> None:
+    await session.goto(OK)
+    result = await session.tab_close("t1")
+    assert result.text == 't2 (selected): "Title" about:blank'
+    assert [page.closed for page in session.context.pages] == [True, False]
+    assert len(session.contexts) == 1
+
+
+async def test_a_selected_tab_that_closed_is_not_replaced_behind_the_agents_back(
+    session: FakeSession,
+) -> None:
+    await session.goto(OK)
+    await session.tab_open(OK + "two")
+    session.context.pages[1].closed = True  # by its page
+    for act in (session.snapshot, lambda: session.goto(OK)):
+        with pytest.raises(BrowserError, match="the selected tab was closed"):
+            await act()
+    assert await _listing(session) == [f't1: "Title" {OK}']
+    await session.tab_select("t1")
+    assert (await session.snapshot()).url == OK
+    assert len(session.contexts) == 1
+
+
+async def test_a_sealed_tab_shows_no_title_and_only_its_path(session: FakeSession) -> None:
+    await session.goto(OK + "login?next=hunter2#f")
+    session.sealed.add(session.page)
+    await session.tab_open(OK)
+    assert await _listing(session) == [
+        f"t1: (a password is filled in) {OK}login",
+        f't2 (selected): "Title" {OK}',
+    ]
+    assert (await session.snapshot()).text == "hello world"  # the other tab is usable
+    session.sealed.add(session.context.pages[1])
+    await session.tab_select("t1")
+    with pytest.raises(BrowserError, match="a password is filled in"):
+        await session.click("button")
+
+
+async def test_a_tab_that_left_the_approved_sites_shows_no_title(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.page.url = BAD + "?q=1"
+    assert await _listing(session) == [f"t1 (selected): (outside the approved sites) {BAD}"]
+
+
+async def test_a_tab_that_answers_nothing_does_not_hold_the_others(session: FakeSession) -> None:
+    await session.goto(OK)
+    await session.tab_open(OK + "two")
+    session.stuck.add(session.context.pages[0])
+    session.tab_s = 0.05
+    async with asyncio.timeout(2):
+        assert await _listing(session) == [
+            f"t1: (not answering) {OK}",
+            f't2 (selected): "Title" {OK}two',
+        ]
+        await session.tab_close("t1")
+    assert session.context.pages[0].closed
+
+
+async def test_the_deadline_says_that_every_tab_is_gone(session: FakeSession) -> None:
+    await session.goto(OK)
+    await session.tab_open(OK)
+    session.stuck.add(session.context.pages[1])
+    session.deadline_s = 0.05
+    with pytest.raises(BrowserError, match="with all its tabs"):
+        await session.snapshot()
+    with pytest.raises(BrowserError, match="no tab is open"):
+        await session.tabs()

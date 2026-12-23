@@ -1,10 +1,11 @@
 """One Chromium window per agent, confined to the hosts its owner approved.
 
-Playwright drives the installed Edge/Chrome. Only **top-level documents** of the single page are
+Playwright drives the installed Edge/Chrome. A window holds up to ``_MAX_TABS`` tabs, each guarded
+by itself; actions act on the selected one. Only **top-level documents** of a tab are
 scoped when loading: sub-resources and iframes are let through. Reading and acting are scoped
 too: a frame outside the approved hosts is loaded, but nothing is read from it or sent to it.
 
-Playwright's ``route`` does not see server redirects, so every document request of the page is
+Playwright's ``route`` does not see server redirects, so every document request of a tab is
 also paused through CDP ``Fetch``, which does see each hop before it is sent. ``route`` stays
 to stop popups from loading anything.
 
@@ -16,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -39,6 +41,16 @@ _ACTION_TIMEOUT_MS = 10_000
 _DEADLINE_S = 30.0
 _STOP_S = 5.0  # for a cancelled action to unwind, and for the browser to close
 _CLOSED = "the browser was closed"
+_MAX_TABS = 8
+_MAX_TITLE = 200
+_TAB_S = 3.0  # for a tab to say what it shows, or to come to the front
+_NO_TAB = "no tab is open: use santo_browser_open first"
+_UNKNOWN_TAB = "no tab with that id: see santo_browser_tabs"
+_FULL = f"there are already {_MAX_TABS} tabs: close one with santo_browser_tab_close first"
+_GONE = (
+    "the selected tab was closed by its page: list them with santo_browser_tabs and choose one "
+    "with santo_browser_tab_select"
+)
 _ERROR_PAGE = re.compile("chrome-error:")  # where Chrome goes when a request fails
 _HOST = re.compile(r"[a-z0-9._-]+|[0-9a-f]*:[0-9a-f:.]+")
 _T = TypeVar("_T")
@@ -111,6 +123,7 @@ class PageSnapshot:
     title: str
     text: str
     png: bytes = b""  # only filled by ``screenshot``
+    notes: tuple[str, ...] = ()  # what happened to the tabs meanwhile
 
 
 @dataclass
@@ -246,6 +259,7 @@ class BrowserSession:
     settle_ms = 500  # time for a click or script to start a navigation
     deadline_s = _DEADLINE_S
     load_ms = _LOAD_TIMEOUT_MS
+    tab_s = _TAB_S
 
     def __init__(
         self,
@@ -265,7 +279,11 @@ class BrowserSession:
         self._running: asyncio.Future[PageSnapshot] | None = None  # the action holding the lock
         self._closes = 0  # how many times ``close`` was called: queued actions give up
         self._browser: Launched | None = None
+        self._tabs: dict[str, Tab] = {}
         self._selected: Tab | None = None
+        self._creating = asyncio.Lock()  # a page of our own is no popup while it is being guarded
+        # What happened to the tabs since the last answer: as told, and without the address.
+        self._notes: list[tuple[str, str]] = []
         self._tab_numbers = itertools.count(1)  # never reused, relaunches included
         self._ref_numbers = itertools.count(1)  # shared, so that no two tabs number alike
 
@@ -294,6 +312,57 @@ class BrowserSession:
 
     def _new_refs(self) -> References:
         return References(self._frame_allowed, self._ref_numbers)
+
+    @property
+    def full(self) -> bool:
+        return len(self._live()) >= _MAX_TABS
+
+    async def tabs(self) -> PageSnapshot:
+        """The tabs, one line each; ``text`` of the answer."""
+        return await self._exclusive(self._listing)
+
+    async def tab_open(self, url: str) -> PageSnapshot:
+        """Open ``url`` in a new tab, which is the selected one from then on."""
+        url_host(url)
+
+        async def action() -> PageSnapshot:
+            if not self._live():
+                await self._ensure_page()  # its blank tab is the new one
+            elif self.full:
+                raise BrowserError(_FULL)
+            else:
+                self._selected = await self._new_tab()
+            assert self._selected is not None
+            self._tell(f"now on tab {self._selected.id}")
+            return await self._run(
+                lambda page: page.goto(url, wait_until="commit"), None, leaving=True
+            )
+
+        return await self._exclusive(action)
+
+    async def tab_select(self, tab: str) -> PageSnapshot:
+        """Make ``tab`` the one the actions act on; answers the list, reading no page for it."""
+
+        async def action() -> PageSnapshot:
+            self._selected = self._find(tab)
+            await self._front()
+            return await self._listing()
+
+        return await self._exclusive(action)
+
+    async def tab_close(self, tab: str) -> PageSnapshot:
+        """Close ``tab``; closing the last one leaves a blank one in its place."""
+
+        async def action() -> PageSnapshot:
+            closing = self._find(tab)
+            spare = await self._new_tab() if len(self._tabs) == 1 else None
+            await self._discard(closing)
+            if closing is self._selected:
+                self._selected = spare or list(self._tabs.values())[-1]
+                await self._front()
+            return await self._listing()
+
+        return await self._exclusive(action)
 
     async def goto(self, url: str) -> PageSnapshot:
         url_host(url)
@@ -517,16 +586,31 @@ class BrowserSession:
         leaving: bool = False,
         looking: bool = False,
     ) -> PageSnapshot:
-        """``_run`` as the only action on the page, and only until the deadline.
+        """``_run`` on the selected tab, as ``_exclusive``.
 
-        A page in an endless loop answers nothing, and many calls have no timeout of their own:
-        past the deadline the browser is closed. ``leaving`` is for actions that go to another
-        document: nothing is asked of the one being left, so no page can hold the session.
+        ``leaving`` is for actions that go to another document: nothing is asked of the one being
+        left, so no page can hold the session.
         """
 
         async def action() -> PageSnapshot:
             await self._ensure_page()
             return await self._run(act, selector, read=read, leaving=leaving, looking=looking)
+
+        return await self._exclusive(action)
+
+    async def _exclusive(self, operation: Callable[[], Awaitable[PageSnapshot]]) -> PageSnapshot:
+        """``operation`` as the only action of the session, and only until the deadline.
+
+        A page in an endless loop answers nothing, and many calls have no timeout of their own:
+        past the deadline the browser is closed, every tab with it.
+        """
+
+        async def action() -> PageSnapshot:
+            answer = await operation()
+            sealed = answer.text == WAITS
+            news = tuple(bare if sealed else told for told, bare in self._notes)
+            self._notes.clear()
+            return replace(answer, notes=news)
 
         closes = self._closes
         async with self._lock:
@@ -544,7 +628,7 @@ class BrowserSession:
                 await self._shutdown()
                 raise BrowserError(
                     f"the action did not finish within {self.deadline_s:g} s: "
-                    f"{_CLOSED}, open the page again"
+                    f"{_CLOSED}, with all its tabs; open the page again"
                 )
             if task.cancelled():
                 raise BrowserError(_CLOSED)
@@ -592,6 +676,8 @@ class BrowserSession:
         assert self._browser is not None
         page = self._page
         try:
+            if len(self._tabs) > 1 and not leaving:
+                await self._front()  # another tab may have come before it
             if leaving:
                 self._blocked = None  # whatever happened on the page being left
             else:
@@ -740,6 +826,8 @@ class BrowserSession:
     async def _ensure_page(self) -> None:
         if self._page is not None and not self._page.is_closed():
             return
+        if self._live():
+            raise BrowserError(_GONE)  # never act on a tab the agent did not choose
         await self._shutdown()  # the user may have closed the window
         ensure_private_dir(self.profile_dir)
         browser = await self._launch()
@@ -748,7 +836,8 @@ class BrowserSession:
             context = browser.context
             page = context.pages[0] if context.pages else await context.new_page()
             await self._guard_context(context)
-            self._selected = await self._guard_page(context, page)  # only a guarded one is used
+            tab = await self._guard_page(context, page)
+            self._selected = self._tabs[tab.id] = tab  # only a guarded one is used
         except browser.error as error:
             await self._shutdown()
             raise BrowserError(_reason(error)) from error
@@ -786,6 +875,96 @@ class BrowserSession:
             raise
         return Launched(context, playwright.stop, Error)
 
+    def _live(self) -> list[Tab]:
+        """The tabs, without those whose page is gone."""
+        for tab in list(self._tabs.values()):
+            if tab.page.is_closed():
+                del self._tabs[tab.id]
+        return list(self._tabs.values())
+
+    def _find(self, tab: str) -> Tab:
+        if not self._live():
+            raise BrowserError(_NO_TAB)
+        if tab not in self._tabs:
+            raise BrowserError(_UNKNOWN_TAB)  # what was given is not quoted back
+        return self._tabs[tab]
+
+    def _tab_of(self, page: Any) -> Tab | None:
+        return next((tab for tab in self._tabs.values() if tab.page is page), None)
+
+    async def _new_tab(self) -> Tab:
+        """A tab of our own, guarded before it asks for anything."""
+        async with self._creating:
+            context = self._browser_context()
+            page = await context.new_page()
+            try:
+                tab = await self._guard_page(context, page)
+            except BaseException:  # cancelled or failed: not one to keep
+                await self._close_page(page)
+                raise
+            self._tabs[tab.id] = tab
+            return tab
+
+    async def _discard(self, tab: Tab) -> None:
+        self._tabs.pop(tab.id, None)
+        await self._close_page(tab.page)
+
+    async def _close_page(self, page: Any) -> None:
+        if self._browser is None:  # closed meanwhile, and the page with it
+            return
+        with contextlib.suppress(self._browser.error, TimeoutError):
+            await asyncio.wait_for(page.close(), _STOP_S)
+
+    async def _front(self) -> None:
+        """Show the selected tab: Chrome may neither draw nor take input in one that is hidden."""
+        assert self._browser is not None
+        with contextlib.suppress(self._browser.error, TimeoutError):
+            await asyncio.wait_for(self._page.bring_to_front(), self.tab_s)
+
+    async def _listing(self) -> PageSnapshot:
+        tabs = self._live()
+        if not tabs:
+            raise BrowserError(_NO_TAB)
+        lines = await asyncio.gather(*(self._describe(tab) for tab in tabs))  # at the same time
+        return PageSnapshot("", "", "\n".join(lines))
+
+    async def _describe(self, tab: Tab) -> str:
+        """One line of the list; a tab that does not answer is waited for only so long."""
+        task = asyncio.ensure_future(self._glance(tab))
+        done, _ = await asyncio.wait({task}, timeout=self.tab_s)
+        name = f"{tab.id} (selected)" if tab is self._selected else tab.id
+        if done:
+            return f"{name}: {task.result()}"
+        task.cancel()  # not awaited: it may not let go either
+        return f"{name}: (not answering) {_without_query(str(tab.page.url))}"
+
+    async def _glance(self, tab: Tab) -> str:
+        """Title and address of a tab, by the rules of reading it."""
+        assert self._browser is not None
+        page = tab.page
+        url = str(page.url)
+        if tab.blocked is not None:
+            return f"(stopped on its way off the approved sites) {_without_query(tab.blocked)}"
+        if url.startswith("chrome-error:"):
+            why = "not loaded"
+        elif url != "about:blank" and not self._frame_allowed(url):
+            why = "outside the approved sites"
+        else:
+            try:
+                title = " ".join((await page.title()).split())[:_MAX_TITLE]
+                # Last: a tab that is sealed by now says no title.
+                context = self._browser_context()
+                if await tab.refs.survey(context, page, tab.cdp):
+                    why = "a password is filled in"
+                else:
+                    return f"{json.dumps(title, ensure_ascii=False)} {redact_url(str(page.url))}"
+            except (self._browser.error, RefError, TimeoutError):
+                why = "could not be looked through"
+        return f"({why}) {_without_query(str(page.url))}"
+
+    def _tell(self, told: str, bare: str = "") -> None:
+        self._notes.append((told, bare or told))
+
     async def _guard_context(self, context: Any) -> None:
         """Install what holds for every page: popups are inert."""
         assert self._browser is not None
@@ -801,7 +980,7 @@ class BrowserSession:
                     decision = "abort"
                 else:
                     tab = self._tab_of(frame.page)
-                    if tab is None:
+                    if tab is None:  # a popup: nothing is loaded into it
                         decision = "abort"
                     else:
                         main = frame is tab.page.main_frame
@@ -816,6 +995,8 @@ class BrowserSession:
                     await route.continue_()
 
         async def on_page(other: Any) -> None:
+            async with self._creating:  # one of our own is a tab once this is free
+                pass
             if self._tab_of(other) is None:
                 with contextlib.suppress(errors):
                     await other.close()
@@ -857,13 +1038,11 @@ class BrowserSession:
         page.on("framenavigated", on_navigated)
         return tab
 
-    def _tab_of(self, page: Any) -> Tab | None:
-        tab = self._selected
-        return tab if tab is not None and tab.page is page else None
-
     async def _shutdown(self) -> None:
         browser, self._browser = self._browser, None
         self._selected = None
+        self._tabs.clear()
+        self._notes.clear()
         if browser is None:
             return
         for close in (browser.context.close, browser.stop):
