@@ -97,6 +97,18 @@ _MAX_PASSWORD = 1000  # characters remembered of each
 # whether a guess put on the page was right, so guesses must not be free.
 _MAX_TYPED_AFTER = 500
 _TEXT_NODE = 3
+# DOM nodes a page may have to be looked through: past it, memory and time grow out of hand.
+_MAX_NODES = 50_000
+_TOO_LARGE = (
+    f"page too large to be looked through (over {_MAX_NODES} DOM nodes), so it is neither read "
+    "nor acted on: open another page"
+)
+# Cheap enough for every poll of a wait; the full look is the survey's.
+_COUNT = "document.getElementsByTagName('*').length"
+_FILLED_NOW = (
+    "[...document.querySelectorAll('input[type=password], input[autocomplete$=-password i]')]"
+    ".some(field => field.value !== '')"
+)
 _YIELD_EVERY = 200  # nodes: a long loop lets the event loop turn, so that the deadline can fire
 # A field with one of these, or of type password, holds what only the person may type and see.
 _AUTOCOMPLETE = frozenset(("current-password", "new-password"))
@@ -290,6 +302,8 @@ async def _nodes(cdp: Any) -> list[dict[str, Any]]:
     await cdp.send("DOM.getDocument", {"depth": 0})  # the flat list needs the DOM to be known
     whole = {"depth": -1, "pierce": True}
     nodes: list[dict[str, Any]] = (await cdp.send("DOM.getFlattenedDocument", whole))["nodes"]
+    if len(nodes) > _MAX_NODES:
+        raise RefError(_TOO_LARGE)
     return nodes
 
 
@@ -644,6 +658,9 @@ class References:
             filled = False
             seen = 0
             for session, root in roots.items():
+                # Counted first: asking for the nodes of a huge page is what takes the memory.
+                if await self._evaluate_in(session, root, _COUNT) > _MAX_NODES:
+                    raise RefError(_TOO_LARGE)
                 nodes = await _nodes(session)
                 parents = _parents(nodes)
                 documents = {  # each frame's document -> the frame
@@ -747,6 +764,23 @@ class References:
             return False
         self._names |= called
         return True
+
+    async def filled_now(self, cdp: Any) -> bool:
+        """Whether a password field of the top document holds something, cheaply."""
+        frame = next(iter(await _frames(cdp)))
+        return await self._evaluate_in(cdp, frame, _FILLED_NOW) is True
+
+    async def _evaluate_in(self, cdp: Any, frame: str, expression: str) -> Any:
+        """The value of ``expression`` in a world of our own in ``frame``."""
+        answer = await cdp.send(
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "contextId": await _world(cdp, frame),
+                "returnByValue": True,
+            },
+        )
+        return answer["result"].get("value")
 
     async def _held_by(self, cdp: Any, frame: str, loader: str, node: dict[str, Any]) -> str:
         world = await _world(cdp, frame)

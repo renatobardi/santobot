@@ -309,7 +309,8 @@ class BrowserSession:
                 wanted = "the text" if text else "the element"
                 what = wanted if text or ref or selector else "the page to load"
                 raise BrowserError(f"timed out after {timeout_s:g} s waiting for {what}") from None
-            await self._survey()
+            if await self._survey() and (text or ref or selector):
+                raise BrowserError(WAITS)
             return await self._visible_text(page)
 
         return await self._locked(read=read, looking=not (text or ref or selector))
@@ -539,7 +540,9 @@ class BrowserSession:
                         await self._on_element(page, selector, "is_visible")
                     )
                 elif text:
-                    await self._survey()
+                    # Not the whole survey each time: the one before the wait has looked.
+                    if await self._refs.filled_now(self._cdp):
+                        raise BrowserError(WAITS)
                     shown = self.redact(await self._on_element(page, "body", "inner_text"))
                     found = wanted in " ".join(shown.split())
                 else:

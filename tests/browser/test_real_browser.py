@@ -229,6 +229,7 @@ def site() -> Iterator[Site]:
                 + "<script>b.focus(); setInterval(()=>document.activeElement===b"
                 " ? f.contentWindow.focus() : b.focus(), 4)</script>"
             ).replace("display:none", "display:block;top:100px")
+            pages["/huge"] = "<title>Huge</title>" + "<b>x</b>" * 100_000
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
@@ -1937,3 +1938,47 @@ async def test_no_key_reaches_a_frame_pulling_the_focus_unreported(
         except BrowserError as error:
             reported += _ELSEWHERE in str(error)
     assert await _received(session) <= reported
+
+
+# --- pages too large to look through, and cheap waiting ---------------------------------------
+
+
+async def test_a_page_too_large_to_look_through_is_refused_quickly_and_can_be_left(
+    site: Site, session: BrowserSession
+) -> None:
+    started = time.monotonic()
+    with pytest.raises(BrowserError, match="page too large"):
+        await session.goto(site.ok("/huge"))
+    for attempt in (session.snapshot, session.accessibility_tree, session.screenshot):
+        with pytest.raises(BrowserError, match="page too large"):
+            await attempt()
+    assert (await session.goto(site.ok("/"))).title == "Home"
+    assert time.monotonic() - started < 15
+
+
+async def test_waiting_for_a_text_does_not_look_through_the_page_each_time(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/"))
+    survey = session._refs.survey
+    looks: list[None] = []
+
+    async def counting(*args: Any) -> bool:
+        looks.append(None)
+        return await survey(*args)
+
+    session._refs.survey = counting  # type: ignore[method-assign]
+    with pytest.raises(BrowserError, match="timed out"):
+        await session.wait(text="never there", timeout_s=1)
+    assert len(looks) == 1
+
+
+async def test_a_password_filled_while_waiting_ends_the_wait(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/signin"))
+    waiting = asyncio.ensure_future(session.wait(text="never there", timeout_s=8))
+    await asyncio.sleep(1)
+    await _person_types(session)
+    with pytest.raises(BrowserError, match=_WAITS):
+        await waiting
