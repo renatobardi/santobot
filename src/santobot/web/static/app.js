@@ -314,6 +314,19 @@ document.addEventListener("change", (event) => {
   }
 });
 
+// A routine fired by an event only runs in the agent's queue: the other runner is put out of
+// reach and the choice moves. What the other runner asks for goes with it, by CSS.
+const EVENT_TRIGGERS = ["webhook", "after", "channel"];
+
+document.addEventListener("change", (event) => {
+  const trigger = event.target;
+  if (trigger.name !== "schedule_kind") return;
+  const runner = trigger.form.elements.runner;
+  const byEvent = EVENT_TRIGGERS.includes(trigger.value);
+  runner.querySelector("option[value=print]").disabled = byEvent;
+  if (byEvent) runner.value = "queue";
+});
+
 // Every send shows on the button that made it, and is not made twice while it is on its way.
 const busyButtons = (root) => root.querySelectorAll("button[data-busy]");
 

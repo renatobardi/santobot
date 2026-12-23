@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from santobot.providers.jsonrpc import JsonRpcPeer
 from santobot.providers.proctree import adopt, kill_tree, spawn_kwargs, wait_exit
 
 _LINE_LIMIT = 32 * 1024 * 1024  # file contents travel inside a single line
+_BASE64_PNG = re.compile(r"iVBORw0KGgo[A-Za-z0-9+/=]*")  # every PNG in base64 starts like this
 _REQUEST_TIMEOUT_S = 120.0  # every request but session/prompt
 _EXIT_GRACE_S = 1.0
 _CANCELLED = {"outcome": {"outcome": "cancelled"}}
@@ -309,6 +311,8 @@ def _to_event(update: dict[str, Any], replay: bool) -> ProviderEvent:
             for block in content or []
             if block.get("type") == "content" and block["content"].get("type") == "text"
         )
+        # Image blocks are left out above, but an agent may spell a picture out as text.
+        output = _BASE64_PNG.sub("[imagem PNG]", output)
         data = {
             "tool_call_id": update["toolCallId"],
             "status": update.get("status", ""),

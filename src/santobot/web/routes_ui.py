@@ -284,6 +284,7 @@ _CONVERSATION = (
     "agent.message",
     "tool.call",
     "tool.result",
+    "tool.returned",  # only those that carried a picture
     "approval.requested",
     "approval.approved",
     "approval.rejected",
@@ -302,6 +303,8 @@ _CONVERSATION = (
 def _is_shown(event: Event) -> bool:
     if event.kind == "turn.finished":  # the answer already says so, unless it was cut short
         return event.payload.get("stop_reason") != "end_turn"
+    if event.kind == "tool.returned":
+        return "images" in event.payload
     return event.kind in _CONVERSATION
 
 

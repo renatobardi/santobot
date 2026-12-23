@@ -188,6 +188,24 @@ async def test_event_fragment(site: Site) -> None:
         assert '<p class="meta">Ana · ' in html
 
 
+async def test_the_conversation_shows_a_placeholder_for_each_picture(site: Site) -> None:
+    site.core.create_agent("Ana")
+    picture = {"path": "/x/a.png", "sha256": "0" * 64, "bytes": 411_200}
+    picture |= {"width": 1280, "height": 720}
+    record = site.core.audit.record
+    with_one = record(
+        "tool.returned", agent_id="ana", payload={"tool": "santo_x", "images": [picture]}
+    )
+    without = record("tool.returned", agent_id="ana", payload={"tool": "santo_x", "text": "ok"})
+
+    line = "[imagem: 1280×720, 412 kB]"  # noqa: RUF001
+    assert line in (await site.get("/agents/ana")).text
+    fragment = await site.get(f"/agents/ana/events/{with_one.id}/fragment")
+    assert line in fragment.text
+    assert "/x/a.png" not in fragment.text
+    assert (await site.get(f"/agents/ana/events/{without.id}/fragment")).status == 204
+
+
 @pytest.mark.parametrize(
     ("kind", "payload", "summary"),
     [
@@ -1043,14 +1061,29 @@ async def test_every_kind_of_page_points_to_the_icon_and_names_its_theme(site: S
         assert 'class="sakura"' in page.text  # the mark, next to the name
 
 
-async def test_an_event_print_routine_is_always_read_only(site: Site) -> None:
+@pytest.mark.parametrize("read_only", ["on", ""])
+async def test_an_event_routine_is_not_accepted_with_the_print_runner(
+    site: Site, read_only: str
+) -> None:
     site.core.create_agent("Ana")
-    form = event_form("webhook", runner="print", read_only="")
+    form = event_form("webhook", runner="print", read_only=read_only)
     reply = await site.post("/routines", form, hx=True)
-    assert reply.status == 422 and "sempre somente leitura" in reply.text
+    assert reply.status == 422 and "não se isola da rede" in reply.text
     assert site.core.routines.list() == []
-    assert (await site.post("/routines", form | {"read_only": "on"}, hx=True)).status == 200
-    assert site.core.routines.list()[0].read_only
+
+
+@pytest.mark.parametrize("kind", ["webhook", "after", "channel"])
+async def test_the_form_offers_no_print_runner_for_an_event(site: Site, kind: str) -> None:
+    """As the server renders it; choosing in the page is the browser test's."""
+    site.core.create_agent("Ana")
+    offered = '<option value="print">'
+    assert offered in (await site.get("/routines")).text
+    reply = await site.post("/routines", event_form(kind, runner="print"), hx=True)
+    assert offered not in reply.text
+    assert '<option value="print" disabled>' in reply.text
+    assert '<option value="queue" selected>' in reply.text
+    assert "rodam na fila do agente, com o modo e as aprovações dele" in reply.text
+    assert "sempre somente leitura" not in reply.text
 
 
 async def test_the_empty_channel_does_not_promise_that_nothing_will_run(site: Site) -> None:

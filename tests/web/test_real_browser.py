@@ -222,21 +222,25 @@ async def test_the_routine_form_follows_its_trigger(site: Site, context: Any) ->
         for owner, selector in fields.items():
             assert await page.is_visible(selector) is (owner == kind), (kind, owner)
 
-    # An event never drives edits: with such a trigger the box cannot be unticked.
-    await page.select_option("select[name=runner]", "print")
-    box = "input[name=read_only]"
+    # An event only runs in the agent's queue: the other runner is not on offer, and the
+    # choice made before moves, taking its fields along.
+    runner, box = "select[name=runner]", "input[name=read_only]"
+    printing = "select[name=runner] option[value=print]"
+    sentence = "text=rodam na fila do agente"
     for kind in ("webhook", "after", "channel"):
+        await page.select_option("select[name=schedule_kind]", "interval")
+        assert await page.is_enabled(printing)
+        assert not await page.is_visible(sentence)
+        await page.select_option(runner, "print")
+        assert await page.is_visible(box)
         await page.select_option("select[name=schedule_kind]", kind)
+        assert await page.input_value(runner) == "queue", kind
+        assert await page.is_disabled(printing), kind
         assert not await page.is_visible(box), kind
-        assert await page.is_visible("text=sempre somente leitura"), kind
+        assert not await page.is_visible("input[name=timeout_s]"), kind
+        assert await page.is_visible(sentence), kind
     await page.select_option("select[name=schedule_kind]", "interval")
-    assert await page.is_visible(box)
-    assert not await page.is_visible("text=sempre somente leitura")
-    await page.uncheck(box)
-    await page.select_option("select[name=schedule_kind]", "webhook")
-    assert await page.is_visible(box)  # unticked before: still there to be ticked
-    await page.check(box)
-    await page.select_option("select[name=runner]", "queue")
+    assert await page.is_enabled(printing)
 
     await page.fill("input[name=name]", "gancho")
     await page.fill("textarea[name=prompt]", "olhe")
