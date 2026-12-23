@@ -86,6 +86,10 @@ _X11: dict[str, tuple[Any, list[Any]]] = {
     "XGetKeyboardMapping": (ctypes.c_void_p, [_Display, _keycode, _int, _ref]),
     "XChangeKeyboardMapping": (_int, [_Display, _int, _int, ctypes.POINTER(_KeySym), _int]),
 }
+_XEXT: dict[str, tuple[Any, list[Any]]] = {
+    "XShapeQueryExtension": (_bool, [_Display, _ref, _ref]),
+    "XShapeQueryExtents": (_int, [_Display, _Window, *[_ref] * 10]),
+}
 _XTST: dict[str, tuple[Any, list[Any]]] = {
     "XTestQueryExtension": (_bool, [_Display, *[_ref] * 4]),
     "XTestFakeMotionEvent": (_int, [_Display, _int, _int, _int, ctypes.c_ulong]),
@@ -99,6 +103,7 @@ _FROM_PAGER = 2  # window managers honour activation requests that say so
 _XKB_CORE_KEYBOARD = 0x100
 _LOCK_MASK = 2
 _MAX_DESCENDANTS = 64
+_OPAQUE = 0xFFFFFFFF  # _NET_WM_WINDOW_OPACITY of a window that is not faded
 _LOCK_TIMEOUT_S = 3.0
 _MENU_KEYSYMS = ("Alt_L", "Alt_R", "Meta_L", "Meta_R", "Super_L", "Super_R", "Hyper_L", "Hyper_R")
 _MAX_TOPLEVEL = 2048
@@ -214,6 +219,10 @@ class X11Native:
             self._xtst = _declare(load("libXtst.so.6"), _XTST)
         except OSError as error:
             raise ComputerUnavailable(_NO_LIBRARIES) from error
+        # libXext comes with libXtst; without it every window counts as possibly shaped.
+        self._xext = None
+        with contextlib.suppress(OSError, AttributeError):
+            self._xext = _declare(load("libXext.so.6"), _XEXT)
         self._proc = proc
         self._lock = threading.RLock()
         self._x11.XSetErrorHandler(_on_error)
@@ -314,9 +323,12 @@ class X11Native:
         attributes = frame if client == window else self._attributes(display, client)
         if attributes is None:
             return Stacked(window, None)
-        see_through = 32 in (frame.depth, attributes.depth)
+        both = dict.fromkeys((window, client))  # the frame and what it frames
+        # Faded as a whole, or cut to a shape: no part of it is surely opaque.
+        uncertain = any(self._faded(w) or self._shaped(display, w) for w in both)
+        see_through = uncertain or 32 in (frame.depth, attributes.depth)
         extents = self._numbers(client, "_GTK_FRAME_EXTENTS")
-        region = self._numbers(client, "_NET_WM_OPAQUE_REGION")
+        region = [] if uncertain else self._numbers(client, "_NET_WM_OPAQUE_REGION")
         if not extents and not region:
             return Stacked(window, bounds, see_through=see_through)
         x, y, child = _int(), _int(), _Window()  # where the client is on the screen
@@ -332,6 +344,23 @@ class X11Native:
             for dx, dy, width, height in zip(*[iter(region)] * 4, strict=False)
         )
         return Stacked(window, bounds, inner, see_through, opaque)
+
+    def _faded(self, window: int) -> bool:
+        opacity = self._numbers(window, "_NET_WM_WINDOW_OPACITY")
+        return bool(opacity) and opacity[0] & _OPAQUE != _OPAQUE
+
+    def _shaped(self, display: Any, window: int) -> bool:
+        """Whether the window may be other than a rectangle: ``True`` if that cannot be told."""
+        if self._xext is None:
+            return True
+        unused = [_int(), _int()]
+        if not self._xext.XShapeQueryExtension(display, *map(ctypes.byref, unused)):
+            return False  # no shapes on this server
+        bounding, clip = _int(), _int()
+        places = [_int(), _int(), _uint(), _uint(), _int(), _int(), _uint(), _uint()]
+        references = (bounding, *places[:4], clip, *places[4:])
+        read = self._xext.XShapeQueryExtents(display, window, *map(ctypes.byref, references))
+        return not read or bool(bounding.value)
 
     def screen_size(self) -> tuple[int, int]:
         """Asked of the server each time: Xlib's own figures are those of the start."""

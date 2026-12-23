@@ -260,7 +260,7 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
   outro app, ou de ninguém, fica preto). Se não der para saber onde estão as janelas, ou se elas
   mudarem durante a captura, é recusada. As coordenadas das outras ferramentas são pixels dessa
   imagem. Sombras de janela ficam de fora e janela transparente sobre outro app só mostra a área que
-  declara opaca (senão fica preta); cantos arredondados e desfoque ainda podem deixar ver algo.
+  declara opaca (senão fica preta; no Linux, também a esmaecida ou com forma recortada); cantos arredondados e desfoque ainda podem deixar ver algo.
 - **Listar janelas**: só de apps liberados; títulos passam pela redação de segredos.
 - **macOS**: exige Acessibilidade e Gravação de Tela. **Linux**: só X11 (libX11, libXtst/XTEST, `gio` para abrir apps); **Wayland não é
   suportado**; a captura cobre a tela X inteira, com todos os monitores.

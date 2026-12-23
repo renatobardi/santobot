@@ -81,6 +81,7 @@ class Server:
             XFree=self.free,
         )
         self.xtst = Library(self.calls)
+        self.xext = Library(self.calls)
 
     def root_attributes(self, display: int, window: int, out: Any) -> int:
         out._obj.width, out._obj.height = 1920, 1080
@@ -127,7 +128,11 @@ class Server:
         return 1
 
     def native(self, tmp_path: Path, env: dict[str, str] | None = None) -> linux.X11Native:
-        libraries = {"libX11.so.6": self.x11, "libXtst.so.6": self.xtst}
+        libraries = {
+            "libX11.so.6": self.x11,
+            "libXtst.so.6": self.xtst,
+            "libXext.so.6": self.xext,
+        }
         return linux.X11Native(
             env=env or X11_ENV, load=libraries.__getitem__, proc=str(tmp_path / "proc")
         )
@@ -1199,11 +1204,13 @@ def test_the_picture_must_be_the_size_of_the_screen_here() -> None:
 # --- shadows and see-through windows --------------------------------------------------------------
 
 
-def client_of_a_frame(tmp_path: Path, *, depth: int, hints: dict[str, list[int]]) -> linux.Stacked:
+def client_of_a_frame(
+    tmp_path: Path, *, depth: int, hints: dict[str, list[int]], server: Server | None = None
+) -> linux.Stacked:
     """A 100x80 frame at 10,20 whose client window (41) is at 12,22 and measures 96x76."""
-    server = Server()
+    server = server or Server()
     server.children = {1: [40], 40: [41]}
-    server.properties = {(41, "WM_STATE"): (32, [1, 0])}
+    server.properties[(41, "WM_STATE")] = (32, [1, 0])
     for name, values in hints.items():
         server.properties[(41, name)] = (32, values)
 
@@ -1514,3 +1521,71 @@ def test_a_program_changed_after_approval_is_not_launched(
     with pytest.raises(ComputerUnavailable, match="mudou"):
         backend.launch_app(resolved)
     assert run.calls == []
+
+
+OPAQUE = {"_NET_WM_OPAQUE_REGION": [0, 0, 96, 76]}
+
+
+@pytest.mark.parametrize("window", [40, 41])  # the frame or the client
+@pytest.mark.parametrize(("opacity", "see_through"), [(0x80000000, True), (0xFFFFFFFF, False)])
+def test_a_window_made_translucent_as_a_whole(
+    tmp_path: Path, window: int, opacity: int, see_through: bool
+) -> None:
+    """The window manager fades all of it, the region declared opaque included."""
+    server = Server()
+    server.properties[(window, "_NET_WM_WINDOW_OPACITY")] = (32, [opacity])
+    result = client_of_a_frame(tmp_path, depth=24, hints=OPAQUE, server=server)
+    assert result.see_through is see_through
+    assert (result.opaque == ()) is see_through
+
+
+def shaping(server: Server, shaped: int, status: int = 1) -> None:
+    def extents(display: int, window: int, bounding: Any, *rest: Any) -> int:
+        bounding._obj.value = int(window == shaped)
+        return status
+
+    server.xext.results["XShapeQueryExtents"] = extents
+
+
+@pytest.mark.parametrize("window", [40, 41])
+def test_a_shaped_window_shows_what_is_behind_it(tmp_path: Path, window: int) -> None:
+    server = Server()
+    shaping(server, window)
+    result = client_of_a_frame(tmp_path, depth=24, hints=OPAQUE, server=server)
+    assert result.see_through and result.opaque == ()
+
+
+def test_a_rectangular_window_is_not_see_through(tmp_path: Path) -> None:
+    server = Server()
+    shaping(server, 0)
+    assert not client_of_a_frame(tmp_path, depth=24, hints={}, server=server).see_through
+    server = Server()
+    server.xext.results["XShapeQueryExtension"] = 0  # no shapes on this server
+    shaping(server, 40)
+    assert not client_of_a_frame(tmp_path, depth=24, hints={}, server=server).see_through
+
+
+def test_a_shape_that_cannot_be_asked_is_not_taken_for_a_rectangle(tmp_path: Path) -> None:
+    server = Server()
+    shaping(server, 0, status=0)
+    assert client_of_a_frame(tmp_path, depth=24, hints={}, server=server).see_through
+
+
+def test_without_libxext_no_shape_can_be_confirmed(tmp_path: Path) -> None:
+    server = Server()
+    libraries = {"libX11.so.6": server.x11, "libXtst.so.6": server.xtst}
+
+    def load(name: str) -> Any:
+        if name not in libraries:
+            raise OSError(name)
+        return libraries[name]
+
+    server.children = {1: [40]}
+
+    def attributes(display: int, window: int, out: Any) -> int:
+        out._obj.map_state, out._obj.window_class, out._obj.width = 2, 1, 5
+        return 1
+
+    server.x11.results["XGetWindowAttributes"] = attributes
+    [window] = linux.X11Native(env=X11_ENV, load=load).stacked()
+    assert window.see_through  # hidden only over another application: captures still work
