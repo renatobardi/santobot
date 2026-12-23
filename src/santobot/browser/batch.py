@@ -244,10 +244,19 @@ async def _run(
     return ToolResult(answer, tuple(images)) if images else answer
 
 
+def _usual_redirect(asked: str, ended: str) -> bool:
+    """Whether a site only moved to https or to its name with or without "www."."""
+    (scheme, _, host), (final, _, arrived) = asked.partition("://"), ended.partition("://")
+    same_name = host.removeprefix("www.") == arrived.removeprefix("www.")
+    return asked != ended and same_name and final == "https" and scheme in ("http", "https")
+
+
 def _led(
     tool: str, arguments: JsonDict, seen: StepSeen, before: str | None, after: str | None
 ) -> str:
     """Why the page's own leading makes this step the last, or nothing."""
+    if tool in _OPENING and _usual_redirect(site_of(arguments["url"]), after or ""):
+        return ""
     if seen.led_away:
         return seen.led_away
     if tool in _OPENING:

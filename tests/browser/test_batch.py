@@ -589,6 +589,28 @@ async def test_opening_an_address_that_ends_on_another_site_stops_the_batch(app:
     assert "key Enter" not in app.world.log
 
 
+@pytest.mark.parametrize(
+    ("asked", "ended", "goes_on"),
+    [
+        ("http://a.example/x", "https://a.example/x", True),
+        ("https://a.example/", "https://www.a.example/", True),
+        ("http://www.a.example/", "https://a.example/", True),
+        ("https://a.example/", "http://a.example/", False),  # a downgrade is no usual redirect
+        ("https://a.example/", "https://a.example:8443/", False),
+        ("https://a.example/", "https://login.a.example/", False),
+        ("https://a.example/", "https://wwwa.example/", False),
+    ],
+)
+async def test_the_usual_redirects_of_an_address_are_no_other_site(
+    app: App, asked: str, ended: str, goes_on: bool
+) -> None:
+    app.core.add_rule(app.agent, "allow", "Browser(domain:*)")
+    app.world.redirects[asked] = ended
+    open_it = step("open", url=asked)
+    result, _ = await (await app.start(open_it, step("key", key="Enter")))
+    assert ("key Enter" in app.world.log) is goes_on, str(result)
+
+
 async def test_a_retry_of_the_task_does_not_carry_the_old_batch_on(
     app: App, monkeypatch: pytest.MonkeyPatch
 ) -> None:
