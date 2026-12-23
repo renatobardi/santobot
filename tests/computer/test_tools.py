@@ -52,6 +52,8 @@ POINTED = INPUTS[3:]
 
 
 class FakeBackend:
+    always_ask = frozenset({"com.apple.terminal", "python"})
+
     def __init__(self) -> None:
         self.app = EDITOR
         self.trusted = True
@@ -142,6 +144,7 @@ class FakeGate:
         self.ruled: set[str] = set()  # targets an allow rule covers
         self.denied: set[str] = set()
         self.checked: list[Action] = []
+        self.asked_always: list[bool] = []
 
     def allows(self, agent_id: str, action: Action) -> bool:
         self.checked.append(action)
@@ -158,7 +161,9 @@ class FakeGate:
         *,
         title: str,
         detail: Mapping[str, Any] | None = None,
+        ask_always: bool = False,
     ) -> None:
+        self.asked_always.append(ask_always)
         self.calls.append((agent_id, action, title, dict(detail or {})))
         self.events_when_asked.append(len(self.backend.events))
         if self.reject:
@@ -464,6 +469,7 @@ async def test_forget_agent_during_an_approval_is_not_undone(rig: Rig) -> None:
             *,
             title: str,
             detail: Mapping[str, Any] | None = None,
+            ask_always: bool = False,
         ) -> None:
             await super().require(agent_id, action, title=title, detail=detail)
             controller.forget_agent(agent_id)
@@ -1041,3 +1047,49 @@ async def test_window_list_asks_the_policy_with_every_name(rig: Rig) -> None:
     assert [set(action.aliases) for action in rig.gate.checked] == [
         {"Editor", "com.apple.TextEdit", "TextEdit"}
     ] * 2  # denies and allows
+
+
+# --- applications that are as good as a shell -----------------------------------------------------
+
+WARNING = "Este app executa comandos: controlar ou abrir equivale a dar um shell ao agente."
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        *INPUTS,
+        ("santo_screen_capture", {}),
+        ("santo_app_open", {"app": "com.apple.Terminal"}),
+        ("santo_app_focus", {"app": "com.apple.Terminal"}),
+    ],
+)
+async def test_a_command_running_app_is_always_asked_with_a_warning(
+    rig: Rig, name: str, arguments: dict[str, Any]
+) -> None:
+    rig.backend.app = TERMINAL
+    rig.backend.owner = TERMINAL.bundle_id
+    await rig.call(name, arguments)
+    assert rig.gate.asked_always == [True]
+    assert rig.gate.calls[0][3]["aviso"] == WARNING
+
+
+async def test_an_ordinary_app_has_no_warning(rig: Rig) -> None:
+    await rig.call("santo_screen_type", {"text": "oi"})
+    await rig.call("santo_app_open", {"app": "com.apple.Notes"})
+    assert rig.gate.asked_always == [False, False]
+    assert all("aviso" not in call[3] for call in rig.gate.calls)
+
+
+async def test_a_versioned_interpreter_is_on_the_list(rig: Rig) -> None:
+    rig.backend.app = AppInfo("python3.12", None)
+    rig.backend.owner = "python3.12"
+    await rig.call("santo_screen_type", {"text": "oi"})
+    assert rig.gate.asked_always == [True]
+
+
+async def test_a_terminal_is_listed_only_if_the_person_approved_it(rig: Rig) -> None:
+    rig.gate.ruled = {"com.apple.Terminal"}
+    assert await list_windows(rig) == ["No windows of approved applications."]
+    rig.backend.app = TERMINAL
+    await rig.call("santo_screen_capture", {})
+    assert len(await list_windows(rig)) == 2

@@ -305,3 +305,21 @@ def test_the_name_without_the_extension_is_an_alias() -> None:
         backend.list_windows()[1].app,
     ):
         assert app.aliases == ("notepad",)
+
+
+def test_terminals_and_the_like_are_always_asked_about() -> None:
+    assert (
+        set(
+            (
+                "cmd.exe",
+                "powershell.exe",
+                "windowsterminal.exe",
+                "wscript.exe",
+                "logoff.exe",
+                "shutdown.exe",
+                "regedit.exe",
+            )
+        )
+        <= windows.WindowsBackend.always_ask
+    )
+    assert all(name == name.casefold() for name in windows.WindowsBackend.always_ask)

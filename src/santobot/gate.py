@@ -58,11 +58,13 @@ class Gate(Protocol):
         *,
         title: str,
         detail: Mapping[str, Any] | None = None,
+        ask_always: bool = False,
     ) -> None:
         """Return once the action is allowed (by policy or by a human).
 
         Raises ``santobot.tools.ToolError`` when policy denies it or the human rejects it.
         Outside the pre-approved scope this blocks until a human answers in the approvals panel.
+        With ``ask_always`` no mode or allow rule releases the action, only a human.
         """
         ...
 
@@ -147,8 +149,11 @@ class PolicyGate:
         *,
         title: str,
         detail: Mapping[str, Any] | None = None,
+        ask_always: bool = False,
     ) -> None:
         decision = self._decide(agent_id, action)
+        if ask_always and decision.effect is Effect.ALLOW:
+            decision = Decision(Effect.ASK, "Este pedido sempre precisa da sua aprovação.")
         if decision.effect is Effect.ASK:
             approved = await self._approvals.request(
                 agent_id,
@@ -159,7 +164,10 @@ class PolicyGate:
                 detail={**(detail or {}), "target": action.target},
                 reason=decision.reason,
                 actions=[action],
-                covered_by=lambda rule: self._allowed_with(agent_id, action, rule),
+                # No standing rule to offer for what rules do not release.
+                covered_by=(
+                    None if ask_always else lambda rule: self._allowed_with(agent_id, action, rule)
+                ),
             )
             if not approved:
                 raise ToolError("Ação não aprovada pelo usuário.")

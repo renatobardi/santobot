@@ -100,6 +100,50 @@ def _process_name(window: int | None) -> str | None:
         kernel32.CloseHandle(process)
 
 
+# Programs that run commands, by casefolded exe name.
+_ALWAYS_ASK = frozenset(
+    [
+        # terminals and shells
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "windowsterminal.exe",
+        "wt.exe",
+        "openconsole.exe",
+        "conhost.exe",
+        "wsl.exe",
+        "bash.exe",
+        "mintty.exe",
+        # scripts and automation
+        "powershell_ise.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "rundll32.exe",
+        "msiexec.exe",
+        # launchers, Explorer included: it opens any application or script
+        "explorer.exe",
+        "searchhost.exe",
+        "powertoys.powerlauncher.exe",
+        # settings and credentials
+        "systemsettings.exe",
+        "control.exe",
+        "regedit.exe",
+        "mmc.exe",
+        "taskmgr.exe",
+        "credentialuibroker.exe",
+        "1password.exe",
+        "bitwarden.exe",
+        "keepass.exe",
+        "keepassxc.exe",
+        # end the session with no argument
+        "logoff.exe",
+        "shutdown.exe",
+        "tsdiscon.exe",
+    ]
+)
+
+
 def resolve_executable(
     name: str,
     registered: Callable[[str], str | None],
@@ -269,6 +313,8 @@ def _require_exe_name(identifier: str) -> None:
 
 
 class WindowsBackend:
+    always_ask = _ALWAYS_ASK
+
     def __init__(self, native: Any = None) -> None:
         self._native: Any = native if native is not None else WindowsNative()
 

@@ -69,6 +69,10 @@ class WindowInfo:
 
 
 class InputBackend(Protocol):
+    # Casefolded names of applications that run commands (terminals, launchers, session
+    # enders...): only a person releases them, whatever the mode or the rules.
+    always_ask: frozenset[str]
+
     def frontmost_app(self) -> AppInfo: ...
     def accessibility_granted(self) -> bool: ...
     def screen_size(self) -> tuple[int, int]: ...

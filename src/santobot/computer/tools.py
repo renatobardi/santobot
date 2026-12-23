@@ -57,6 +57,7 @@ _MAX_DRAG = 2000  # screen points, in a straight line
 _MAX_DRAG_MS = 3000
 _DRAG_STEPS = 20
 _CORNER = 2  # screen points
+_SHELL_WARNING = "Este app executa comandos: controlar ou abrir equivale a dar um shell ao agente."
 _MAX_WINDOWS = 100
 _MAX_TITLE = 200
 _APP_NOTE = (
@@ -75,6 +76,13 @@ _SCOPE_NOTE = (
 
 def _app_action(app: AppInfo, kind: RuleKind = RuleKind.APP) -> Action:
     return Action(kind, app.target, app.names)
+
+
+def _sensitive(backend: InputBackend, app: AppInfo) -> bool:
+    """Whether the application is on the backend's list of those that run commands."""
+    names = {name.casefold() for name in app.names}
+    names |= {name.rstrip("0123456789.") for name in names}  # python3.12
+    return bool(names & backend.always_ask)
 
 
 class _ForeignPointError(ToolError):
@@ -201,8 +209,10 @@ class ComputerController:
         app = self._lookup(backend.find_app, arguments["app"])
         target = app.target
         label = app.name if app.name == target else f"{app.name} ({target})"
-        await self._gate.require(
+        await self._require(
             agent_id,
+            backend,
+            app,
             _app_action(app, RuleKind.OPEN),
             title=f"Abrir o app {label}",
             detail={"app": app.name, "bundle_id": app.bundle_id, "action": "santo_app_open"},
@@ -213,7 +223,7 @@ class ComputerController:
     async def focus_app(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
         app = self._lookup(backend.running_app, arguments["app"])
-        await self._approve(agent_id, app, "santo_app_focus", {})
+        await self._approve(agent_id, backend, app, "santo_app_focus", {})
         target = app.target
         await self._switch(agent_id, "santo_app_focus", target, lambda: backend.focus_app(app))
         return f"Asked the system to bring {app.name} to the front."
@@ -250,7 +260,8 @@ class ComputerController:
             target, action = window.app.target, _app_action(window.app)
             if self._gate.denies(agent_id, action):
                 continue
-            if target in approved or self._gate.allows(agent_id, action):
+            released = not _sensitive(backend, window.app) and self._gate.allows(agent_id, action)
+            if target in approved or released:
                 # Quoted as JSON: a title cannot pass for another line of this answer.
                 # JSON keeps some invisible characters as they are: escaped after it.
                 name, title = (
@@ -297,24 +308,43 @@ class ComputerController:
         self, agent_id: str, backend: InputBackend, tool: str, detail: JsonDict
     ) -> AppInfo:
         app = self._frontmost(backend)
-        await self._approve(agent_id, app, tool, detail)
+        await self._approve(agent_id, backend, app, tool, detail)
         # An approval can take minutes: never act on an app other than the one approved.
         self._require_front(backend, app)
         return app
 
-    async def _approve(self, agent_id: str, app: AppInfo, tool: str, detail: JsonDict) -> None:
+    async def _approve(
+        self, agent_id: str, backend: InputBackend, app: AppInfo, tool: str, detail: JsonDict
+    ) -> None:
         """Ask the gate to let the agent control ``app``, once per session."""
         target = app.target
         # Held across the await: a forget_agent meanwhile orphans this set, so it stays forgotten.
         approved = self._approved.setdefault(agent_id, set())
         if target not in approved:
-            await self._gate.require(
+            await self._require(
                 agent_id,
+                backend,
+                app,
                 _app_action(app),
                 title=f"Controlar o app {app.name} (nesta sessão)",
                 detail={"app": app.name, "bundle_id": app.bundle_id, "action": tool, **detail},
             )
             approved.add(target)
+
+    async def _require(
+        self,
+        agent_id: str,
+        backend: InputBackend,
+        app: AppInfo,
+        action: Action,
+        *,
+        title: str,
+        detail: JsonDict,
+    ) -> None:
+        sensitive = _sensitive(backend, app)
+        if sensitive:
+            detail = {"aviso": _SHELL_WARNING, **detail}
+        await self._gate.require(agent_id, action, title=title, detail=detail, ask_always=sensitive)
 
     def _require_front(self, backend: InputBackend, app: AppInfo) -> None:
         now = self._frontmost(backend)

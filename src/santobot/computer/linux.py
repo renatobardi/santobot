@@ -355,6 +355,67 @@ _WRAPPERS = frozenset(
 )
 
 
+# Programs that run commands, by casefolded program name or desktop entry id.
+_ALWAYS_ASK = frozenset(
+    [
+        # terminals
+        "gnome-terminal",
+        "gnome-terminal-server",
+        "org.gnome.terminal",
+        "kgx",
+        "org.gnome.console",
+        "ptyxis",
+        "org.gnome.ptyxis",
+        "konsole",
+        "org.kde.konsole",
+        "xterm",
+        "uxterm",
+        "xfce4-terminal",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "wezterm-gui",
+        "tilix",
+        "terminator",
+        "urxvt",
+        "ghostty",
+        "x-terminal-emulator",
+        # shells and interpreters (terminals written in Python run as "python")
+        "sh",
+        "bash",
+        "dash",
+        "zsh",
+        "fish",
+        "python",
+        "perl",
+        # launchers
+        "rofi",
+        "dmenu",
+        "wofi",
+        "ulauncher",
+        "krunner",
+        "albert",
+        "gnome-shell",
+        # settings and credentials
+        "gnome-control-center",
+        "systemsettings",
+        "xfce4-settings-manager",
+        "seahorse",
+        "kwalletmanager5",
+        "keepassxc",
+        "1password",
+        "bitwarden",
+        # session
+        "gnome-session-quit",
+        "loginctl",
+        "systemctl",
+        "shutdown",
+        "reboot",
+        "poweroff",
+    ]
+)
+
+
 @dataclass(frozen=True)
 class _Entry:
     path: Path
@@ -405,6 +466,8 @@ def _read_entry(path: Path) -> _Entry | None:
 
 
 class LinuxBackend:
+    always_ask = _ALWAYS_ASK
+
     def __init__(
         self,
         native: Any = None,

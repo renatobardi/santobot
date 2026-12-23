@@ -314,3 +314,28 @@ async def test_approve_always_on_a_launch_offers_the_open_rule(world: World) -> 
     assert approval.rule == "Open(com.apple.Notes)"
     assert world.approvals.standing_rule(approval.id) == "Open(com.apple.Notes)"
     task.cancel()
+
+
+@pytest.mark.parametrize("mode", [PermissionMode.ASK, PermissionMode.FULL])
+async def test_ask_always_beats_modes_and_allow_rules(world: World, mode: PermissionMode) -> None:
+    world.mode = mode
+    action = Action(RuleKind.APP, "com.apple.Terminal")
+    world.agents.add_rule("ana", "allow", "App(com.apple.Terminal)")
+    task = asyncio.create_task(
+        world.gate.require("ana", action, title="t", detail={"x": 1}, ask_always=True)
+    )
+    await asyncio.sleep(0)
+    [approval] = world.approvals.pending()
+    assert world.approvals.standing_rule(approval.id) is None  # no rule would spare this
+    assert not world.approvals.covers(approval.id, parse_rule("App(*)"))
+    world.approvals.decide([approval.id], approve=True)
+    await task
+
+
+async def test_ask_always_does_not_revive_a_denied_app(world: World) -> None:
+    world.agents.add_rule("ana", "deny", "App(com.apple.Terminal)")
+    with pytest.raises(ToolError):
+        await world.gate.require(
+            "ana", Action(RuleKind.APP, "com.apple.Terminal"), title="t", ask_always=True
+        )
+    assert world.approvals.recent() == []

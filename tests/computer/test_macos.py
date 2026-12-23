@@ -548,3 +548,19 @@ def test_native_names_of_an_application_on_disk() -> None:
     native._appkit = SimpleNamespace(NSRunningApplication=running)
     assert native.other_names("com.apple.TextEdit") == ("TextEdit", "TextEditBin")
     assert native.other_names("com.apple.Nope") == ()
+
+
+def test_terminals_and_the_like_are_always_asked_about() -> None:
+    assert (
+        set(
+            (
+                "com.apple.terminal",
+                "com.apple.scripteditor2",
+                "com.apple.systempreferences",
+                "com.apple.keychainaccess",
+                "com.apple.spotlight",
+            )
+        )
+        <= macos.MacBackend.always_ask
+    )
+    assert all(name == name.casefold() for name in macos.MacBackend.always_ask)

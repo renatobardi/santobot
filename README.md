@@ -210,6 +210,12 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
 - **Abrir e trocar de app**: só por identificador (bundle id, `.exe`, id de entrada `.desktop` ou
   nome do programa), nunca caminho, URL ou argumentos. Sem regra `Open(…)`, abrir pede aprovação
   **a cada vez**, e essa aprovação não libera controlar o app.
+- **Sempre perguntam**, em qualquer modo e apesar de regras allow, com o aviso "equivale a dar um
+  shell": terminais e shells, editores de script e automação, lançadores (inclusive Finder e
+  Explorer), ajustes do sistema, cofres de senha e o que encerra a sessão (`logoff.exe`,
+  `shutdown`…). A lista, curta e por plataforma, está em `_ALWAYS_ASK` de cada backend; IDEs com
+  terminal embutido **não** estão nela. Controlar pede uma vez por sessão; abrir, toda vez. Deny
+  continua negando.
 - **Listar janelas**: só de apps liberados; títulos passam pela redação de segredos.
 - **macOS**: exige Acessibilidade e Gravação de Tela. **Windows**: apps abertos vêm de *App Paths*
   ou `System32`. **Linux**: só X11 (libX11, libXtst/XTEST, `gio` para abrir apps); **Wayland não é

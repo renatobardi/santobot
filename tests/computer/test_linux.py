@@ -732,3 +732,11 @@ def test_apps_carry_the_names_of_their_desktop_entries(tmp_path: Path) -> None:
     assert expected <= set(backend.list_windows()[0].app.aliases)
     firefox = backend.find_app("org.mozilla.firefox")
     assert {"firefox", "Firefox Web Browser", "org.mozilla.firefox"} <= set(firefox.aliases)
+
+
+def test_terminals_and_the_like_are_always_asked_about() -> None:
+    assert (
+        set(("gnome-terminal-server", "bash", "konsole", "rofi", "seahorse", "poweroff"))
+        <= linux.LinuxBackend.always_ask
+    )
+    assert all(name == name.casefold() for name in linux.LinuxBackend.always_ask)

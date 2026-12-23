@@ -68,6 +68,41 @@ _KEYCODES = {
 }  # fmt: skip
 
 
+# Applications that run commands, by casefolded bundle id.
+_ALWAYS_ASK = frozenset(
+    [
+        # terminals
+        "com.apple.terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.warp-stable",
+        "net.kovidgoyal.kitty",
+        "org.alacritty",
+        "com.github.wez.wezterm",
+        "com.mitchellh.ghostty",
+        "co.zeit.hyper",
+        # scripts and automation
+        "com.apple.scripteditor2",
+        "com.apple.automator",
+        "com.apple.shortcuts",
+        # launchers, Finder included: it opens any application or script
+        "com.apple.finder",
+        "com.apple.spotlight",
+        "com.apple.launchpad.launcher",
+        "com.apple.apps.launcher",
+        "com.runningwithcrayons.alfred",
+        "com.raycast.macos",
+        # settings, credentials and the session
+        "com.apple.systempreferences",
+        "com.apple.keychainaccess",
+        "com.apple.passwords",
+        "com.1password.1password",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "com.apple.loginwindow",
+    ]
+)
+
+
 class PyObjCNative:
     """The real system calls, one method each."""
 
@@ -221,6 +256,8 @@ def _chunks(text: str) -> Iterator[str]:
 
 
 class MacBackend:
+    always_ask = _ALWAYS_ASK
+
     def __init__(self, native: Any = None) -> None:
         self._native: Any = native if native is not None else PyObjCNative()
 
