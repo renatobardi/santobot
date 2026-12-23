@@ -98,8 +98,11 @@ não seja a dela).
 `santo_browser_*`, em ordem. Cada passo entra pela mesma porta de uma chamada isolada: mesmas
 permissões, aprovações, limites e um par de eventos na auditoria (com a posição no lote). Para no
 primeiro passo que falha ou é recusado; também antes do próximo passo se as permissões mudarem, o
-agente for pausado, o pedido for cancelado, o navegador for fechado ou o lote passar de 120 s de
-trabalho (espera por aprovação não conta). Enquanto roda, outras chamadas ao navegador do mesmo
+agente for pausado, o pedido for cancelado, a ponte desistir
+de esperar a resposta, o navegador for fechado ou o lote passar de 120 s de
+trabalho (espera por aprovação não conta). Para também quando a página leva a outro site: nenhum
+passo age num site diferente daquele em que o anterior terminou, e só `open`, `tab_open` e
+`tab_select` podem trocar de site e deixar o lote seguir. Enquanto roda, outras chamadas ao navegador do mesmo
 agente são recusadas. A resposta traz o desfecho de cada passo e um retrato final da aba
 selecionada; no máximo 2 imagens vão anexadas.
 

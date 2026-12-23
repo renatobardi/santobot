@@ -9,6 +9,7 @@ import hmac
 import re
 import secrets
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +22,8 @@ Guard = Callable[[str, str, JsonDict], Awaitable[None]]
 
 _LOGGED_CHARS = 2000
 _NAME = re.compile(r"santo_[a-z0-9_]+")
+# Set once whoever made this call stopped waiting for its answer, for a call that goes on by itself.
+caller_gone: ContextVar[asyncio.Event | None] = ContextVar("santobot_caller_gone", default=None)
 _TYPES: dict[str, type | tuple[type, ...]] = {
     "string": str,
     "integer": int,
@@ -60,6 +63,8 @@ class Tool:
     input_schema: JsonDict
     handler: Callable[[str, JsonDict], Awaitable[str | ToolResult]]  # (agent_id, arguments)
     read_only: bool = False
+    # Raises ``ToolError`` for a call that would be refused whatever a person answered.
+    precheck: Callable[[str, JsonDict], None] | None = None
 
 
 class ToolRegistry:
@@ -99,6 +104,9 @@ class ToolRegistry:
         tool = self._tools.get(name)
         if tool is None:
             raise ToolError(f"unknown tool: {name}")
+        if tool.precheck is not None:  # before the guard, which may ask a person
+            _validate(tool.input_schema, arguments)
+            tool.precheck(agent_id, arguments)
         if self._guard is not None:
             await self._guard(agent_id, name, arguments)
         _validate(tool.input_schema, arguments)

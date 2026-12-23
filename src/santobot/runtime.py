@@ -226,6 +226,7 @@ class AgentRuntime:
         self._live = {"message": _LiveText(), "thought": _LiveText()}
         self._turn_over = asyncio.Event()
         self._cancelling = False
+        self._turns = 0  # a requeued task keeps its id: each attempt at it is a turn of its own
         self._policy_error: Exception | None = None
         self._interrupting: asyncio.Task[None] | None = None
 
@@ -236,8 +237,8 @@ class AgentRuntime:
 
     @property
     def turn(self) -> int | None:
-        """The task under way, unless it is being cancelled."""
-        return None if self._task is None or self._cancelling else self._task.id
+        """The number of the turn under way, unless it is being cancelled."""
+        return None if self._task is None or self._cancelling else self._turns
 
     @property
     def sees_no_images(self) -> bool:
@@ -254,6 +255,7 @@ class AgentRuntime:
 
     async def run_turn(self, task: Task) -> TurnResult:
         self._task = task
+        self._turns += 1
         self._turn_over = asyncio.Event()
         self._cancelling, self._policy_error = False, None
         self._live = {kind: _LiveText() for kind in self._live}

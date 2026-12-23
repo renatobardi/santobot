@@ -300,7 +300,8 @@ async def test_an_ask_rule_for_one_tool_holds_for_it_as_a_step(app: App, approve
     app.core.add_rule(app.agent, "ask", "Mcp(mcp__santobot__santo_browser_click)")
     call = await app.start(OPEN, step("click", selector="#one"))
     row = await app.pending()
-    assert row.title == "santo_browser_click" and row.detail["arguments"] == {"selector": "#one"}
+    assert row.title == "Passo 2 de 2: santo_browser_click"
+    assert row.detail["arguments"] == {"selector": "#one"}
     app.answer(row, approve)
     result, _ = await call
     assert ("click #one" in app.world.log) is approve
@@ -542,7 +543,6 @@ async def test_the_work_of_a_batch_has_a_time_budget(
         "Stopped before step 3: the batch had worked for 0.1 s. 2 step(s) not run."
     )
     assert "step 2 santo_browser_reload: ok" in text  # a step under way is not cut short
-    assert "snapshot of the selected tab:" in text
 
 
 async def test_waiting_for_the_person_is_not_work(app: App) -> None:
@@ -579,3 +579,202 @@ async def test_an_interruption_after_the_last_step_says_why_there_is_no_snapshot
     result, _ = await (await app.start(OPEN, step("reload")))
     assert str(result).startswith("All 2 steps ran.")
     assert str(result).endswith("no snapshot of the selected tab: the agent was paused")
+
+
+async def test_opening_an_address_that_ends_on_another_site_stops_the_batch(app: App) -> None:
+    app.core.add_rule(app.agent, "allow", "Browser(domain:b.example)")
+    app.world.redirects[A] = B
+    result, _ = await (await app.start(OPEN, step("key", key="Enter")))
+    assert str(result).startswith("Stopped after step 1: ")
+    assert "key Enter" not in app.world.log
+
+
+@pytest.mark.parametrize(
+    ("asked", "ended", "goes_on"),
+    [
+        ("http://a.example/x", "https://a.example/x", True),
+        ("https://a.example/", "https://www.a.example/", True),
+        ("http://www.a.example/", "https://a.example/", True),
+        ("https://a.example/", "http://a.example/", False),  # a downgrade is no usual redirect
+        ("https://a.example/", "https://a.example:8443/", False),
+        ("https://a.example/", "https://login.a.example/", False),
+        ("https://a.example/", "https://wwwa.example/", False),
+    ],
+)
+async def test_the_usual_redirects_of_an_address_are_no_other_site(
+    app: App, asked: str, ended: str, goes_on: bool
+) -> None:
+    app.core.add_rule(app.agent, "allow", "Browser(domain:*)")
+    app.world.redirects[asked] = ended
+    open_it = step("open", url=asked)
+    result, _ = await (await app.start(open_it, step("key", key="Enter")))
+    assert ("key Enter" in app.world.log) is goes_on, str(result)
+
+
+async def test_a_retry_of_the_task_does_not_carry_the_old_batch_on(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Devin dies in the middle of a batch: the retry runs under the same task."""
+    calls: list[asyncio.Task[tuple[str | ToolResult, bool]]] = []
+    retried, waiting = asyncio.Event(), asyncio.Event()
+
+    async def script(provider: FakeProvider, prompt: str) -> None:
+        if calls:
+            retried.set()
+            await waiting.wait()
+            return
+        arguments = {"steps": [OPEN, step("reload"), step("key", key="Enter")]}
+        calls.append(asyncio.create_task(app.core.tools.invoke(app.agent, BATCH, arguments)))
+        await asyncio.sleep(0.05)
+        await provider.crash()
+
+    during_reload(monkeypatch, retried.wait)
+    app.devin.script = script
+    app.core.send(app.agent, "vai")
+    await asyncio.wait_for(retried.wait(), 10)
+    result, _ = await calls[0]
+    waiting.set()
+    await app.core.supervisor.wait_idle(app.agent)
+    assert str(result).startswith("Stopped before step 3: the request was cancelled or is over.")
+    assert "key Enter" not in app.world.log
+
+
+TOKEN = "ghp_" + "a1B2c3D4" * 5
+
+
+def straddling(limit: int) -> str:
+    """A token that a cut at ``limit`` characters would leave the start of."""
+    return f"{'x' * (limit - 12)} {TOKEN}"
+
+
+@pytest.mark.parametrize(
+    "where",
+    ["a failure", "a title", "a note", "a reading"],
+)
+async def test_a_secret_is_redacted_before_anything_is_cut(
+    app: App, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    async def reload(self: FakeSession) -> PageSnapshot:
+        if where == "a failure":
+            raise BrowserError(straddling(2000 - len("browser error: ")))
+        title = straddling(200 - len("Title: ")) if where == "a title" else "Title"
+        notes = (straddling(600 - 2),) if where == "a note" else ()
+        return PageSnapshot(self.url, title, "body", notes=notes)
+
+    async def read(self: FakeSession, selector: str | None = None) -> PageSnapshot:
+        # The room of the last reading ends inside the token, wherever that room is.
+        return PageSnapshot(self.url, "Title", f"{TOKEN} " * 1500)
+
+    monkeypatch.setattr(FakeSession, "reload", reload)
+    monkeypatch.setattr(FakeSession, "snapshot", read)
+    steps = [OPEN, step("reload")]
+    if where == "a reading":
+        steps = [OPEN, *[step("read")] * 3]
+    result, _ = await (await app.start(*steps))
+    assert "ghp_" not in str(result).replace(TOKEN, "")  # whole, as a call alone would give it
+    for event in app.core.audit.list(agent_id=app.agent, kind="tool.returned"):
+        assert "ghp_" not in event.payload["text"]
+
+
+async def _asked_or_answered(app: App, call: asyncio.Task[Any]) -> list[str]:
+    """The approvals pending once the call is over, or once it asks for one."""
+    async with asyncio.timeout(10):
+        while not call.done() and not app.core.approvals.pending():  # noqa: ASYNC110
+            await asyncio.sleep(0.005)
+    return [row.title for row in app.core.approvals.pending()]
+
+
+@pytest.mark.parametrize("steps", [[OPEN] * 300, [OPEN, step("click")]], ids=["300", "malformed"])
+async def test_nobody_is_asked_about_a_batch_that_would_be_refused(app: App, steps: Any) -> None:
+    app.core.add_rule(app.agent, "ask", f"Mcp(mcp__santobot__{BATCH})")
+    call = await app.start(*steps)
+    assert await _asked_or_answered(app, call) == []
+    _, is_error = await call
+    assert is_error
+
+
+async def test_nobody_is_asked_about_a_batch_while_another_call_runs(app: App) -> None:
+    app.core.add_rule(app.agent, "ask", f"Mcp(mcp__santobot__{BATCH})")
+    seen: list[object] = []
+
+    async def script(provider: FakeProvider, prompt: str) -> None:
+        opening = app.core.tools.invoke(app.agent, "santo_browser_open", {"url": B})
+        single = asyncio.create_task(opening)
+        await app.pending()
+        arguments = {"steps": [OPEN]}
+        batch = asyncio.create_task(app.core.tools.invoke(app.agent, BATCH, arguments))
+        async with asyncio.timeout(10):
+            while not batch.done() and len(app.core.approvals.pending()) < 2:  # noqa: ASYNC110
+                await asyncio.sleep(0.005)
+        seen.append(len(app.core.approvals.pending()))
+        app.core.approvals.decide([r.id for r in app.core.approvals.pending()], approve=True)
+        seen.append((await batch)[1])
+        await single
+
+    app.devin.script = script
+    app.core.send(app.agent, "vai")
+    await app.core.supervisor.wait_idle(app.agent)
+    assert seen == [1, True]
+
+
+async def test_the_approval_a_step_needs_says_which_step_and_what_it_does(app: App) -> None:
+    call = await app.start(OPEN, step("open", url=B), step("reload"))
+    row = await app.pending()
+    assert row.title == "Passo 2 de 3: Navegar para b.example"
+    assert row.detail["passo"] == {"tool": "santo_browser_open", "arguments": {"url": B}}
+    app.answer(row)
+    await call
+
+
+async def test_a_step_does_not_spend_a_grant_given_for_one_call(app: App) -> None:
+    tool = "mcp__santobot__santo_browser_click"
+    app.core.add_rule(app.agent, "ask", f"Mcp({tool})")
+    arguments = {"steps": [OPEN, step("click", selector="#one")]}
+
+    async def script(provider: FakeProvider, prompt: str) -> None:
+        asking = asyncio.create_task(provider.permission(tool))  # Devin, about one click
+        app.answer(await app.pending())
+        await asking
+        batch = asyncio.create_task(app.core.tools.invoke(app.agent, BATCH, arguments))
+        # The step asks, whatever was granted to a call.
+        assert await _asked_or_answered(app, batch) == ["Passo 2 de 2: santo_browser_click"]
+        app.answer(await app.pending())
+        await batch
+        await app.core.tools.invoke(app.agent, "santo_browser_click", {"selector": "#two"})
+
+    app.devin.script = script
+    task = app.core.send(app.agent, "vai")
+    await app.core.supervisor.wait_idle(app.agent)
+    assert app.core.queue.get(task.id).status == "done"
+    assert app.world.log == [f"goto {A}", "click #one", "click #two"]
+    assert app.core.approvals.pending() == []  # the grant was still there for its call
+
+
+async def test_the_closing_snapshot_is_work_within_the_budget(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app.core.browser.batch_budget_s = 0.1
+    during_reload(monkeypatch, lambda: asyncio.sleep(0.2))
+    result, _ = await (await app.start(OPEN, step("reload")))
+    assert str(result).endswith("no snapshot of the selected tab: the batch had worked for 0.1 s")
+    assert "snapshot" not in [tool for _, tool, _ in app.trail()]
+
+
+async def test_pictures_that_cannot_be_returned_are_counted_and_dropped(app: App) -> None:
+    result, _ = await (await app.start(OPEN, *[step("screenshot")] * 5))
+    assert isinstance(result, ToolResult)
+    assert len(result.images) == 2
+    assert "3 image(s) not attached" in result.text.partition("\n")[0]
+
+
+async def test_the_size_limit_holds_whatever_is_in_the_answer(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def huge(self: FakeSession, selector: str | None = None) -> PageSnapshot:
+        return PageSnapshot(self.url, "Title", "line\n" * 30_000)
+
+    monkeypatch.setattr(FakeSession, "accessibility_tree", huge)
+    text = await app.run(OPEN)
+    assert len(text) <= 60_000
+    assert text.startswith("All 1 steps ran.") and "step 1 santo_browser_open: ok" in text
+    assert text.endswith("…[cut: the answer is at its size limit]")

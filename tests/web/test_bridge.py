@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from browser.test_tools import FakeSession, World
 from fakes.fake_provider import FakeProvider
+from santobot.browser.driver import PageSnapshot
 from santobot.tools import JsonDict, Tool
 from web import Reply, Site, eventually, running_site
 
@@ -121,3 +124,46 @@ async def test_a_call_waiting_for_a_human_does_not_hold_the_shutdown(tmp_path: P
     reply = json.loads((await waiting).text)
     assert reply == {"text": "O SantoBot está encerrando.", "is_error": True}
     assert released == ["ana"]
+
+
+async def test_a_batch_stops_when_whoever_asked_for_it_is_gone(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bridge gives up after an hour; the steps left must not run on unseen."""
+    started, go = asyncio.Event(), asyncio.Event()
+    reload = FakeSession.reload
+
+    async def slow(self: FakeSession) -> PageSnapshot:
+        started.set()
+        await go.wait()
+        return await reload(self)
+
+    monkeypatch.setattr(FakeSession, "reload", slow)
+    world = World()
+    site.core.browser._factory = world.factory  # type: ignore[assignment]
+    site.core.browser._channel = "chrome"  # nothing is launched
+    token = await working(site, "Ana")
+    site.core.add_rule("ana", "allow", "Browser(domain:a.example)")
+    steps = [
+        {"tool": "santo_browser_open", "arguments": {"url": "https://a.example/"}},
+        {"tool": "santo_browser_reload"},
+        {"tool": "santo_browser_key", "arguments": {"key": "Enter"}},
+    ]
+    body = json.dumps({"arguments": {"steps": steps}})
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    connection = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+    await asyncio.to_thread(
+        connection.request, "POST", "/bridge/tools/santo_browser_batch", body, headers
+    )
+    await asyncio.wait_for(started.wait(), 10)
+    connection.close()  # as the bridge does when its time is up
+    await asyncio.sleep(0.3)
+    go.set()
+
+    def returned() -> list[str]:
+        events = site.core.audit.list(agent_id="ana", kind="tool.returned")
+        return [e.payload["text"] for e in events if e.payload["tool"] == "santo_browser_batch"]
+
+    await eventually(lambda: bool(returned()))
+    assert returned()[0].startswith("Stopped before step 3: nobody is waiting for the answer")
+    assert "key Enter" not in world.log

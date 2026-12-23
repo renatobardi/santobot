@@ -17,6 +17,7 @@ from santobot.browser.driver import (
     BrowserUnavailable,
     NavigationBlocked,
     PageSnapshot,
+    site_of,
     url_host,
 )
 from santobot.browser.tools import BrowserManager, register_browser_tools
@@ -77,6 +78,12 @@ class FakeSession:
         self.world = world
         self.url = "about:blank"
         self.closed = False
+
+    @property
+    def site(self) -> str:
+        return site_of(self.url)
+
+    leading_away = False
 
     @property
     def alive(self) -> bool:

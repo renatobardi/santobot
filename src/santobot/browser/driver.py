@@ -24,6 +24,7 @@ import json
 import re
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from functools import partial
@@ -71,6 +72,10 @@ _GONE = (
     "with santo_browser_tab_select"
 )
 _ERROR_PAGE = re.compile("chrome-error:")  # where Chrome goes when a request fails
+_MOVED = "the page moved to another site since the previous step: nothing was done"
+# The site (see ``site_of``) the selected tab must still be on for this task to act on it: a
+# batch's steps were written for the page the one before it ended on.
+held_site: ContextVar[str | None] = ContextVar("santobot_held_site", default=None)
 _HOST = re.compile(r"[a-z0-9._-]+|[0-9a-f]*:[0-9a-f:.]+")
 _T = TypeVar("_T")
 _Error = type[Exception]  # ``BrowserSession.type`` hides the builtin inside the class
@@ -175,6 +180,18 @@ def url_host(url: str) -> str:
     if not _HOST.fullmatch(host):
         raise ValueError("URL sem host válido")
     return host
+
+
+def site_of(url: str) -> str:
+    """The origin of ``url``: scheme, host and, unless it is the usual one, port."""
+    parts = urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    usual = {"http": 80, "https": 443}.get(parts.scheme)
+    suffix = "" if port is None or port == usual else f":{port}"
+    return f"{parts.scheme}://{parts.hostname or ''}{suffix}"
 
 
 def route_decision(
@@ -376,6 +393,21 @@ class BrowserSession:
         return any(not tab.page.is_closed() for tab in self._tabs.values())
 
     @property
+    def site(self) -> str | None:
+        """The site of the selected tab, or the one it is being led to and was stopped from."""
+        tab = self._selected
+        if tab is None or tab.page.is_closed():
+            return None
+        return site_of(tab.blocked or str(tab.page.url))
+
+    @property
+    def leading_away(self) -> bool:
+        """Whether the selected tab was stopped on its way off the approved sites: the next
+        action asks about it.
+        """
+        return self._selected is not None and self._selected.blocked is not None
+
+    @property
     def full(self) -> bool:
         return len(self._live()) + self._reserved >= _MAX_TABS
 
@@ -420,6 +452,7 @@ class BrowserSession:
         """Close ``tab``; closing the last one leaves a blank one in its place."""
 
         async def action() -> PageSnapshot:
+            self._check_site()
             closing = self._find(tab)
             if closing.dialogs.open:
                 raise BrowserError(f"{_HELD}: {closing.dialogs.describe()}")
@@ -539,7 +572,7 @@ class BrowserSession:
             if ref:
                 await _bounded(self._refs.scroll(ref, *by))
             elif selector:
-                element = await self._element(page, selector)
+                element = await self._target(page, selector)
                 script = "(e, [left, top]) => e.scrollBy({left, top, behavior: 'instant'})"
                 await _bounded(element.evaluate(script, by))
             else:
@@ -560,7 +593,11 @@ class BrowserSession:
 
         async def act(page: Any) -> None:
             context = self._browser_context()
-            send = partial(page.keyboard.press, key)
+
+            def send() -> Any:
+                self._check_site()  # after the look at the focus, with nothing awaited between
+                return page.keyboard.press(key)
+
             await _bounded(self._refs.press_key(context, page, self._cdp, key, send, _LEAVING))
 
         return await self._locked(act)
@@ -588,7 +625,7 @@ class BrowserSession:
                 await _bounded(self._refs.check_element(self._cdp, element, checked))
             else:
                 option = {"label": label} if value is None else {"value": value}
-                await (await self._element(page, selector)).select_option(**option)
+                await (await self._target(page, selector)).select_option(**option)
 
         return await self._locked(act)
 
@@ -675,7 +712,13 @@ class BrowserSession:
 
     async def _move(self, move: Callable[[Any], Awaitable[object]]) -> PageSnapshot:
         """Move through history or reload, like any other navigation."""
-        return await self._locked(self._departing(move), leaving=True)
+
+        async def action() -> PageSnapshot:
+            await self._ensure_page()
+            self._check_site()
+            return await self._run(self._departing(move), None, leaving=True)
+
+        return await self._exclusive(action)
 
     async def _locked(
         self,
@@ -837,6 +880,7 @@ class BrowserSession:
             if leaving:
                 self._blocked = None  # whatever happened on the page being left
             else:
+                self._check_site()  # first: nobody is asked to follow where the page went
                 await self._check_scope()  # something may have navigated since the last call
                 # Before the agent can change the fields, and before it does anything else.
                 if await self._survey() and not looking:
@@ -902,8 +946,21 @@ class BrowserSession:
         blocked.tab = tab
         raise blocked
 
-    async def _fill(self, page: Any, selector: str, text: str) -> None:
+    def _check_site(self) -> None:
+        held = held_site.get()
+        if held is not None and self.site != held:
+            raise BrowserError(_MOVED)
+
+    async def _target(self, page: Any, selector: str) -> Any:
+        """``_element`` to be acted on. Looked at once it is found, as looking for it may
+        outlast the page: what is found on an earlier document cannot be acted on in a later one.
+        """
         element = await self._element(page, selector)
+        self._check_site()
+        return element
+
+    async def _fill(self, page: Any, selector: str, text: str) -> None:
+        element = await self._target(page, selector)
         await _bounded(self._refs.type_element(self._cdp, element, text))
 
     async def _click(self, page: Any, selector: str) -> None:
@@ -912,7 +969,7 @@ class BrowserSession:
 
     async def _pressable(self, page: Any, selector: str) -> Any:
         """The element of ``selector``, once it is ready to be pressed."""
-        element = await self._element(page, selector)
+        element = await self._target(page, selector)
         for state in ("visible", "enabled", "stable"):
             await element.wait_for_element_state(state)
         return element
