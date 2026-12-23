@@ -320,3 +320,32 @@ async def test_the_command_line_lands_on_the_button_without_capturing(
     assert "data-autofocus" in page.text and "Nada é capturado" in page.text
     assert "data-autofocus" not in (await site.get("/agents/ana")).text
     assert fake.grabs == 0
+
+
+# --- counting down ---------------------------------------------------------------------------
+
+COUNTDOWN = f"{BASE}/countdown"
+
+
+async def test_the_countdown_only_asks_leave_and_captures_nothing(site: Site, fake: Screen) -> None:
+    assert (await site.post(COUNTDOWN, hx=True)).status == 204
+    assert fake.grabs == 0 and not site.core.screen.pending
+    assert site.core.audit.list(kind="screen.captured") == []
+    assert (await site.raw("POST", COUNTDOWN, site.session)).status == 403
+
+
+async def test_a_countdown_cannot_be_started_by_synthetic_input(
+    site: Site, fake: Screen, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # It ends when the quiet period does: checking only then would let an agent's click through.
+    monkeypatch.setattr(quiet, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(site.core.computer, "last_input_at", lambda: 999.0)
+    assert (await site.post(COUNTDOWN, hx=True)).status == 409
+
+
+async def test_no_countdown_for_a_model_known_to_see_no_images(site: Site, fake: Screen) -> None:
+    site.devin.model_in_use = ("fast", False)
+    site.core.send("ana", "oi")
+    await site.core.supervisor.wait_idle("ana")
+    reply = await site.post(COUNTDOWN, hx=True)
+    assert reply.status == 422 and "não recebe imagens" in reply.text

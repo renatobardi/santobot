@@ -71,11 +71,13 @@ o app aprovado (o resto fica preto); o que estiver visível nele vai junto.
 
 **Perguntar sobre a tela** (no painel do agente, extra `computer`): o clique captura o monitor
 principal (no Linux, a tela X inteira), você marca uma área, confere o recorte e escreve a pergunta.
+**Capturar em 5 segundos** dá tempo de trazer outra janela para a frente: a página conta (e mostra
+no título da aba), dá para cancelar, e fechar a página desiste; o período de silêncio vale no clique
+e de novo na hora da captura.
 A tela inteira fica só na memória, por até 2 minutos; guarda-se apenas o recorte (PNG na pasta do
 agente, os últimos 20), e a auditoria registra tamanho e SHA-256. Não passa por aprovação, porque é
-ação sua, e nenhum agente tem ferramenta para isso. A captura é a da tela como está no clique,
-inclusive a janela do navegador: deixe o que quer mostrar visível ao lado dele ou em outra posição
-do mesmo monitor. O modelo precisa receber imagens. A captura real em cada sistema não é coberta
+ação sua, e nenhum agente tem ferramenta para isso. A captura é a da tela como está naquele
+instante; sem a contagem, a janela do navegador aparece nela. O modelo precisa receber imagens. A captura real em cada sistema não é coberta
 por teste automático.
 
 ## Uso por scripts

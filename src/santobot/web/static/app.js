@@ -100,10 +100,22 @@ document.addEventListener("focusout", () => {
 
 let title = document.title;
 let counted = null; // what was last shown, so that only a change is announced
+let screenNote = ""; // before the title: the countdown to a capture, or that it is ready
+
+function showTitle(count) {
+  document.title = screenNote + (count ? `(${count}) ${title}` : title);
+}
+
+const pendingCount = () => Number(document.getElementById("pendentes")?.dataset.count ?? 0);
+
+function noteInTitle(note) {
+  screenNote = note;
+  showTitle(pendingCount());
+}
 
 function showPendingInTitle() {
-  const count = Number(document.getElementById("pendentes")?.dataset.count ?? 0);
-  document.title = count ? `(${count}) ${title}` : title;
+  const count = pendingCount();
+  showTitle(count);
   const announced = document.getElementById("anuncio");
   if (announced && counted !== null && count !== counted) {
     announced.textContent = count ? `Aprovações pendentes: ${count}` : "Nenhuma aprovação pendente";
@@ -317,6 +329,7 @@ async function paint(canvas) {
   canvas.height = picture.height;
   pictures.set(canvas, picture);
   canvas.getContext("2d").drawImage(picture, 0, 0);
+  if (canvas.id === "captura" && document.hidden) noteInTitle("(captura pronta) ");
 }
 
 new MutationObserver(() => {
@@ -404,6 +417,63 @@ document.addEventListener("input", (event) => {
   canvas.form = canvas.closest("form");
   forgetPreview();
   showSelection(canvas);
+});
+
+// The countdown is the page's own: closing it leaves nothing that could capture. It goes by the
+// clock, not by the ticks, which a hidden tab gets late and far apart.
+let countdown = null; // the interval of the one in progress
+
+function stopCountdown() {
+  if (countdown === null) return;
+  clearInterval(countdown);
+  countdown = null;
+  const line = document.getElementById("contagem");
+  if (line) {
+    line.hidden = true;
+    line.querySelector("[role=status]").textContent = "";
+  }
+  noteInTitle("");
+}
+
+function countDown(seconds) {
+  stopCountdown();
+  const deadline = Date.now() + seconds * 1000;
+  const tick = () => {
+    const left = Math.ceil((deadline - Date.now()) / 1000);
+    const line = document.getElementById("contagem");
+    if (!line || left <= 0) {
+      stopCountdown();
+      document.getElementById("capturar")?.requestSubmit();
+      return;
+    }
+    const said = `Captura em ${left} s. Traga para a frente o que quer mostrar.`;
+    const status = line.querySelector("[role=status]");
+    if (status.textContent === said) return; // so that it is announced once
+    status.textContent = said;
+    line.hidden = false;
+    noteInTitle(`(${left} s) `);
+  };
+  countdown = setInterval(tick, 250);
+  tick();
+}
+
+// The server gave leave to count: it refuses a click made by an agent.
+document.addEventListener("htmx:afterRequest", (event) => {
+  const seconds = event.target.dataset?.countdown;
+  if (seconds && event.detail.xhr.status === 204) countDown(Number(seconds));
+});
+
+document.addEventListener("click", (event) => {
+  if (event.target.closest("#contagem button")) stopCountdown();
+});
+
+// Capturing at once calls the countdown off: one capture for each click.
+document.addEventListener("submit", (event) => {
+  if (event.target.id === "capturar") stopCountdown();
+}, true);
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && countdown === null) noteInTitle("");
 });
 
 // Leaving drops the whole picture at once; it would expire by itself anyway.

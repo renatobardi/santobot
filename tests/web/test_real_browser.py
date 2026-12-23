@@ -358,6 +358,85 @@ async def test_marking_an_area_of_the_screen_and_asking_about_it(
     await eventually(lambda: not site.core.screen.pending)
 
 
+async def hide(page: Any, hidden: bool) -> None:
+    """Headless tabs are never hidden: pretend, and tell the page."""
+    await page.evaluate(
+        """hidden => {
+            Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+            document.dispatchEvent(new Event("visibilitychange"));
+        }""",
+        hidden,
+    )
+
+
+async def test_the_screen_is_captured_after_a_countdown(
+    site: Site, context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grabs: list[None] = []
+
+    def grab() -> tuple[bytes, int, int]:
+        grabs.append(None)
+        return screens.grab()
+
+    site.core.create_agent("Ana")
+    monkeypatch.setattr(site.core.screen, "grab", grab)
+    page, errors = await launch(site, context)
+    await page.clock.install()
+    await page.goto(f"{site.origin}/agents/ana")
+    start = page.locator("button:text('Capturar em 5 segundos')")
+    line = page.locator("#contagem")
+
+    await start.click()
+    await page.wait_for_selector("#contagem >> text=Captura em 5 s")
+    assert (await page.title()).startswith("(5 s) Ana")
+    # A throttled tab runs one late tick, not all of them: the clock is what counts.
+    await page.clock.fast_forward(3000)
+    await page.wait_for_selector("#contagem >> text=Captura em 2 s")
+    assert (await page.title()).startswith("(2 s) Ana")
+    assert grabs == []
+    await page.click("button:text('Cancelar a contagem')")
+    assert not await line.is_visible()
+    await page.clock.fast_forward(10_000)
+    assert grabs == [] and (await page.title()).startswith("Ana")
+
+    await start.click()
+    await page.wait_for_selector("#contagem >> text=Captura em 5 s")
+    await hide(page, True)
+    await page.clock.fast_forward(5000)
+    await page.wait_for_selector("#captura[width='1280']")
+    await page.wait_for_function("document.title.startsWith('(captura pronta) Ana')")
+    await page.clock.run_for(3000)
+    assert len(grabs) == 1 and not await line.is_visible()
+    await hide(page, False)
+    assert (await page.title()).startswith("Ana")
+
+    # Capturing at once calls off a countdown: one capture for each click.
+    await start.click()
+    await page.wait_for_selector("#contagem >> text=Captura em 5 s")
+    await page.click("button:text('Perguntar sobre a tela')")
+    await eventually(lambda: len(grabs) == 2)
+    await page.wait_for_selector("#captura[width='1280']")
+    await page.clock.run_for(8000)
+    assert len(grabs) == 2
+    assert errors == []
+
+    # Synthetic input during the countdown: nothing is captured at its end.
+    await start.click()
+    await page.wait_for_selector("#contagem >> text=Captura em 5 s")
+    setattr(site.core.computer, "_last_input", asyncio.get_running_loop().time() + 60)  # noqa: B010
+    await page.clock.fast_forward(5000)
+    await page.wait_for_selector("#aviso >> text=entrada sintética recente")
+    assert len(grabs) == 2
+
+    # Closing the page leaves nothing behind that could capture.
+    setattr(site.core.computer, "_last_input", None)  # noqa: B010
+    await start.click()
+    await page.wait_for_selector("#contagem >> text=Captura em 5 s")
+    await page.close()
+    await asyncio.sleep(5.5)
+    assert len(grabs) == 2
+
+
 # --- notices ---------------------------------------------------------------------------------
 
 # Headless Chrome has no real notifications, and every page of it has the focus. This stands in

@@ -1,12 +1,22 @@
 {% import "_macros.html" as ui %}
 {# A question about the screen: the capture is marked here and only the crop is sent. #}
 <div id="tela" class="screen">
-  <form class="inline" {{ ui.posts("/agents/" ~ agent.id ~ "/screen", "tela") }}>
-    <button class="sm"{% if stage == "ready" %} data-autofocus{% endif %}>Perguntar sobre a tela</button>
+  {% set ask = "/agents/" ~ agent.id ~ "/screen" %}
+  <div class="choices">
+    <form id="capturar" {{ ui.posts(ask, "tela") }}>
+      <button class="sm"{% if stage == "ready" %} data-autofocus{% endif %}>Perguntar sobre a tela</button>
+    </form>
+    <form method="post" action="{{ ask }}/countdown" hx-post="{{ ask }}/countdown" hx-swap="none" data-countdown="5">
+      <button class="sm">Capturar em 5 segundos</button>
+    </form>
     {% if stage == "ready" %}
     <span class="hint">Nada é capturado até você clicar.</span>
     {% endif %}
-  </form>
+  </div>
+  <p id="contagem" class="choices" hidden>
+    <span class="hint" role="status"></span>
+    <button type="button" class="sm">Cancelar a contagem</button>
+  </p>
   {% if stage == "mark" %}
   {% set base = "/agents/" ~ agent.id ~ "/screen/" ~ capture_id %}
   <form id="marcar" {{ ui.posts(base ~ "/crop", "recorte") }} data-discard="{{ base }}/cancel">

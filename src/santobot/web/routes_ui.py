@@ -456,6 +456,17 @@ def _png(png: bytes) -> Response:
     return Response(png, media_type="image/png")
 
 
+@router.post("/agents/{agent_id}/screen/countdown")
+async def start_countdown(core: CoreDep, agent_id: str) -> Response:
+    """Leave to count down, and nothing else: the page asks for the capture when it gets to zero.
+
+    A click made by an agent is refused here, as any change is. Looking only at the end would
+    not do: by then the quiet period after that click is over.
+    """
+    _refuse_the_blind(core, _agent(core, agent_id))
+    return Response(status_code=204)
+
+
 @router.post("/agents/{agent_id}/screen")
 async def capture_screen(request: Request, core: CoreDep, agent_id: str) -> Response:
     _refuse_the_blind(core, _agent(core, agent_id))
