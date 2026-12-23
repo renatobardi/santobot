@@ -67,6 +67,7 @@ classes escritas à mão em `static/app.css`. Os templates não carregam estilo 
 | Foco | anel de 3 px em `--ring` a 50%, igual em todo controle |
 | Progresso | `data-busy` no botão que enviou: rótulo some, spinner na cor do rótulo, opacidade 0,7; o segundo envio é engolido. Um ouvinte de `submit` em `app.js` cobre todo formulário. Com `prefers-reduced-motion` o giro desacelera, não some |
 | Ícones | Lucide (ISC), num sprite em `static/vendor/lucide.svg`; sempre decorativos, ao lado do texto |
+| Avisos | card no fim de Aprovações: estado da permissão, botão "Ativar avisos" (só o clique pede a permissão) e três caixas `.check`. Contador no título da aba e região `aria-live` única (`#anuncio`), sem interruptor |
 | Cabeçalho de página | macro `page_head` em `_macros.html`: h1, linha de apoio, separador |
 | Composer | padrão `ChatInput`: textarea e botão redondo no mesmo contêiner, dica em 12 px |
 
@@ -97,6 +98,7 @@ PT-BR é só apresentação; identificadores, rotas e tipos de evento ficam em i
 | Tarefa | Item de canal, com um único dono. |
 | Memória | O que o agente guarda entre conversas. |
 | Aprovação | Sua decisão sobre uma ação que o agente quer fazer. |
+| Aviso | Notificação do navegador de que um agente precisa de você. Traz só o nome do agente e o tipo. |
 | Pasta de trabalho | Pasta em que o agente trabalha. |
 | Modo | O que o agente faz sem perguntar. |
 | Perguntar | Modo: pede aprovação fora das categorias liberadas. |

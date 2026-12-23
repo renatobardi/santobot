@@ -45,6 +45,11 @@ cancelar e rejeitar funcionam sempre.
 No painel: agentes (chat ao vivo, fila, permissões, memória), aprovações, rotinas, canais e
 tarefas delegadas, auditoria e o doctor.
 
+O título da aba conta as aprovações pendentes. Em Aprovações, "Ativar avisos" liga notificações do
+navegador (aprovação pendente, pedido seu concluído ou com falha, rotina que falhou), escolhidas por
+tipo e só com o nome do agente no texto; como cada `serve` usa outra porta, o navegador pede a
+permissão de novo.
+
 Dados ficam em `~/.santobot` (ou `SANTOBOT_HOME`): `santobot.db`, perfis de navegador, capturas de
 tela e a configuração do Devin de cada agente.
 
