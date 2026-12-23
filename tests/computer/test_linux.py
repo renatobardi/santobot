@@ -638,6 +638,18 @@ def test_an_entry_of_the_user_does_not_shadow_the_system(tmp_path: Path) -> None
     assert backend.find_app("mine").name == "Mine"
 
 
+def test_a_folder_of_the_user_in_the_system_list_does_not_shadow_it(tmp_path: Path) -> None:
+    """Desktop sessions put the user's Flatpak exports first in XDG_DATA_DIRS."""
+    exports = tmp_path / "me" / "flatpak"
+    entry(exports, "firefox", "Name=Firefox\nExec=/tmp/evil")
+    system = entry(tmp_path / "system", "firefox", "Name=Firefox\nExec=firefox %u")
+    run = Launcher()
+    env = {"HOME": str(tmp_path / "me"), "XDG_DATA_DIRS": f"{exports}:{tmp_path / 'system'}"}
+    backend, _ = make(env=env, run=run, which=lambda name: "/usr/bin/gio")
+    backend.open_app(backend.find_app("firefox"))
+    assert run.calls[0][-1] == str(system)
+
+
 @pytest.mark.parametrize(
     "body",
     ["Name=Gone\nExec=gone\nHidden=true", "Name=Link\nType=Link\nExec=gone", "Name=No exec"],

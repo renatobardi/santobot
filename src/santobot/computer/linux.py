@@ -543,10 +543,12 @@ class LinuxBackend:
 
     def _entries(self) -> dict[str, _Entry]:
         """Installed applications by desktop entry id. The system's come first, so that a file
-        written in the user's folder cannot take the place of one."""
+        written in the user's folders cannot take the place of one."""
         home = self._env.get("HOME") or os.path.expanduser("~")
         roots = (self._env.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
         roots.append(self._env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"))
+        # Stable: the session's list may itself start with folders of the user (Flatpak).
+        roots.sort(key=lambda root: Path(root).is_relative_to(home))
         entries: dict[str, _Entry] = {}
         for root in filter(os.path.isabs, roots):
             for path in sorted(Path(root, "applications").glob("*.desktop")):
