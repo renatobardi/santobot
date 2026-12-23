@@ -163,13 +163,13 @@ class Element:
 class ElementSource(Protocol):
     """The accessibility API of the system.
 
-    ``target`` is quick and runs where the other lookups do; everything else may hang with the
+    ``front`` is quick and runs where the other lookups do; everything else may hang with the
     application, and runs in threads of its own. ``read`` raises ``ElementGone`` for what it
     cannot read, and ``ComputerUnavailable`` when the application does not answer.
     """
 
-    def target(self) -> object:
-        """The application in front, as the system refers to it."""
+    def front(self) -> tuple[AppInfo, object]:
+        """The application in front and what to read of it, from a single lookup."""
         ...
 
     def root(self, target: object) -> object: ...

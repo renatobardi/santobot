@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from santobot.computer import windows
-from santobot.computer.backend import ComputerUnavailable, Element, ElementGone
+from santobot.computer.backend import AppInfo, ComputerUnavailable, Element, ElementGone
 
 from .test_windows import FakeNative
 
@@ -31,6 +31,10 @@ class UiaNative(FakeNative):
 
     def foreground_window(self) -> int | None:
         return self.window
+
+    def window_process_name(self, window: int) -> str | None:
+        assert window == 7
+        return self.process
 
     def uia_from_window(self, window: int) -> dict[str, Any]:
         assert window == 7
@@ -107,16 +111,20 @@ def test_a_vanished_element() -> None:
 def test_the_tree_the_focus_and_focusing() -> None:
     source, native = reader()
     native.top["children"] = [1, 2, 3]
-    root = source.root(source.target())
+    root = source.root(source.front()[1])
     assert root is native.top
     assert source.children(root, 2, time.monotonic() + 5) == [1, 2]
     assert source.focused(root) is None
     source.focus(root)
     assert native.focused_on == [root]
     assert source.same(root, root) and not source.same(root, 1)
-    native.window = None
+    assert source.front() == (AppInfo("notepad.exe", None), 7)
+    native.process = None
     with pytest.raises(ComputerUnavailable):
-        source.target()
+        source.front()
+    native.process, native.window = "notepad.exe", None
+    with pytest.raises(ComputerUnavailable):
+        source.front()
 
 
 # --- the calls into comtypes and pywinauto, both faked -------------------------

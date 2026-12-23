@@ -329,10 +329,13 @@ class PyObjCNative:
         length = len(text.encode("utf-16-le")) // 2
         self._quartz.CGEventKeyboardSetUnicodeString(event, length, text)
 
-    def front_pid(self) -> int | None:
+    def front_process(self) -> tuple[str | None, str | None, int] | None:
+        """(name, bundle id, pid) of one and the same application object."""
         self._quartz.CFRunLoopRunInMode(self._quartz.kCFRunLoopDefaultMode, 0.01, False)
         app = self._appkit.NSWorkspace.sharedWorkspace().frontmostApplication()
-        return None if app is None else int(app.processIdentifier())
+        if app is None:
+            return None
+        return app.localizedName(), app.bundleIdentifier(), int(app.processIdentifier())
 
     def ax_application(self, pid: int) -> Any:
         services = self._services
@@ -442,13 +445,15 @@ class MacElements:
     def __init__(self, native: Any) -> None:
         self._native = native
 
-    def target(self) -> object:
+    def front(self) -> tuple[AppInfo, object]:
         if not self._native.is_trusted():
             raise ComputerUnavailable(ACCESSIBILITY_HELP)
-        pid = self._native.front_pid()
-        if pid is None:
+        found = self._native.front_process()
+        if found is None or not (found[0] or found[1]):
             raise ComputerUnavailable("Não foi possível identificar o app em primeiro plano.")
-        return pid
+        name, bundle_id, pid = found
+        bundle_id = None if bundle_id is None else str(bundle_id)
+        return AppInfo(str(name or bundle_id), bundle_id), pid
 
     def root(self, target: object) -> object:
         return self._native.ax_application(target)

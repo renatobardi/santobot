@@ -517,6 +517,9 @@ class WindowsNative:
         user32.GetForegroundWindow.restype = wintypes.HWND
         return _process_name(user32.GetForegroundWindow())
 
+    def window_process_name(self, window: int) -> str | None:
+        return _process_name(window)
+
     def window_process_name_at(self, x: int, y: int) -> str | None:
         if sys.platform != "win32":
             return None
@@ -705,11 +708,12 @@ class WindowsElements:
     def __init__(self, native: Any) -> None:
         self._native = native
 
-    def target(self) -> object:
+    def front(self) -> tuple[AppInfo, object]:
         window = self._native.foreground_window()
-        if not window:
+        process = self._native.window_process_name(window) if window else None
+        if not process:
             raise ComputerUnavailable("Não foi possível identificar a janela em primeiro plano.")
-        return window
+        return _app(str(process)), window
 
     def root(self, target: object) -> object:
         return self._native.uia_from_window(target)

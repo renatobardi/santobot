@@ -328,10 +328,9 @@ class ComputerController:
         seen = None if ref is None else self._seen(agent_id, ref, app)
         self._record(agent_id, {"tool": "santo_screen_elements", "app": app.target})
         try:
-            target = await self._ask_backend(backend, source.target)
+            target = await self._target(backend, source, app)
         except ComputerUnavailable as error:
             raise ToolError(str(error)) from error
-        await self._require_front(backend, app)  # the target is the approved app's
 
         place = self._placer(agent_id)
 
@@ -727,14 +726,14 @@ class ComputerController:
                 raise ToolError(str(error)) from error
             field = None
             if ref is None:
-                await self._check_focus(backend, None)
+                await self._check_focus(backend, app, None)
             else:
                 field = await self._focus_element(backend, record[0], ref, app)
             self._record(*record)
             try:
                 for piece in pieces:
                     await self._require_front(backend, app)
-                    await self._check_focus(backend, field)
+                    await self._check_focus(backend, app, field)
                     # Last: the focus check waits for the application, and another may have come.
                     await self._require_front(backend, app)
                     sending = len(piece)
@@ -767,7 +766,7 @@ class ComputerController:
         await self._in_focus_thread(focus)
         for attempt in range(_FOCUS_TRIES):
             try:
-                await self._check_focus(backend, seen)
+                await self._check_focus(backend, app, seen)
                 break
             except _Refused:
                 if attempt == _FOCUS_TRIES - 1:
@@ -775,7 +774,7 @@ class ComputerController:
                 await asyncio.sleep(_FOCUS_WAIT_S)
         return seen
 
-    async def _check_focus(self, backend: InputBackend, field: _Seen | None) -> None:
+    async def _check_focus(self, backend: InputBackend, app: AppInfo, field: _Seen | None) -> None:
         """Before writing: never into a password field, and only into ``field`` if one was asked.
 
         Two answers let typing through without ``field``: the system says that nothing has the
@@ -801,7 +800,7 @@ class ComputerController:
                 raise _Refused(f"{_UNTOLD}: {error}") from error
 
         try:
-            target = await self._ask_backend(backend, source.target)
+            target = await self._target(backend, source, app)
         except ComputerUnavailable as error:
             raise _Refused(f"{_UNTOLD}: {error}") from error
         await self._in_focus_thread(functools.partial(check, target))
@@ -917,7 +916,15 @@ class ComputerController:
         return call()  # macOS: AppKit is only kept up to date on the loop's thread
 
     async def _require_front(self, backend: InputBackend, app: AppInfo) -> None:
-        now = await self._frontmost(backend)
+        self._same_app(app, await self._frontmost(backend))
+
+    async def _target(self, backend: InputBackend, source: ElementSource, app: AppInfo) -> object:
+        """What to read, of ``app``: told apart and found in one look, so it cannot be another's."""
+        now, target = await self._ask_backend(backend, source.front)
+        self._same_app(app, now)
+        return target
+
+    def _same_app(self, app: AppInfo, now: AppInfo) -> None:
         if now != app:  # the other one is not named: the agent has no approval for it
             raise _Refused(
                 f"o app em primeiro plano mudou; traga {app.name} para frente e tente de novo",
@@ -974,7 +981,7 @@ class ComputerController:
         async with self._input_lock:
             await self._require_front(backend, app)  # again: waiting for the lock takes time
             if writes:
-                await self._check_focus(backend, None)
+                await self._check_focus(backend, app, None)
             try:
                 for point in points:
                     await self._require_owner(backend, app, point, strict=strict)

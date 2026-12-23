@@ -48,11 +48,12 @@ class FakeElements:
         self.focused_calls = 0
         self.focus_works = True
         self.deadlines: list[float] = []
+        self.screen_app: Callable[[], AppInfo] = lambda: EDITOR
         self.hang: threading.Event | None = None
         self.on_read: Callable[[Node], None] = lambda n: None
 
-    def target(self) -> object:
-        return "target"
+    def front(self) -> tuple[AppInfo, object]:
+        return self.screen_app(), "target"
 
     def root(self, target: object) -> object:
         return self.top
@@ -89,6 +90,7 @@ class Screen(Rig):
     def __init__(self, tmp_path: Path) -> None:
         super().__init__(tmp_path)
         self.ui = FakeElements()
+        self.ui.screen_app = lambda: self.backend.app
         self.backend.elements = self.ui
 
     async def tree(self, ref: str | None = None, agent: str = "bot") -> str:
@@ -754,3 +756,25 @@ async def test_a_refusal_that_comes_from_an_error_is_audited(screen: Screen) -> 
         "bot",
         {"tool": "santo_screen_elements", "reason": "erro interno: KeyError"},
     )
+
+
+# --- one lookup for the application and what is read of it -------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("santo_screen_elements", {}),
+        ("santo_screen_type", {"text": "oi"}),
+        ("santo_screen_key", {"key": "a"}),
+    ],
+)
+async def test_a_target_of_another_app_is_never_read(
+    screen: Screen, name: str, arguments: dict[str, Any]
+) -> None:
+    # The approved application is in front before and after, another only during the lookup.
+    screen.ui.screen_app = lambda: TERMINAL
+    with pytest.raises(ToolError, match="o app em primeiro plano mudou"):
+        await screen.call(name, arguments)
+    assert screen.ui.read_nodes == []
+    assert screen.backend.events == []

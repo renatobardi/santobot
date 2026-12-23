@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from santobot.computer import macos
-from santobot.computer.backend import ComputerUnavailable, Element, ElementGone
+from santobot.computer.backend import AppInfo, ComputerUnavailable, Element, ElementGone
 
 from .test_macos import FakeNative
 
@@ -26,8 +26,8 @@ class AXNative(FakeNative):
         self.focused_on: list[object] = []
         self.pid: int | None = 42
 
-    def front_pid(self) -> int | None:
-        return self.pid
+    def front_process(self) -> tuple[str | None, str | None, int] | None:
+        return None if self.pid is None else (*self.app, self.pid)
 
     def ax_application(self, pid: int) -> dict[str, Any]:
         assert pid == 42
@@ -153,7 +153,7 @@ def test_the_menu_bar_is_not_part_of_the_tree() -> None:
     window, bar = {"AXRole": "AXWindow"}, {"AXRole": "AXMenuBar"}
     native.app_element["AXChildren"] = [bar, window]
     later = time.monotonic() + 5
-    assert source.children(source.root(source.target()), 10, later) == [window]
+    assert source.children(source.root(source.front()[1]), 10, later) == [window]
     group = {"AXRole": "AXGroup", "AXChildren": [window, bar]}
     assert source.children(group, 1, later) == [window]
 
@@ -183,7 +183,7 @@ def test_only_the_application_itself_is_taken_for_one() -> None:
 def test_the_focused_element_and_focusing() -> None:
     source, native = reader()
     field: dict[str, Any] = {"AXRole": "AXTextField"}
-    root = source.root(source.target())
+    root = source.root(source.front()[1])
     assert source.focused(root) is None
     native.app_element["AXFocusedUIElement"] = field
     assert source.focused(root) is field
@@ -205,7 +205,7 @@ def test_only_no_value_means_that_nothing_has_the_focus(
     error: int, raised: type[Exception]
 ) -> None:
     source, native = reader()
-    root = source.root(source.target())
+    root = source.root(source.front()[1])
     native.errors["AXFocusedUIElement"] = error
     with pytest.raises(raised):
         source.focused(root)
@@ -216,11 +216,18 @@ def test_only_no_value_means_that_nothing_has_the_focus(
 def test_needs_accessibility_and_a_front_application() -> None:
     source, _ = reader(trusted=False)
     with pytest.raises(ComputerUnavailable, match="Acessibilidade"):
-        source.target()
+        source.front()
     source, native = reader()
     native.pid = None
     with pytest.raises(ComputerUnavailable):
-        source.target()
+        source.front()
+
+
+def test_the_front_application_and_its_target_come_from_one_lookup() -> None:
+    source, native = reader()
+    assert source.front() == (AppInfo("TextEdit", "com.apple.TextEdit"), 42)
+    native.app = ("tool", None)
+    assert source.front() == (AppInfo("tool", None), 42)
 
 
 class Services:
