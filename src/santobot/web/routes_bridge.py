@@ -11,7 +11,7 @@ from fastapi import APIRouter, Request
 from starlette.responses import PlainTextResponse, Response
 
 from santobot.core import Core
-from santobot.tools import JsonDict, ToolError, ToolResult
+from santobot.tools import JsonDict, ToolError, ToolResult, caller_gone
 
 router = APIRouter(prefix="/bridge")
 
@@ -30,14 +30,28 @@ async def call_tool(request: Request, name: str) -> Response:
     core: Core = request.app.state.core
     agent_id: str = request.state.agent_id
     closing: asyncio.Event = request.app.state.closing
-    result, is_error = await core.tools.invoke(
-        agent_id, name, arguments, call=lambda: _call(core, agent_id, name, arguments, closing)
-    )
+    gone = asyncio.Event()
+    waiting = caller_gone.set(gone)
+    watching = asyncio.create_task(_until_gone(request, gone))
+    try:
+        result, is_error = await core.tools.invoke(
+            agent_id, name, arguments, call=lambda: _call(core, agent_id, name, arguments, closing)
+        )
+    finally:
+        watching.cancel()
+        caller_gone.reset(waiting)
     text, images = (result.text, result.images) if isinstance(result, ToolResult) else (result, ())
     reply: JsonDict = {"text": text, "is_error": is_error}
     if images:
         reply["images"] = [base64.b64encode(image.png).decode() for image in images]
     return _json(reply)
+
+
+async def _until_gone(request: Request, gone: asyncio.Event) -> None:
+    """The bridge gives up after an hour, and the server is not told by anything else."""
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+    gone.set()
 
 
 async def _call(

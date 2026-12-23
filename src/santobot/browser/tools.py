@@ -34,7 +34,15 @@ from santobot.gate import Gate
 from santobot.paths import ensure_private_dir
 from santobot.permissions.rules import Action, RuleKind
 from santobot.redact import redact_url
-from santobot.tools import Image, JsonDict, Tool, ToolError, ToolRegistry, ToolResult
+from santobot.tools import (
+    Image,
+    JsonDict,
+    Tool,
+    ToolError,
+    ToolRegistry,
+    ToolResult,
+    caller_gone,
+)
 
 _Operation = Callable[[BrowserSession], Awaitable[PageSnapshot]]
 _REFUSED = " Refused while a password is filled in on the page: the person finishes signing in."
@@ -154,9 +162,12 @@ class BrowserManager:
         changes, turn = self._changes[agent_id], self._turn(agent_id)
         paused = self._agents.get(agent_id).queue_paused
         opened = False
+        gone = caller_gone.get()
 
         def interrupted() -> str | None:
             nonlocal opened
+            if gone is not None and gone.is_set():
+                return "nobody is waiting for the answer"
             if self._changes[agent_id] != changes:
                 return "your permissions changed or your browser was closed"
             if turn is None or self._turn(agent_id) != turn:
