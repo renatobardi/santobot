@@ -531,7 +531,8 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         ),
         (
             "close",
-            "Close one of your tabs by its id; closing the last one leaves a blank page",
+            "Close one of your tabs by its id; closing the last one leaves a blank page. Refused "
+            "while a password is filled in on a tab",
             lambda s, tab: s.tab_close(tab),
         ),
     )

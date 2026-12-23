@@ -2475,6 +2475,10 @@ async def test_a_sealed_tab_beside_a_usable_one(site: Site, session: BrowserSess
     for act in (session.snapshot, session.screenshot, lambda: session.click("button")):
         with pytest.raises(BrowserError, match="a password is filled in"):
             await act()
+    for tab in ("t1", "t2"):
+        with pytest.raises(BrowserError, match="a password is filled in"):
+            await session.tab_close(tab)
+    await _person_types(session, "")  # signed in, or gave up
     await session.tab_close("t1")
     assert len(await _listing(session)) == 1
 

@@ -1296,3 +1296,36 @@ async def test_a_click_opens_one_popup_tab_only(session: FakeSession) -> None:
     await _popup(session, OK + "pop", clicked=False)  # the click was used
     await session.snapshot()
     assert len(await _listing(session)) == 2
+
+
+async def test_no_tab_is_closed_while_a_password_is_filled_in(session: FakeSession) -> None:
+    await session.goto(OK)
+    await session.tab_open(OK + "two")
+    session.sealed.add(session.page)
+    for tab in ("t1", "t2"):  # closing shows another: the sealed one and the rest alike
+        with pytest.raises(BrowserError, match="a password is filled in"):
+            await session.tab_close(tab)
+    assert not any(page.closed for page in session.context.pages)
+    session.sealed.clear()
+    await session.tab_close("t1")
+
+
+async def test_a_hung_tab_can_be_closed_while_another_is_sealed(session: FakeSession) -> None:
+    await session.goto(OK)
+    await session.tab_open(OK + "two")
+    first, second = session.context.pages
+    session.sealed.add(first)
+    session.stuck.add(second)
+    session.tab_s = 0.05
+    await session.tab_close("t2")
+    assert (first.closed, second.closed) == (False, True)
+
+
+async def test_a_hung_tab_that_had_a_password_field_is_not_closed(session: FakeSession) -> None:
+    await session.goto(OK)
+    await session.tab_open(OK + "two")
+    session.stuck.add(session.page)
+    session.tab_s = 0.05
+    session._refs._secrets.add(("loader", 1))  # it had a field, and may be filled by now
+    with pytest.raises(BrowserError, match="a password is filled in"):
+        await session.tab_close("t2")

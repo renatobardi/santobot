@@ -56,6 +56,10 @@ _AWAY_POPUP = "a popup to a site that was not approved was blocked"
 _UNCLICKED_POPUP = "a popup opened without a click from a page of an approved site was blocked"
 _RECENT = 32  # popups remembered between what says they were opened and their window
 _NOT_MADE = "a new tab could not be opened"
+_KEPT = (
+    "a password is filled in on a tab, or may be: no tab is closed until the person finishes "
+    "signing in"
+)
 _NO_TAB = "no tab is open: use santo_browser_open first"
 _UNKNOWN_TAB = "no tab with that id: see santo_browser_tabs"
 TABS_FULL = f"there are already {_MAX_TABS} tabs: close one with santo_browser_tab_close first"
@@ -399,6 +403,7 @@ class BrowserSession:
 
         async def action() -> PageSnapshot:
             closing = self._find(tab)
+            await self._check_closable(closing)
             # A popup still loading may be dropped meanwhile: it is not one to be left with.
             alone = all(
                 other is closing or other.id in self._unsettled for other in self._tabs.values()
@@ -1013,17 +1018,33 @@ class BrowserSession:
             await asyncio.wait_for(target.page.bring_to_front(), self.tab_s)
             self._front_tab = target
 
+    async def _check_closable(self, closing: Tab) -> None:
+        """Closing shows another tab, so none is closed while a password may be being typed.
+        One that stopped answering can still be got rid of, unless it may be the one.
+        """
+        tabs = self._live()
+        looks = await asyncio.gather(*(self._password_in(tab, self.tab_s) for tab in tabs))
+        hung = looks[tabs.index(closing)] is None and not closing.refs.saw_password
+        if not hung and any(look is not False for look in looks):
+            raise BrowserError(_KEPT)
+
     async def _may_hold_password(self, tab: Tab) -> bool:
         """Whether a password is filled in on ``tab``, or may be: one that does not answer in
-        time may. One that cannot be looked through does if it ever had a password field.
+        time may.
+        """
+        return await self._password_in(tab, self.front_s) is not False
+
+    async def _password_in(self, tab: Tab, bound: float) -> bool | None:
+        """Whether a password is filled in on ``tab``; ``None`` if it does not answer within
+        ``bound``. One that cannot be looked through has one if it ever had a password field.
         """
         assert self._browser is not None
         survey = tab.refs.survey(self._browser_context(), tab.page, tab.cdp)
         task = asyncio.ensure_future(survey)
-        done, _ = await asyncio.wait({task}, timeout=self.front_s)
+        done, _ = await asyncio.wait({task}, timeout=bound)
         if not done:
             _give_up(task)
-            return True
+            return None
         try:
             return task.result()
         except (self._browser.error, RefError, TimeoutError):

@@ -90,7 +90,8 @@ auditado, sem pedir aprovação (sem gesto e vindo de quadro de outro processo, 
 não é registrado); pop-up sem endereço ou que envia formulário é fechado. Abas nascem atrás das
 outras; só `_tab_select` e `_tab_open` trazem uma para a frente, e não quando pode haver senha
 preenchida em outra. A janela que o próprio site abre com um gesto aparece por um instante antes de
-ser fechada. Senha preenchida lacra só a própria aba.
+ser fechada. Senha preenchida lacra só a própria aba, mas com
+ela nenhuma aba é fechada (salvo uma travada que não seja a dela).
 
 **Senhas no navegador.** O agente nunca digita em campo de senha. Enquanto um campo de senha de um
 site aprovado está preenchido, a página fica lacrada: nenhuma ferramenta do navegador devolve nada
