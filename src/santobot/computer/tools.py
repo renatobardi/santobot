@@ -38,6 +38,7 @@ from santobot.computer.backend import (
     AppInfo,
     ComputerUnavailable,
     InputBackend,
+    clean_name,
     load_backend,
     validate_key,
 )
@@ -246,8 +247,9 @@ class ComputerController:
                 continue
             if target in approved or self._gate.allows(agent_id, action):
                 # Quoted as JSON: a title cannot pass for another line of this answer.
+                # JSON keeps some invisible characters as they are: escaped after it.
                 name, title = (
-                    json.dumps(text, ensure_ascii=False)
+                    clean_name(json.dumps(text, ensure_ascii=False))
                     for text in (window.app.name, redact(window.title)[:_MAX_TITLE])
                 )
                 lines.append(f"- {name} ({target}): {title}")
@@ -376,6 +378,7 @@ class ComputerController:
         self, backend: InputBackend, app: AppInfo, point: tuple[int, int], *, strict: bool
     ) -> None:
         owner = backend.window_owner_at(*point)
+        owner = None if owner is None else clean_name(owner)
         if owner is None:
             if strict:
                 raise _ForeignPointError(f"não foi possível identificar a janela no ponto {point}")

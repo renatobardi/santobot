@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
+import unicodedata
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -25,10 +26,26 @@ class ComputerUnavailable(Exception):
     """Computer use cannot work here; the PT-BR message says how to fix it."""
 
 
+def clean_name(text: str) -> str:
+    """A name the system reports, with whatever could forge a line or hide text escaped."""
+    return "".join(
+        char.encode("unicode_escape").decode()
+        if unicodedata.category(char) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        else char
+        for char in text
+    )
+
+
 @dataclass(frozen=True)
 class AppInfo:
     name: str
     bundle_id: str | None
+
+    def __post_init__(self) -> None:
+        # Here, so that no message, approval or audit entry ever sees the raw name.
+        object.__setattr__(self, "name", clean_name(self.name))
+        if self.bundle_id is not None:
+            object.__setattr__(self, "bundle_id", clean_name(self.bundle_id))
 
 
 @dataclass(frozen=True)
