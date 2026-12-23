@@ -165,6 +165,10 @@ class FakeSession:
         self._load(self.world.links.get("screenshot", self.url))
         return PageSnapshot(self.url, "Title", "", png=PNG)
 
+    async def dialog(self, accept: bool, text: str | None = None) -> PageSnapshot:
+        self.world.log.append(f"dialog {accept} {text}")
+        return PageSnapshot(self.url, "Title", "answered")
+
     async def tabs(self) -> PageSnapshot:
         self.world.log.append("tabs")
         return PageSnapshot("", "", f"t1 (selected): {self.url}")
@@ -256,6 +260,7 @@ def test_tool_definitions(registry: ToolRegistry) -> None:
         "santo_browser_tab_select",
         "santo_browser_tab_close",
         "santo_browser_batch",
+        "santo_browser_dialog",
     }
     assert all(t.input_schema["additionalProperties"] is False for t in tools.values())
     assert [name for name, t in tools.items() if t.read_only] == [
@@ -1003,3 +1008,11 @@ async def test_the_retry_of_a_blocked_page_names_the_tab_it_happened_in(
     session.snapshot = blocked  # type: ignore[method-assign]
     await registry.call("alpha", "santo_browser_read", {})
     assert session.asked_of == "t3"
+
+
+async def test_a_dialog_is_answered_on_the_open_page(registry: ToolRegistry, world: World) -> None:
+    await _open(registry, A)
+    await registry.call("alpha", "santo_browser_dialog", {"accept": True, "text": "Ada"})
+    assert world.log[-1] == "dialog True Ada"
+    with pytest.raises(ToolError, match="accept"):
+        await registry.call("alpha", "santo_browser_dialog", {})

@@ -214,7 +214,7 @@ class FakePage(Emitter):
     def is_closed(self) -> bool:
         return self.closed
 
-    async def close(self) -> None:
+    async def close(self, run_before_unload: bool = False) -> None:
         self.closed = True
 
     async def bring_to_front(self) -> None:
@@ -1190,7 +1190,7 @@ async def test_closing_a_tab_while_the_only_other_one_is_being_dropped(
     first = session.page
     close = first.close
 
-    async def slow_close() -> None:
+    async def slow_close(run_before_unload: bool = False) -> None:
         answered.set()  # the popup is led off scope while this one goes
         await asyncio.sleep(0.05)
         await close()

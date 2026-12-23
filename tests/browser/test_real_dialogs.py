@@ -1,0 +1,191 @@
+"""Page dialogs in the installed Chrome/Edge; opt in with SANTOBOT_BROWSER_TESTS=1."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from browser.test_batch import App, step
+from browser.web import REAL, Web
+from santobot.browser.driver import BrowserError, BrowserSession, PageSnapshot
+
+pytestmark = REAL
+
+_BUTTONS = (
+    "<title>Asks</title><p id=out>nothing</p>"
+    "<button id=confirm onclick=\"out.textContent=confirm('Delete all?')\">c</button>"
+    "<button id=prompt onclick=\"out.textContent=prompt('Your name?')\">p</button>"
+    "<button id=alert onclick=\"alert('Line one\\nLine two');out.textContent='after'\">a</button>"
+    "<button id=flood onclick=\"for(let i=0;i<9;i++)alert('again '+i);out.textContent='over'\">"
+    "f</button>"
+)
+_LEAVE = (
+    "<title>Leave</title><button id=touch>t</button><a id=away href=/next>away</a>"
+    "<script>onbeforeunload=event=>{event.preventDefault();return 'x'}</script>"
+)
+
+
+def _news(page: PageSnapshot) -> str:
+    return "\n".join(page.notes)
+
+
+@pytest.mark.parametrize(("accept", "answer"), [(True, "true"), (False, "false")])
+async def test_a_confirm_is_answered_by_the_agent(
+    web: Web, real: BrowserSession, accept: bool, answer: str
+) -> None:
+    web.pages["/"] = _BUTTONS
+    await real.goto(web.ok())
+    asked = await asyncio.wait_for(real.click("#confirm"), 15)
+    assert 'confirm dialog: "Delete all?"' in _news(asked)
+    after = await real.dialog(accept)
+    assert answer in after.text
+
+
+async def test_a_prompt_takes_the_agents_text(web: Web, real: BrowserSession) -> None:
+    web.pages["/"] = _BUTTONS
+    await real.goto(web.ok())
+    await asyncio.wait_for(real.click("#prompt"), 15)
+    assert "Ada" in (await real.dialog(True, "Ada")).text
+
+
+async def test_other_actions_wait_for_the_answer_and_other_tabs_work(
+    web: Web, real: BrowserSession
+) -> None:
+    web.pages["/"] = _BUTTONS
+    web.pages["/b"] = "<title>B</title><p>second tab</p>"
+    await real.goto(web.ok())
+    asked = await asyncio.wait_for(real.click("#alert"), 15)
+    assert '"Line one Line two"' in _news(asked)
+    for action in (
+        real.snapshot(),
+        real.click("#confirm"),
+        real.goto(web.ok("/b")),
+        real.screenshot(),
+        real.tab_close("t1"),
+    ):
+        with pytest.raises(BrowserError, match="santo_browser_dialog"):
+            await asyncio.wait_for(action, 15)
+    assert "second tab" in (await real.tab_open(web.ok("/b"))).text
+    assert "a dialog is open" in (await real.tabs()).text
+    await real.tab_select("t1")
+    assert "after" in (await real.dialog(True)).text
+
+
+async def test_a_dialog_nobody_answers_is_dismissed(web: Web, real: BrowserSession) -> None:
+    web.pages["/"] = _BUTTONS
+    real.dialog_s = 0.5
+    await real.goto(web.ok())
+    await asyncio.wait_for(real.click("#confirm"), 15)
+    await asyncio.sleep(1.5)
+    page = await real.snapshot()
+    assert "false" in page.text and "dismissed" in _news(page)
+    with pytest.raises(BrowserError, match="no dialog is open"):
+        await real.dialog(True)
+
+
+async def test_a_flood_of_dialogs_is_dismissed_after_a_few(web: Web, real: BrowserSession) -> None:
+    web.pages["/"] = _BUTTONS
+    await real.goto(web.ok())
+    asked = await asyncio.wait_for(real.click("#flood"), 15)
+    notes = [_news(asked)]
+    for _ in range(5):
+        notes.append(_news(await asyncio.wait_for(real.dialog(True), 15)))
+    assert "dialog after dialog" in "\n".join(notes)
+    assert "over" in (await real.snapshot()).text
+
+
+@pytest.mark.parametrize("move", ["goto", "reload", "back"])
+async def test_the_agents_own_move_leaves_a_page_that_asks_to_stay(
+    web: Web, real: BrowserSession, move: str
+) -> None:
+    web.pages["/start"] = "<title>Start</title>start"
+    web.pages["/"] = _LEAVE
+    web.pages["/next"] = "<title>Next</title>arrived"
+    await real.goto(web.ok("/start"))
+    await real.goto(web.ok())
+    await real.click("#touch")  # a page may only ask after a gesture
+    moves = {"goto": lambda: real.goto(web.ok("/next")), "reload": real.reload, "back": real.back}
+    page = await asyncio.wait_for(moves[move](), 15)
+    assert "asked whether to leave" in _news(page)
+    assert {"goto": "Next", "reload": "Leave", "back": "Start"}[move] == page.title
+
+
+async def test_closing_a_tab_leaves_a_page_that_asks_to_stay(
+    web: Web, real: BrowserSession
+) -> None:
+    web.pages["/"] = _LEAVE
+    await real.goto(web.ok())
+    await real.click("#touch")
+    closed = await asyncio.wait_for(real.tab_close("t1"), 15)
+    assert "asked whether to leave" in _news(closed)
+    assert "Leave" not in closed.text
+
+
+async def test_a_click_that_leaves_asks_the_agent(web: Web, real: BrowserSession) -> None:
+    web.pages["/"] = _LEAVE
+    web.pages["/next"] = "<title>Next</title>arrived"
+    await real.goto(web.ok())
+    asked = await asyncio.wait_for(real.click("#away"), 15)
+    assert "beforeunload" in _news(asked) or "leave page" in _news(asked)
+    assert (await real.dialog(True)).title == "Next"
+
+
+async def test_a_dialog_of_a_frame_outside_the_scope_is_dismissed_unread(
+    web: Web, real: BrowserSession
+) -> None:
+    web.pages["/"] = "<title>Host</title><p>host</p><iframe src='{other}/ad'></iframe>"
+    web.pages["/ad"] = "<script>setTimeout(()=>alert('SECRET-AD'),300)</script>"
+    opened = await real.goto(web.ok())
+    await asyncio.sleep(1)
+    page = await real.snapshot()
+    said = _news(opened) + _news(page)
+    assert "outside the approved sites" in said
+    assert "SECRET-AD" not in said + page.text
+
+
+async def test_a_page_with_a_password_field_does_not_give_its_dialog_text(
+    web: Web, real: BrowserSession
+) -> None:
+    web.pages["/"] = (
+        "<title>In</title><input id=pw type=password aria-label=Secret>"
+        "<button id=b onclick=\"out.textContent=confirm('HIDDEN-TEXT')\">c</button><p id=out></p>"
+    )
+    await real.goto(web.ok())
+    asked = await asyncio.wait_for(real.click("#b"), 15)
+    assert "withheld" in _news(asked) and "HIDDEN-TEXT" not in _news(asked)
+    with pytest.raises(BrowserError, match="only be dismissed") as refused:
+        await real.dialog(True)
+    assert "HIDDEN-TEXT" not in str(refused.value)
+    assert "false" in (await real.dialog(False)).text
+
+
+async def test_closing_the_browser_with_a_dialog_open_does_not_hang(
+    web: Web, real: BrowserSession
+) -> None:
+    web.pages["/"] = _BUTTONS
+    await real.goto(web.ok())
+    await asyncio.wait_for(real.click("#confirm"), 15)
+    await asyncio.wait_for(real.close(), 20)
+    assert not real.alive
+
+
+async def test_a_batch_answers_a_dialog_it_opened(web: Web, whole: App) -> None:
+    web.pages["/"] = _BUTTONS
+    text = await whole.run(
+        step("open", url=web.ok()),
+        step("click", selector="#confirm"),
+        step("dialog", accept=True),
+        step("read", selector="#out"),
+    )
+    assert text.startswith("All 4 steps ran."), text
+    assert 'confirm dialog: "Delete all?"' in text and "  true" in text
+
+
+async def test_a_batch_stops_at_a_step_on_a_page_with_a_dialog(web: Web, whole: App) -> None:
+    web.pages["/"] = _BUTTONS
+    text = await whole.run(
+        step("open", url=web.ok()), step("click", selector="#confirm"), step("read")
+    )
+    assert text.startswith("Stopped at step 3."), text
+    assert "a dialog is open" in text

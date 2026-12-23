@@ -378,6 +378,7 @@ class References:
         self._main: Any = None  # the session of the top page's process
         # (loader, backend node) of every password field seen; a new document has a new loader.
         self._secrets: set[tuple[str, int]] = set()
+        self.has_password_field = False  # whether the last look through the page found one
         # (loader, "id" or "name", value) of those: a field put in the place of one is one.
         self._names: set[tuple[str, str, str]] = set()
         self._doubtful = False  # a press may have landed elsewhere since the last snapshot
@@ -642,7 +643,7 @@ class References:
             for frame, (session, _) in frames.items():
                 roots.setdefault(session, frame)
             await self._require_small(frames, main)
-            filled = False
+            filled = found = False
             seen = 0
             for session, root in roots.items():
                 if not any(
@@ -669,10 +670,10 @@ class References:
                     if node.get("localName") != "input":
                         continue
                     loader = frames[frame][1]["loaderId"]
-                    if not filled and self._note(loader, node):
-                        filled = await self._is_filled(session, frame, loader, node)
-                    else:
-                        self._note(loader, node)
+                    if self._note(loader, node):
+                        found = True
+                        filled = filled or await self._is_filled(session, frame, loader, node)
+            self.has_password_field = found
             return filled
         finally:
             await _detach(sessions)
