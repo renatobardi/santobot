@@ -10,7 +10,7 @@ import asyncio
 import contextlib
 import json
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,6 +38,7 @@ def quoted(message: str) -> str:
 
 @dataclass
 class _Open:
+    id: str  # an answer names it, so that a late one does not reach the next
     kind: str
     message: str
     withheld: bool  # the page may hold a password, which the message could repeat
@@ -53,12 +54,14 @@ class Dialogs:
         cdp: Any,
         error: type[Exception],
         *,
+        numbers: Iterator[int],  # of the whole session: no id comes twice
         answer_s: float,
         in_scope: Callable[[str], bool],
         may_hold_password: Callable[[], bool],
         tell: Callable[[str, str], None],
     ) -> None:
         self._tab = tab
+        self._numbers = numbers
         self._cdp = cdp
         self._error = error
         self._answer_s = answer_s
@@ -74,6 +77,10 @@ class Dialogs:
     @property
     def open(self) -> bool:
         return self._current is not None
+
+    @property
+    def id(self) -> str:
+        return "" if self._current is None else self._current.id
 
     async def opened(self, event: dict[str, Any]) -> None:
         kind = str(event["type"])
@@ -101,7 +108,7 @@ class Dialogs:
         assert current is not None
         kind = "leave page? (beforeunload)" if current.kind == "beforeunload" else current.kind
         article = "an" if current.kind == "alert" else "a"
-        said = f"tab {self._tab} opened {article} {kind} dialog"
+        said = f"tab {self._tab} opened {article} {kind} dialog {current.id}"
         if current.withheld:
             return (
                 f"{said}; its text is withheld, as the page has a password field: it can only be "
@@ -111,19 +118,21 @@ class Dialogs:
             return f"{said}; accepting it leaves the page"
         return f"{said}: {quoted(current.message)}"
 
-    def refusal(self, accept: bool, text: str | None) -> str:
+    def refusal(self, dialog: str, accept: bool, text: str | None) -> str:
         """Why the open dialog cannot be given this answer, or nothing."""
         current = self._current
         assert current is not None
+        if dialog != current.id:  # what was given is not quoted back
+            return f"that dialog is gone; the one open now: {self.describe()}"
         if accept and current.withheld and current.kind in _ASKS:
             return f"it can only be dismissed: {self.describe()}"
         if text is not None and not (accept and current.kind == "prompt"):
             return "'text' only answers a prompt that is accepted"
         return ""
 
-    def take(self, accept: bool, text: str | None) -> Callable[[], Awaitable[None]]:
+    def take(self, dialog: str, accept: bool, text: str | None) -> Callable[[], Awaitable[None]]:
         """The sending of this answer to the open dialog, which is no longer held from here on."""
-        if why := self.refusal(accept, text):
+        if why := self.refusal(dialog, accept, text):
             raise DialogError(why)
         self.closed()
 
@@ -138,7 +147,7 @@ class Dialogs:
         loop = asyncio.get_running_loop()
         withheld = kind != "beforeunload" and self._may_hold_password()
         timer = loop.call_later(self._answer_s, self._expire)
-        self._current = _Open(kind, message, withheld, timer)
+        self._current = _Open(f"d{next(self._numbers)}", kind, message, withheld, timer)
         self.held.set()
         answer = (
             f"; answer with santo_browser_dialog, or it is dismissed in {self._answer_s:g} s. "

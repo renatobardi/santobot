@@ -376,6 +376,7 @@ class BrowserSession:
         self._notes: list[tuple[str, str]] = []
         self._tab_numbers = itertools.count(1)  # never reused, relaunches included
         self._ref_numbers = itertools.count(1)  # shared, so that no two tabs number alike
+        self._dialog_numbers = itertools.count(1)
 
     # The selected tab, which the actions act on: it only changes between them.
     @property
@@ -503,24 +504,24 @@ class BrowserSession:
 
         return await self._exclusive(action)
 
-    def dialog_refusal(self, accept: bool, text: str | None = None) -> str:
+    def dialog_refusal(self, dialog: str, accept: bool, text: str | None = None) -> str:
         """Why ``dialog`` would be refused as things are, or nothing. Looks at no page."""
         tab = self._selected
         if tab is None or tab.page.is_closed() or not tab.dialogs.open:
             waiting = [f"tab {t.id}" for t in self._live() if t.dialogs.open]
             there = f": one is open on {', '.join(waiting)}" if waiting else ""
             return _NO_DIALOG + there
-        return tab.dialogs.refusal(accept, text)
+        return tab.dialogs.refusal(dialog, accept, text)
 
-    async def dialog(self, accept: bool, text: str | None = None) -> PageSnapshot:
+    async def dialog(self, dialog: str, accept: bool, text: str | None = None) -> PageSnapshot:
         """Answer the dialog open on the selected tab, then return the page."""
 
         async def action() -> PageSnapshot:
             self._check_site()
-            if why := self.dialog_refusal(accept, text):
+            if why := self.dialog_refusal(dialog, accept, text):
                 raise BrowserError(why)
             assert self._selected is not None
-            send = self._selected.dialogs.take(accept, text)
+            send = self._selected.dialogs.take(dialog, accept, text)
             # As leaving: nothing can be asked of the page before the answer is given.
             return await self._run(lambda page: _bounded(send()), leaving=True)
 
@@ -1578,6 +1579,7 @@ class BrowserSession:
             name,
             cdp,
             errors,
+            numbers=self._dialog_numbers,
             answer_s=self.dialog_s,
             in_scope=self._frame_allowed,
             may_hold_password=lambda: refs.has_password_field,

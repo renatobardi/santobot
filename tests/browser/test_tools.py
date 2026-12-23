@@ -178,11 +178,11 @@ class FakeSession:
         self._load(self.world.links.get("screenshot", self.url))
         return PageSnapshot(self.url, "Title", "", png=PNG)
 
-    def dialog_refusal(self, accept: bool, text: str | None = None) -> str:
+    def dialog_refusal(self, dialog: str, accept: bool, text: str | None = None) -> str:
         return ""
 
-    async def dialog(self, accept: bool, text: str | None = None) -> PageSnapshot:
-        self.world.log.append(f"dialog {accept} {text}")
+    async def dialog(self, dialog: str, accept: bool, text: str | None = None) -> PageSnapshot:
+        self.world.log.append(f"dialog {dialog} {accept} {text}")
         return PageSnapshot(self.url, "Title", "answered")
 
     async def tabs(self) -> PageSnapshot:
@@ -1031,9 +1031,11 @@ async def test_the_retry_of_a_blocked_page_names_the_tab_it_happened_in(
 
 async def test_a_dialog_is_answered_on_the_open_page(registry: ToolRegistry, world: World) -> None:
     await _open(registry, A)
-    await registry.call("alpha", "santo_browser_dialog", {"accept": True, "text": "Ada"})
-    assert world.log[-1] == "dialog True Ada"
-    with pytest.raises(ToolError, match="accept"):
+    await registry.call(
+        "alpha", "santo_browser_dialog", {"id": "d1", "accept": True, "text": "Ada"}
+    )
+    assert world.log[-1] == "dialog d1 True Ada"
+    with pytest.raises(ToolError, match="'id'"):
         await registry.call("alpha", "santo_browser_dialog", {})
 
 

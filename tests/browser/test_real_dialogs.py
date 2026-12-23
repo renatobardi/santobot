@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable
 
 import pytest
 
@@ -26,6 +27,14 @@ _LEAVE = (
 )
 
 
+def _answer(
+    session: BrowserSession, accept: bool, text: str | None = None
+) -> Awaitable[PageSnapshot]:
+    """To whatever dialog is open on the selected tab."""
+    assert session._selected is not None
+    return session.dialog(session._selected.dialogs.id, accept, text)
+
+
 def _news(page: PageSnapshot) -> str:
     return "\n".join(page.notes)
 
@@ -37,8 +46,8 @@ async def test_a_confirm_is_answered_by_the_agent(
     web.pages["/"] = _BUTTONS
     await real.goto(web.ok())
     asked = await asyncio.wait_for(real.click("#confirm"), 15)
-    assert 'confirm dialog: "Delete all?"' in _news(asked)
-    after = await real.dialog(accept)
+    assert 'confirm dialog d1: "Delete all?"' in _news(asked)
+    after = await _answer(real, accept)
     assert answer in after.text
 
 
@@ -46,7 +55,7 @@ async def test_a_prompt_takes_the_agents_text(web: Web, real: BrowserSession) ->
     web.pages["/"] = _BUTTONS
     await real.goto(web.ok())
     await asyncio.wait_for(real.click("#prompt"), 15)
-    assert "Ada" in (await real.dialog(True, "Ada")).text
+    assert "Ada" in (await _answer(real, True, "Ada")).text
 
 
 async def test_other_actions_wait_for_the_answer_and_other_tabs_work(
@@ -69,7 +78,7 @@ async def test_other_actions_wait_for_the_answer_and_other_tabs_work(
     assert "second tab" in (await real.tab_open(web.ok("/b"))).text
     assert "a dialog is open" in (await real.tabs()).text
     await real.tab_select("t1")
-    assert "after" in (await real.dialog(True)).text
+    assert "after" in (await _answer(real, True)).text
 
 
 async def test_a_dialog_nobody_answers_is_dismissed(web: Web, real: BrowserSession) -> None:
@@ -81,7 +90,7 @@ async def test_a_dialog_nobody_answers_is_dismissed(web: Web, real: BrowserSessi
     page = await real.snapshot()
     assert "false" in page.text and "dismissed" in _news(page)
     with pytest.raises(BrowserError, match="no dialog is open"):
-        await real.dialog(True)
+        await _answer(real, True)
 
 
 async def test_a_flood_of_dialogs_is_dismissed_after_a_few(web: Web, real: BrowserSession) -> None:
@@ -90,7 +99,7 @@ async def test_a_flood_of_dialogs_is_dismissed_after_a_few(web: Web, real: Brows
     asked = await asyncio.wait_for(real.click("#flood"), 15)
     notes = [_news(asked)]
     for _ in range(5):
-        notes.append(_news(await asyncio.wait_for(real.dialog(True), 15)))
+        notes.append(_news(await asyncio.wait_for(_answer(real, True), 15)))
     assert "dialog after dialog" in "\n".join(notes)
     assert "over" in (await real.snapshot()).text
 
@@ -128,7 +137,7 @@ async def test_a_click_that_leaves_asks_the_agent(web: Web, real: BrowserSession
     await real.goto(web.ok())
     asked = await asyncio.wait_for(real.click("#away"), 15)
     assert "beforeunload" in _news(asked) or "leave page" in _news(asked)
-    assert (await real.dialog(True)).title == "Next"
+    assert (await _answer(real, True)).title == "Next"
 
 
 async def test_a_dialog_of_a_frame_outside_the_scope_is_dismissed_unread(
@@ -155,9 +164,9 @@ async def test_a_page_with_a_password_field_does_not_give_its_dialog_text(
     asked = await asyncio.wait_for(real.click("#b"), 15)
     assert "withheld" in _news(asked) and "HIDDEN-TEXT" not in _news(asked)
     with pytest.raises(BrowserError, match="only be dismissed") as refused:
-        await real.dialog(True)
+        await _answer(real, True)
     assert "HIDDEN-TEXT" not in str(refused.value)
-    assert "false" in (await real.dialog(False)).text
+    assert "false" in (await _answer(real, False)).text
 
 
 async def test_closing_the_browser_with_a_dialog_open_does_not_hang(
@@ -175,11 +184,11 @@ async def test_a_batch_answers_a_dialog_it_opened(web: Web, whole: App) -> None:
     text = await whole.run(
         step("open", url=web.ok()),
         step("click", selector="#confirm"),
-        step("dialog", accept=True),
+        step("dialog", id="d1", accept=True),
         step("read", selector="#out"),
     )
     assert text.startswith("All 4 steps ran."), text
-    assert 'confirm dialog: "Delete all?"' in text and "  true" in text
+    assert 'confirm dialog d1: "Delete all?"' in text and "  true" in text
 
 
 async def test_a_batch_stops_at_a_step_on_a_page_with_a_dialog(web: Web, whole: App) -> None:
@@ -194,8 +203,9 @@ async def test_a_batch_stops_at_a_step_on_a_page_with_a_dialog(web: Web, whole: 
 @pytest.mark.parametrize(
     ("steps", "answer", "said"),
     [
-        (0, {"accept": True}, "no dialog is open"),
-        (1, {"accept": False, "text": "Ada"}, "only answers a prompt"),
+        (0, {"id": "d1", "accept": True}, "no dialog is open"),
+        (1, {"id": "d1", "accept": False, "text": "Ada"}, "only answers a prompt"),
+        (1, {"id": "d9", "accept": True}, "that dialog is gone"),
     ],
 )
 async def test_a_dialog_answer_that_would_be_refused_asks_nobody(
@@ -214,3 +224,25 @@ async def test_a_dialog_answer_that_would_be_refused_asks_nobody(
     text, failed = await whole.during_turn(turn)
     assert failed and said in text, text
     assert not whole.core.approvals.pending()
+
+
+async def test_a_late_answer_does_not_reach_the_next_dialog(web: Web, whole: App) -> None:
+    web.pages["/"] = (
+        "<button id=b onclick=\"out.textContent=confirm('first')+' '+confirm('second')\">c</button>"
+        "<p id=out></p>"
+    )
+
+    async def turn() -> list[str]:
+        invoke = whole.core.tools.invoke
+        await invoke(whole.agent, "santo_browser_open", {"url": web.ok()})
+        said = [await invoke(whole.agent, "santo_browser_click", {"selector": "#b"})]
+        for given in ("d1", "d1", "d2"):
+            answer = {"id": given, "accept": given == "d2"}
+            said.append(await invoke(whole.agent, "santo_browser_dialog", answer))
+        said.append(await invoke(whole.agent, "santo_browser_read", {"selector": "#out"}))
+        return [str(result) for result, _ in said]
+
+    click, first, late, second, out = await whole.during_turn(turn)
+    assert 'dialog d1: "first"' in click and 'dialog d2: "second"' in first, (click, first)
+    assert "that dialog is gone" in late and 'dialog d2: "second"' in late, late
+    assert "false true" in out, (second, out)

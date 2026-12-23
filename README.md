@@ -108,7 +108,7 @@ selecionada; no máximo 2 imagens vão anexadas.
 
 **Diálogos do site.** `alert`, `confirm`, `prompt` e "sair da página?" não travam nem são
 respondidos sozinhos: a ação que abriu um volta com o tipo e o texto, e o agente responde com
-`santo_browser_dialog`. Enquanto está aberto, nada mais age naquela aba (as outras seguem). Sem
+`santo_browser_dialog`, citando o id dele (resposta atrasada não cai no diálogo seguinte). Enquanto está aberto, nada mais age naquela aba (as outras seguem). Sem
 resposta em 30 s é recusado; depois de 5 seguidos em um minuto, os próximos também. O de quadro de
 site não aprovado é recusado sem ser lido. "Sair da página?" é aceito quando o próprio agente manda
 navegar, recarregar, voltar ou fechar a aba. Numa página com campo de senha o texto não é mostrado e
