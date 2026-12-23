@@ -43,6 +43,9 @@ class FakeNative:
     def mouse_event(self, kind: int, x: int, y: int, button: int) -> dict[str, Any]:
         return {"mouse": kind, "at": (x, y), "button": button}
 
+    def scroll_event(self, vertical: int, horizontal: int) -> dict[str, Any]:
+        return {"scroll": (vertical, horizontal)}
+
     def set_click_state(self, event: dict[str, Any], count: int) -> None:
         event["clicks"] = count
 
@@ -229,6 +232,10 @@ def test_real_native_builds_events_without_posting() -> None:
     native.set_click_state(click, 2)
     assert quartz.CGEventGetIntegerValueField(click, quartz.kCGMouseEventClickState) == 2
     assert tuple(quartz.CGEventGetLocation(click)) == (5.0, 6.0)
+    scroll = native.scroll_event(3, -2)
+    assert quartz.CGEventGetIntegerValueField(scroll, quartz.kCGScrollWheelEventDeltaAxis1) == 3
+    assert quartz.CGEventGetIntegerValueField(scroll, quartz.kCGScrollWheelEventDeltaAxis2) == -2
+    assert (quartz.kCGEventMouseMoved, quartz.kCGEventLeftMouseDragged) == (5, 6)
 
 
 def window(
@@ -369,3 +376,73 @@ def test_native_reads_the_window_list_and_screen() -> None:
     assert native.visible_frame() == (0, 25, 1470, 861)
     assert native.bundle_id_of(7) == "com.example"
     assert native.bundle_id_of(8) is None
+
+
+def moved(x: int, y: int) -> dict[str, Any]:
+    return {"mouse": 5, "at": (x, y), "button": 0, "flags": 0}
+
+
+def test_move() -> None:
+    backend, native = make()
+    backend.move(3, 4)
+    assert native.posted == [moved(3, 4)]
+
+
+@pytest.mark.parametrize(
+    ("direction", "wheels"),
+    [("up", (5, 0)), ("down", (-5, 0)), ("left", (0, 5)), ("right", (0, -5))],
+)
+def test_scroll(direction: str, wheels: tuple[int, int]) -> None:
+    backend, native = make()
+    backend.scroll(3, 4, direction, 5)
+    assert native.posted == [moved(3, 4), {"scroll": wheels, "flags": 0}]
+
+
+def test_drag() -> None:
+    backend, native = make()
+    backend.drag([(1, 2), (3, 4), (5, 6)], 0.0)
+
+    def event(kind: int, x: int, y: int) -> dict[str, Any]:
+        return {"mouse": kind, "at": (x, y), "button": 0, "flags": 0}
+
+    assert native.posted == [
+        moved(1, 2),
+        event(1, 1, 2),
+        event(6, 3, 4),
+        event(6, 5, 6),
+        event(2, 5, 6),
+    ]
+
+
+def test_drag_releases_the_button_if_it_fails_midway() -> None:
+    backend, native = make()
+    post = native.post
+
+    def failing(event: dict[str, Any]) -> None:
+        if event.get("at") == (5, 6) and event["mouse"] == 6:
+            raise RuntimeError("boom")
+        post(event)
+
+    native.post = failing  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        backend.drag([(1, 2), (3, 4), (5, 6)], 0.0)
+    assert native.posted[-1]["mouse"] == 2 and native.posted[-1]["at"] == (3, 4)
+
+
+def test_drag_takes_the_time_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    slept: list[float] = []
+    monkeypatch.setattr(macos.time, "sleep", slept.append)
+    make()[0].drag([(1, 2), (3, 4), (5, 6)], 0.5)
+    assert slept == [0.25, 0.25]
+
+
+def test_pointer_actions_need_accessibility() -> None:
+    backend, native = make(trusted=False)
+    for action in (
+        lambda: backend.move(1, 1),
+        lambda: backend.scroll(1, 1, "up", 1),
+        lambda: backend.drag([(1, 1), (2, 2)], 0.0),
+    ):
+        with pytest.raises(ComputerUnavailable, match="Conceda Acessibilidade"):
+            action()
+    assert native.posted == []

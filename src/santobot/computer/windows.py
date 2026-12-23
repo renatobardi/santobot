@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ntpath
 import sys
+import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -15,11 +16,16 @@ from santobot.computer.backend import (
     ComputerUnavailable,
     matches_shortcut,
     validate_button,
+    validate_direction,
     validate_key,
 )
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _GA_ROOT = 2
+_MOUSEEVENTF_WHEEL, _MOUSEEVENTF_HWHEEL = 0x0800, 0x1000
+_WHEEL_DELTA = 120  # one notch
+# Notches as (horizontal, sign): positive is up and right.
+_WHEEL = {"up": (False, 1), "down": (False, -1), "left": (True, -1), "right": (True, 1)}
 
 # Task switching, Start menu, task manager and the security screen; "cmd" (Win) is always one.
 _SYSTEM_SHORTCUTS = (
@@ -106,6 +112,27 @@ class WindowsNative:
     def double_click(self, button: str, coords: tuple[int, int]) -> None:
         self._mouse.double_click(button=button, coords=coords)
 
+    def move(self, coords: tuple[int, int]) -> None:
+        self._mouse.move(coords=coords)
+
+    def press(self, coords: tuple[int, int]) -> None:
+        self._mouse.press(button="left", coords=coords)
+
+    def release(self, coords: tuple[int, int]) -> None:
+        self._mouse.release(button="left", coords=coords)
+
+    def wheel(self, delta: int, *, horizontal: bool) -> None:
+        if sys.platform != "win32":
+            return
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32")
+        dword = wintypes.DWORD
+        user32.mouse_event.argtypes = [dword, dword, dword, wintypes.LONG, ctypes.c_void_p]
+        user32.mouse_event.restype = None
+        flag = _MOUSEEVENTF_HWHEEL if horizontal else _MOUSEEVENTF_WHEEL
+        user32.mouse_event(flag, 0, 0, delta, None)
+
     def send_keys(self, keys: str, *, vk_packet: bool) -> None:
         self._keyboard.send_keys(keys, pause=0.01, vk_packet=vk_packet)
 
@@ -167,6 +194,26 @@ class WindowsBackend:
         validate_button(button)
         action = self._native.double_click if double else self._native.click
         action(button, (x, y))
+
+    def move(self, x: int, y: int) -> None:
+        self._native.move((x, y))
+
+    def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
+        validate_direction(direction)
+        horizontal, sign = _WHEEL[direction]
+        self.move(x, y)  # the wheel turns whatever is under the pointer
+        self._native.wheel(sign * amount * _WHEEL_DELTA, horizontal=horizontal)
+
+    def drag(self, path: Sequence[tuple[int, int]], duration: float) -> None:
+        self._native.press(path[0])
+        reached = path[0]
+        try:
+            for point in path[1:]:
+                time.sleep(duration / (len(path) - 1))
+                self._native.move(point)
+                reached = point
+        finally:
+            self._native.release(reached)  # never leave the button held
 
     def type_text(self, text: str) -> None:
         self._native.send_keys(escape_send_keys(text), vk_packet=True)

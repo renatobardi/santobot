@@ -7,7 +7,8 @@ rules wait for a human. An app that passes the gate stays approved for that agen
 process ends or ``forget_agent`` is called, and nothing happens if another app is in front by the
 time the action would run. System-wide shortcuts are refused outright, and so is a click on a
 window that is not the approved app's (Dock, menu bar, another app), whenever the backend can
-tell.
+tell. Moving, scrolling and dragging are stricter: every point they touch must be known to be the
+approved app's, and the screen corners are refused (hot corners act on the system).
 
 Approval of an app is not approval of what is on its screen: the SantoBot approvals panel must
 never be approvable by such a click, since an agent allowed to use a browser app could otherwise
@@ -18,13 +19,16 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import math
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from santobot.audit import Audit
 from santobot.computer.backend import (
     BUTTONS,
+    DIRECTIONS,
     MODIFIERS,
     AppInfo,
     ComputerUnavailable,
@@ -40,6 +44,11 @@ from santobot.tools import JsonDict, Tool, ToolError, ToolRegistry
 _MAX_TEXT = 2000
 _PREVIEW = 200
 _KEEP_SHOTS = 20
+_MAX_SCROLL = 20  # wheel notches
+_MAX_DRAG = 2000  # screen points, in a straight line
+_MAX_DRAG_MS = 3000
+_DRAG_STEPS = 20
+_CORNER = 2  # screen points
 _SCOPE_NOTE = (
     " Acts on the application in front; apps without an App(...) permission rule (bundle id "
     "on macOS, exe name on Windows) wait for human approval, once per session. If another app "
@@ -47,16 +56,22 @@ _SCOPE_NOTE = (
 )
 
 
+class _ForeignPointError(ToolError):
+    """The window at a point is not the approved app's, or cannot be told."""
+
+
 class ComputerController:
     def __init__(
         self,
         *,
         gate: Gate,
+        audit: Audit,
         shots_dir: Path,
         backend_factory: Callable[[], InputBackend] = load_backend,
         capture: Callable[..., bytes] = capture_png,
     ) -> None:
         self._gate = gate
+        self._audit = audit
         self._shots_dir = shots_dir
         self._backend_factory = backend_factory
         self._capture = capture
@@ -93,18 +108,72 @@ class ComputerController:
 
     async def click(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
-        x, y = to_screen(arguments["x"], arguments["y"], self._scales.get(agent_id, 1.0))
+        x, y = self._on_screen(agent_id, backend, arguments["x"], arguments["y"])
         button = arguments.get("button", "left")
         double = arguments.get("double", False)
-        width, height = backend.screen_size()
-        if not (0 <= x < width and 0 <= y < height):
-            raise ToolError(f"coordenadas fora da tela: ({x}, {y}) em {width}x{height}")
         detail = {"x": x, "y": y, "button": button, "double": double}
         app = await self._authorize(agent_id, backend, "santo_screen_click", detail)
         await self._send(
-            backend, app, lambda: backend.click(x, y, button=button, double=double), at=(x, y)
+            backend, app, lambda: backend.click(x, y, button=button, double=double), [(x, y)]
         )
         return f"Clicked at screen position ({x}, {y})."
+
+    async def move(self, agent_id: str, arguments: JsonDict) -> str:
+        backend = self._load()
+        x, y = self._point(agent_id, backend, arguments["x"], arguments["y"])
+        await self._pointer_action(
+            agent_id,
+            backend,
+            "santo_screen_move",
+            {"x": x, "y": y},
+            lambda: backend.move(x, y),
+            [(x, y)],
+        )
+        return f"Moved the pointer to screen position ({x}, {y})."
+
+    async def scroll(self, agent_id: str, arguments: JsonDict) -> str:
+        backend = self._load()
+        x, y = self._point(agent_id, backend, arguments["x"], arguments["y"])
+        direction, amount = arguments["direction"], arguments.get("amount", 3)
+        await self._pointer_action(
+            agent_id,
+            backend,
+            "santo_screen_scroll",
+            {"x": x, "y": y, "direction": direction, "amount": amount},
+            lambda: backend.scroll(x, y, direction, amount),
+            [(x, y)],
+        )
+        return f"Scrolled {direction} {amount} at screen position ({x}, {y})."
+
+    async def drag(self, agent_id: str, arguments: JsonDict) -> str:
+        backend = self._load()
+        x, y = self._point(agent_id, backend, arguments["x"], arguments["y"])
+        to_x, to_y = self._point(agent_id, backend, arguments["to_x"], arguments["to_y"])
+        if math.dist((x, y), (to_x, to_y)) > _MAX_DRAG:
+            raise ToolError(f"arrasto longo demais: o máximo é {_MAX_DRAG} pontos")
+        path = [
+            (
+                x + round((to_x - x) * step / _DRAG_STEPS),
+                y + round((to_y - y) * step / _DRAG_STEPS),
+            )
+            for step in range(_DRAG_STEPS + 1)
+        ]
+        duration = arguments.get("duration_ms", 300) / 1000
+        try:
+            await self._pointer_action(
+                agent_id,
+                backend,
+                "santo_screen_drag",
+                {"x": x, "y": y, "to_x": to_x, "to_y": to_y},
+                lambda: backend.drag(path, duration),
+                # The ends first: they are what the refusal should name.
+                [path[0], path[-1], *path[1:-1]],
+            )
+        except _ForeignPointError as error:
+            raise ToolError(
+                f"arrasto recusado: ele precisa ficar inteiro no app aprovado; {error}"
+            ) from error
+        return f"Dragged from ({x}, {y}) to ({to_x}, {to_y})."
 
     async def type_text(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
@@ -168,25 +237,67 @@ class ComputerController:
         except ComputerUnavailable as error:
             raise ToolError(str(error)) from error
 
+    def _on_screen(self, agent_id: str, backend: InputBackend, x: int, y: int) -> tuple[int, int]:
+        """Screen position of a point of the agent's last screenshot."""
+        x, y = to_screen(x, y, self._scales.get(agent_id, 1.0))
+        width, height = backend.screen_size()
+        if not (0 <= x < width and 0 <= y < height):
+            raise ToolError(f"coordenadas fora da tela: ({x}, {y}) em {width}x{height}")
+        return x, y
+
+    def _point(self, agent_id: str, backend: InputBackend, x: int, y: int) -> tuple[int, int]:
+        x, y = self._on_screen(agent_id, backend, x, y)
+        width, height = backend.screen_size()
+        if min(x, width - 1 - x) < _CORNER and min(y, height - 1 - y) < _CORNER:
+            raise ToolError("canto da tela: atalho de sistema não permitido")
+        return x, y
+
+    async def _pointer_action(
+        self,
+        agent_id: str,
+        backend: InputBackend,
+        tool: str,
+        detail: JsonDict,
+        post: Callable[[], None],
+        points: Sequence[tuple[int, int]],
+    ) -> None:
+        app = await self._authorize(agent_id, backend, tool, detail)
+        record = (agent_id, {"tool": tool, "app": app.bundle_id or app.name, **detail})
+        await self._send(backend, app, post, points, strict=True, record=record)
+
     async def _send(
         self,
         backend: InputBackend,
         app: AppInfo,
         post: Callable[[], None],
+        points: Sequence[tuple[int, int]] = (),
         *,
-        at: tuple[int, int] | None = None,
+        strict: bool = False,
+        record: tuple[str, JsonDict] | None = None,
     ) -> None:
         async with self._input_lock:
             self._require_front(backend, app)  # again: waiting for the lock takes time
             try:
-                if at is not None:
-                    owner = backend.window_owner_at(*at)
-                    target = app.bundle_id or app.name
-                    if owner is not None and owner.casefold() != target.casefold():
-                        raise ToolError(f"o ponto {at} pertence a {owner}, não a {app.name}")
+                for point in points:
+                    self._require_owner(backend, app, point, strict=strict)
+                if record is not None:
+                    self._record(*record)
                 await self._post(post)
             except (ComputerUnavailable, ValueError) as error:
                 raise ToolError(str(error)) from error
+
+    def _require_owner(
+        self, backend: InputBackend, app: AppInfo, point: tuple[int, int], *, strict: bool
+    ) -> None:
+        owner = backend.window_owner_at(*point)
+        if owner is None:
+            if strict:
+                raise _ForeignPointError(f"não foi possível identificar a janela no ponto {point}")
+        elif owner.casefold() != (app.bundle_id or app.name).casefold():
+            raise _ForeignPointError(f"o ponto {point} pertence a {owner}, não a {app.name}")
+
+    def _record(self, agent_id: str, payload: JsonDict) -> None:
+        self._audit.record("computer.action", agent_id=agent_id, payload=payload)
 
     async def _post(self, post: Callable[[], None]) -> None:
         def sent(_: asyncio.Future[None]) -> None:
@@ -268,6 +379,48 @@ def register_computer_tools(registry: ToolRegistry, controller: ComputerControll
                 "key",
             ),
             controller.press_key,
+        ),
+        (
+            "santo_screen_scroll",
+            "Turn the mouse wheel with the pointer at x, y (pixels of your last "
+            "santo_screen_capture image). amount is in wheel notches.",
+            _schema(
+                {
+                    "x": coordinate,
+                    "y": coordinate,
+                    "direction": {"type": "string", "enum": list(DIRECTIONS)},
+                    "amount": {"type": "integer", "minimum": 1, "maximum": _MAX_SCROLL},
+                },
+                "x",
+                "y",
+                "direction",
+            ),
+            controller.scroll,
+        ),
+        (
+            "santo_screen_move",
+            "Move the pointer to x, y, in pixels of your last santo_screen_capture image.",
+            _schema({"x": coordinate, "y": coordinate}, "x", "y"),
+            controller.move,
+        ),
+        (
+            "santo_screen_drag",
+            "Drag with the left button from x, y to to_x, to_y, in pixels of your last "
+            "santo_screen_capture image. Both ends must be in the same application.",
+            _schema(
+                {
+                    "x": coordinate,
+                    "y": coordinate,
+                    "to_x": coordinate,
+                    "to_y": coordinate,
+                    "duration_ms": {"type": "integer", "minimum": 0, "maximum": _MAX_DRAG_MS},
+                },
+                "x",
+                "y",
+                "to_x",
+                "to_y",
+            ),
+            controller.drag,
         ),
     )
     for name, description, schema, handler in tools:

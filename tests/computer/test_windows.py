@@ -25,6 +25,18 @@ class FakeNative:
     def double_click(self, button: str, coords: tuple[int, int]) -> None:
         self.calls.append(("double_click", button, coords))
 
+    def move(self, coords: tuple[int, int]) -> None:
+        self.calls.append(("move", coords))
+
+    def press(self, coords: tuple[int, int]) -> None:
+        self.calls.append(("press", coords))
+
+    def release(self, coords: tuple[int, int]) -> None:
+        self.calls.append(("release", coords))
+
+    def wheel(self, delta: int, *, horizontal: bool) -> None:
+        self.calls.append(("wheel", delta, horizontal))
+
     def send_keys(self, keys: str, *, vk_packet: bool) -> None:
         self.calls.append(("send_keys", keys, vk_packet))
 
@@ -145,3 +157,39 @@ def test_system_shortcuts(key: str, modifiers: list[str]) -> None:
 )
 def test_app_shortcuts(key: str, modifiers: list[str]) -> None:
     assert not windows.WindowsBackend(FakeNative()).is_system_shortcut(key, modifiers)
+
+
+@pytest.mark.parametrize(
+    ("direction", "delta", "horizontal"),
+    [("up", 360, False), ("down", -360, False), ("right", 360, True), ("left", -360, True)],
+)
+def test_scroll(direction: str, delta: int, horizontal: bool) -> None:
+    native = FakeNative()
+    windows.WindowsBackend(native).scroll(3, 4, direction, 3)
+    assert native.calls == [("move", (3, 4)), ("wheel", delta, horizontal)]
+
+
+def test_move_and_drag() -> None:
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    backend.move(1, 1)
+    backend.drag([(1, 2), (3, 4), (5, 6)], 0.0)
+    assert native.calls == [
+        ("move", (1, 1)),
+        ("press", (1, 2)),
+        ("move", (3, 4)),
+        ("move", (5, 6)),
+        ("release", (5, 6)),
+    ]
+
+
+def test_drag_releases_the_button_if_it_fails_midway() -> None:
+    native = FakeNative()
+
+    def failing(coords: tuple[int, int]) -> None:
+        raise RuntimeError("boom")
+
+    native.move = failing  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        windows.WindowsBackend(native).drag([(1, 2), (3, 4)], 0.0)
+    assert native.calls == [("press", (1, 2)), ("release", (1, 2))]

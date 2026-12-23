@@ -21,12 +21,25 @@ EDITOR = AppInfo("TextEdit", "com.apple.TextEdit")
 TERMINAL = AppInfo("Terminal", "com.apple.Terminal")
 MOVED = "o app em primeiro plano mudou para Terminal; traga TextEdit para frente e tente de novo"
 NEEDS_AX = "Conceda Acessibilidade ao SantoBot"
-NAMES = ["santo_screen_capture", "santo_screen_click", "santo_screen_type", "santo_screen_key"]
+NAMES = [
+    "santo_screen_capture",
+    "santo_screen_click",
+    "santo_screen_type",
+    "santo_screen_key",
+    "santo_screen_scroll",
+    "santo_screen_move",
+    "santo_screen_drag",
+]
 INPUTS: list[tuple[str, dict[str, Any]]] = [
     ("santo_screen_click", {"x": 1, "y": 2}),
     ("santo_screen_type", {"text": "oi"}),
     ("santo_screen_key", {"key": "enter"}),
+    ("santo_screen_scroll", {"x": 10, "y": 40, "direction": "down"}),
+    ("santo_screen_move", {"x": 10, "y": 40}),
+    ("santo_screen_drag", {"x": 10, "y": 40, "to_x": 50, "to_y": 60}),
 ]
+# Actions that need the window under every point they touch to be the approved app's.
+POINTED = INPUTS[3:]
 
 
 class FakeBackend:
@@ -34,13 +47,14 @@ class FakeBackend:
         self.app = EDITOR
         self.trusted = True
         self.events: list[tuple[Any, ...]] = []
-        self.owner: str | None = None  # of the window under the pointer; None = unknown
+        self.owner: str | None = EDITOR.bundle_id  # of the window under a point; None = unknown
+        self.owners: dict[tuple[int, int], str | None] = {}  # exceptions, point by point
         self.hit_tests: list[tuple[int, int]] = []
         self.system: set[tuple[str, tuple[str, ...]]] = set()
 
     def window_owner_at(self, x: int, y: int) -> str | None:
         self.hit_tests.append((x, y))
-        return self.owner
+        return self.owners.get((x, y), self.owner)
 
     def is_system_shortcut(self, key: str, modifiers: Sequence[str] = ()) -> bool:
         return (key, tuple(modifiers)) in self.system
@@ -69,6 +83,15 @@ class FakeBackend:
         validate_key(key, modifiers)
         self._post("key", key, tuple(modifiers))
 
+    def move(self, x: int, y: int) -> None:
+        self._post("move", x, y)
+
+    def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
+        self._post("scroll", x, y, direction, amount)
+
+    def drag(self, path: Sequence[tuple[int, int]], duration: float) -> None:
+        self._post("drag", tuple(path), duration)
+
 
 class FakeGate:
     def __init__(self, backend: FakeBackend) -> None:
@@ -94,6 +117,16 @@ class FakeGate:
             self.backend.app = self.switch_to
 
 
+class FakeAudit:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, str | None, dict[str, Any]]] = []
+
+    def record(
+        self, kind: str, *, agent_id: str | None = None, payload: Mapping[str, Any] | None = None
+    ) -> None:
+        self.events.append((kind, agent_id, dict(payload or {})))
+
+
 def fake_png(width: int, height: int) -> bytes:
     return b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", width, height)
 
@@ -102,11 +135,13 @@ class Rig:
     def __init__(self, tmp_path: Path) -> None:
         self.backend = FakeBackend()
         self.gate = FakeGate(self.backend)
+        self.audit = FakeAudit()
         self.shots = tmp_path / "shots"
         self.captures = 0
         self.image = (735, 478)
         self.controller = ComputerController(
             gate=self.gate,
+            audit=self.audit,  # type: ignore[arg-type]
             shots_dir=self.shots,
             backend_factory=lambda: self.backend,
             capture=self.capture,
@@ -206,7 +241,7 @@ async def test_unavailable_backend(tmp_path: Path) -> None:
         raise ComputerUnavailable("instale o extra")
 
     controller = ComputerController(
-        gate=FakeGate(FakeBackend()), shots_dir=tmp_path, backend_factory=factory
+        gate=FakeGate(FakeBackend()), audit=FakeAudit(), shots_dir=tmp_path, backend_factory=factory
     )
     registry = ToolRegistry()
     register_computer_tools(registry, controller)
@@ -220,7 +255,11 @@ async def test_unavailable_capture(rig: Rig, tmp_path: Path) -> None:
         raise ComputerUnavailable("sem permissão de tela")
 
     controller = ComputerController(
-        gate=rig.gate, shots_dir=tmp_path, backend_factory=lambda: rig.backend, capture=broken
+        gate=rig.gate,
+        audit=FakeAudit(),
+        shots_dir=tmp_path,
+        backend_factory=lambda: rig.backend,
+        capture=broken,
     )
     registry = ToolRegistry()
     register_computer_tools(registry, controller)
@@ -381,7 +420,7 @@ async def test_forget_agent_during_an_approval_is_not_undone(rig: Rig) -> None:
 
     gate = ForgettingGate(rig.backend)
     controller = ComputerController(
-        gate=gate, shots_dir=rig.shots, backend_factory=lambda: rig.backend
+        gate=gate, audit=FakeAudit(), shots_dir=rig.shots, backend_factory=lambda: rig.backend
     )
     registry = ToolRegistry()
     register_computer_tools(registry, controller)
@@ -539,3 +578,136 @@ async def test_a_failed_input_counts_too(rig: Rig) -> None:
     with pytest.raises(ToolError):
         await rig.call("santo_screen_type", {"text": "oi"})
     assert rig.controller.last_input_at() is not None
+
+
+# --- scroll, move, drag -------------------------------------------------------------------------
+
+
+def path_of(event: tuple[Any, ...]) -> tuple[tuple[int, int], ...]:
+    assert event[0] == "drag"
+    return event[1]  # type: ignore[no-any-return]
+
+
+async def test_scroll(rig: Rig) -> None:
+    result = await rig.call(
+        "santo_screen_scroll", {"x": 10, "y": 40, "direction": "up", "amount": 5}
+    )
+    assert result == "Scrolled up 5 at screen position (10, 40)."
+    assert rig.backend.events == [("scroll", 10, 40, "up", 5)]
+    assert rig.backend.hit_tests == [(10, 40)]
+    assert rig.gate.calls[0][1] == Action(RuleKind.APP, "com.apple.TextEdit")
+    assert rig.gate.calls[0][3]["action"] == "santo_screen_scroll"
+
+
+async def test_scroll_amount_defaults_to_3(rig: Rig) -> None:
+    await rig.call("santo_screen_scroll", {"x": 10, "y": 40, "direction": "left"})
+    assert rig.backend.events == [("scroll", 10, 40, "left", 3)]
+
+
+async def test_move(rig: Rig) -> None:
+    result = await rig.call("santo_screen_move", {"x": 10, "y": 40})
+    assert result == "Moved the pointer to screen position (10, 40)."
+    assert rig.backend.events == [("move", 10, 40)]
+    assert rig.backend.hit_tests == [(10, 40)]
+
+
+async def test_drag(rig: Rig) -> None:
+    result = await rig.call(
+        "santo_screen_drag", {"x": 10, "y": 40, "to_x": 210, "to_y": 140, "duration_ms": 500}
+    )
+    assert result == "Dragged from (10, 40) to (210, 140)."
+    [event] = rig.backend.events
+    path = path_of(event)
+    assert path[0] == (10, 40) and path[-1] == (210, 140) and len(path) == 21
+    assert event[2] == 0.5
+    assert set(path) <= set(rig.backend.hit_tests)  # every point it touches
+    assert rig.gate.calls[0][3]["to_x"] == 210
+
+
+async def test_new_actions_use_coordinates_of_the_last_screenshot(rig: Rig) -> None:
+    await rig.call("santo_screen_capture", {})  # 2 screen points per image pixel
+    await rig.call("santo_screen_scroll", {"x": 10, "y": 20, "direction": "down"})
+    await rig.call("santo_screen_move", {"x": 10, "y": 20})
+    await rig.call("santo_screen_drag", {"x": 10, "y": 20, "to_x": 30, "to_y": 40})
+    scroll, move, drag = rig.backend.events
+    assert scroll[1:3] == move[1:3] == (20, 40)
+    assert (path_of(drag)[0], path_of(drag)[-1]) == ((20, 40), (60, 80))
+
+
+@pytest.mark.parametrize("owner", ["com.apple.dock", "com.apple.Terminal", None])
+@pytest.mark.parametrize(("name", "arguments"), POINTED)
+async def test_point_outside_the_approved_apps_window(
+    rig: Rig, name: str, arguments: dict[str, Any], owner: str | None
+) -> None:
+    rig.backend.owner = owner
+    with pytest.raises(ToolError, match=r"pertence a|identificar a janela"):
+        await rig.call(name, arguments)
+    assert rig.backend.events == []
+    assert rig.audit.events == []
+
+
+@pytest.mark.parametrize("end", ["start", "end", "middle"])
+async def test_drag_across_applications_is_refused_without_a_second_approval(
+    rig: Rig, end: str
+) -> None:
+    point = {"start": (10, 40), "end": (210, 140), "middle": (110, 90)}[end]
+    rig.backend.owners[point] = TERMINAL.bundle_id
+    with pytest.raises(ToolError, match=r"arrasto recusado.*com\.apple\.Terminal"):
+        await rig.call("santo_screen_drag", {"x": 10, "y": 40, "to_x": 210, "to_y": 140})
+    assert rig.backend.events == []
+    assert [call[1].target for call in rig.gate.calls] == ["com.apple.TextEdit"]
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("santo_screen_move", {"x": 0, "y": 0}),
+        ("santo_screen_move", {"x": 1469, "y": 955}),
+        ("santo_screen_scroll", {"x": 1469, "y": 0, "direction": "down"}),
+        ("santo_screen_drag", {"x": 100, "y": 100, "to_x": 0, "to_y": 955}),
+    ],
+)
+async def test_hot_corners_are_refused_without_asking(
+    rig: Rig, name: str, arguments: dict[str, Any]
+) -> None:
+    with pytest.raises(ToolError, match="atalho de sistema não permitido"):
+        await rig.call(name, arguments)
+    assert rig.gate.calls == []
+    assert rig.backend.events == []
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "message"),
+    [
+        ("santo_screen_move", {"x": 1470, "y": 5}, "fora da tela"),
+        ("santo_screen_scroll", {"x": 5, "y": 956, "direction": "up"}, "fora da tela"),
+        ("santo_screen_drag", {"x": 5, "y": 50, "to_x": 1470, "to_y": 50}, "fora da tela"),
+        ("santo_screen_drag", {"x": 5, "y": 50, "to_x": 9, "to_y": 9, "duration_ms": 3001}, None),
+        ("santo_screen_scroll", {"x": 5, "y": 50, "direction": "up", "amount": 21}, None),
+        ("santo_screen_scroll", {"x": 5, "y": 50, "direction": "up", "amount": 0}, None),
+        ("santo_screen_scroll", {"x": 5, "y": 50, "direction": "in"}, None),
+    ],
+)
+async def test_bounds(rig: Rig, name: str, arguments: dict[str, Any], message: str | None) -> None:
+    with pytest.raises(ToolError, match=message or "argument"):
+        await rig.call(name, arguments)
+    assert rig.gate.calls == []
+    assert rig.backend.events == []
+
+
+@pytest.mark.parametrize(("name", "arguments"), POINTED)
+async def test_each_action_has_one_audit_event(
+    rig: Rig, name: str, arguments: dict[str, Any]
+) -> None:
+    await rig.call(name, arguments)
+    [(kind, agent, payload)] = rig.audit.events
+    assert (kind, agent) == ("computer.action", "bot")
+    assert payload["tool"] == name and payload["app"] == "com.apple.TextEdit"
+
+
+async def test_drag_distance_is_limited(rig: Rig) -> None:
+    rig.backend.screen_size = lambda: (4000, 3000)  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match="arrasto longo demais"):
+        await rig.call("santo_screen_drag", {"x": 5, "y": 50, "to_x": 2100, "to_y": 50})
+    assert rig.gate.calls == []
+    assert rig.backend.events == []

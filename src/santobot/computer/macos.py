@@ -5,6 +5,7 @@ Every system call goes through ``PyObjCNative``, so tests inject a fake and noth
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator, Sequence
 from typing import Any
 
@@ -15,6 +16,7 @@ from santobot.computer.backend import (
     ComputerUnavailable,
     matches_shortcut,
     validate_button,
+    validate_direction,
     validate_key,
 )
 
@@ -27,6 +29,9 @@ ACCESSIBILITY_HELP = (
 
 # CoreGraphics constants (checked against Quartz by the tests).
 _MOUSE = {"left": (1, 2, 0), "right": (3, 4, 1)}  # down event, up event, button number
+_MOVED, _DRAGGED = 5, 6
+# Wheel notches as (vertical, horizontal): positive is up and left.
+_WHEEL = {"up": (1, 0), "down": (-1, 0), "left": (0, 1), "right": (0, -1)}
 _FLAGS = {"shift": 0x20000, "ctrl": 0x40000, "alt": 0x80000, "cmd": 0x100000}
 _UNICODE_CHUNK = 20  # UTF-16 units a single keyboard event reliably carries
 _CURSOR_LAYER = 2_147_483_000  # the pointer and above: never what receives a click
@@ -135,6 +140,10 @@ class PyObjCNative:
     def mouse_event(self, kind: int, x: int, y: int, button: int) -> Any:
         return self._quartz.CGEventCreateMouseEvent(None, kind, (x, y), button)
 
+    def scroll_event(self, vertical: int, horizontal: int) -> Any:
+        unit = self._quartz.kCGScrollEventUnitLine
+        return self._quartz.CGEventCreateScrollWheelEvent(None, unit, 2, vertical, horizontal)
+
     def set_click_state(self, event: Any, count: int) -> None:
         self._quartz.CGEventSetIntegerValueField(event, self._quartz.kCGMouseEventClickState, count)
 
@@ -215,6 +224,32 @@ class MacBackend:
                 self._native.set_click_state(event, count)
                 self._native.post(event)
 
+    def move(self, x: int, y: int) -> None:
+        self._require_accessibility()
+        self._pointer(_MOVED, x, y)
+
+    def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
+        validate_direction(direction)
+        self.move(x, y)  # the wheel turns whatever is under the pointer
+        vertical, horizontal = _WHEEL[direction]
+        event = self._native.scroll_event(vertical * amount, horizontal * amount)
+        self._native.set_flags(event, 0)  # ctrl held by the person would zoom the screen
+        self._native.post(event)
+
+    def drag(self, path: Sequence[tuple[int, int]], duration: float) -> None:
+        self._require_accessibility()
+        down, up, _ = _MOUSE["left"]
+        self._pointer(_MOVED, *path[0])
+        self._pointer(down, *path[0])
+        reached = path[0]
+        try:
+            for point in path[1:]:
+                time.sleep(duration / (len(path) - 1))
+                self._pointer(_DRAGGED, *point)
+                reached = point
+        finally:
+            self._pointer(up, *reached)  # never leave the button held
+
     def type_text(self, text: str) -> None:
         self._require_accessibility()
         # Apps expect real Return/Tab presses, not those characters inside a unicode event.
@@ -241,6 +276,11 @@ class MacBackend:
             raise ValueError(f"key {key!r} cannot be combined with modifiers")
         self._require_accessibility()
         self._tap(keycode, flags=flags, text=text)
+
+    def _pointer(self, kind: int, x: int, y: int) -> None:
+        event = self._native.mouse_event(kind, x, y, 0)
+        self._native.set_flags(event, 0)
+        self._native.post(event)
 
     def _require_accessibility(self) -> None:
         # Without it macOS drops the events silently.

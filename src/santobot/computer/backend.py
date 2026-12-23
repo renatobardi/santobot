@@ -14,6 +14,7 @@ SPECIAL_KEYS = frozenset(
 )
 MODIFIERS = ("cmd", "ctrl", "alt", "shift")
 BUTTONS = ("left", "right")
+DIRECTIONS = ("up", "down", "left", "right")
 MISSING_EXTRA = "Instale o extra de controle do computador: pip install 'santobot[computer]'."
 
 
@@ -32,6 +33,15 @@ class InputBackend(Protocol):
     def accessibility_granted(self) -> bool: ...
     def screen_size(self) -> tuple[int, int]: ...
     def click(self, x: int, y: int, *, button: str = "left", double: bool = False) -> None: ...
+    def move(self, x: int, y: int) -> None: ...
+    def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
+        """Turn the wheel ``amount`` notches with the pointer at ``x, y``."""
+        ...
+
+    def drag(self, path: Sequence[tuple[int, int]], duration: float) -> None:
+        """Press the left button at the first point, go through the others, release at the last."""
+        ...
+
     def type_text(self, text: str) -> None: ...
     def press_key(self, key: str, modifiers: Sequence[str] = ()) -> None: ...
     def window_owner_at(self, x: int, y: int) -> str | None:
@@ -65,6 +75,11 @@ def validate_key(key: str, modifiers: Sequence[str] = ()) -> tuple[str, tuple[st
 def validate_button(button: str) -> None:
     if button not in BUTTONS:
         raise ValueError(f"unknown mouse button: {button!r}")
+
+
+def validate_direction(direction: str) -> None:
+    if direction not in DIRECTIONS:
+        raise ValueError(f"unknown scroll direction: {direction!r}")
 
 
 def load_backend(platform: str = sys.platform) -> InputBackend:
