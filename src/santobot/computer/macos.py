@@ -566,6 +566,9 @@ class MacBackend:
             release=lambda point: self._pointer(up, *point),
         )
 
+    def check_text(self, text: str) -> None:
+        """Every character can be typed here."""
+
     def type_text(self, text: str) -> None:
         self._require_accessibility()
         # Apps expect real Return/Tab presses, not those characters inside a unicode event.

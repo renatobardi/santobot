@@ -1593,3 +1593,14 @@ def test_without_libxext_no_shape_can_be_confirmed(tmp_path: Path) -> None:
 
 def test_the_foot_client_and_java_are_always_asked_about() -> None:
     assert {"footclient", "java"} <= linux.LinuxBackend.always_ask
+
+
+def test_a_whole_text_is_checked_for_a_spare_key_without_typing() -> None:
+    backend, native = make()
+    backend.check_text("aA")
+    backend.check_text("aç")  # there is a spare key
+    native.spare = None
+    backend.check_text("aA")
+    with pytest.raises(ValueError, match="tecla livre"):
+        backend.check_text("a" * 100 + "ç")
+    assert native.events == []

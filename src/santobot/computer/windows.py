@@ -723,6 +723,9 @@ class WindowsBackend:
             release=self._native.release,
         )
 
+    def check_text(self, text: str) -> None:
+        """Every character can be typed here."""
+
     def type_text(self, text: str) -> None:
         self._native.release_modifiers()
         self._native.send_keys(escape_send_keys(text), vk_packet=True)

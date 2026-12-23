@@ -41,6 +41,7 @@ from santobot.computer.backend import (
     validate_button,
     validate_direction,
     validate_key,
+    validate_text,
 )
 
 WAYLAND_UNSUPPORTED = (
@@ -974,10 +975,16 @@ class LinuxBackend:
             raise ValueError(f"o teclado não tem a tecla {name}")
         return int(keycode)
 
+    def check_text(self, text: str) -> None:
+        """A character the layout lacks takes a spare key: without one nothing is typed."""
+        keysyms = (_keysym(c) for c in set(text) if c not in "\n\t")
+        lacking = any(not self._locate(keysym)[0] for keysym in keysyms)
+        if lacking and self._native.spare_keycode() is None:
+            raise ValueError("sem tecla livre para digitar caracteres fora do layout")
+
     def type_text(self, text: str) -> None:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
-        if any(unicodedata.category(c) in ("Cc", "Cs") and c not in "\n\t" for c in text):
-            raise ValueError("o texto tem caracteres de controle que não podem ser digitados")
+        validate_text(text)
         self._native.release_modifiers()
         named = {"\n": "Return", "\t": "Tab"}
         keys = []

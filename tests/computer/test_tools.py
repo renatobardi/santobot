@@ -74,6 +74,7 @@ class FakeBackend:
         self.installed = {app.bundle_id: app for app in apps if app.bundle_id}
         self.running = dict(self.installed)
         self.lookups: list[str] = []
+        self.checked: list[str] = []
         self.on_screen: list[ScreenWindow] | None = None  # front to back
         self.launched: list[Resolved] = []
         self.resolved: dict[str, Any] = {}  # extra fields of what is resolved
@@ -110,6 +111,9 @@ class FakeBackend:
 
     def type_text(self, text: str) -> None:
         self._post("type", text)
+
+    def check_text(self, text: str) -> None:
+        self.checked.append(text)
 
     def press_key(self, key: str, modifiers: Sequence[str] = ()) -> None:
         validate_key(key, modifiers)
@@ -1635,3 +1639,32 @@ async def test_a_first_piece_that_fails_midway_is_not_said_to_be_untyped(rig: Ri
     rig.backend._post = fail  # type: ignore[method-assign]
     with pytest.raises(ToolError, match=r"após 0 de 2 caracteres.*até 2 caracteres deste trecho"):
         await rig.call("santo_screen_type", {"text": "oi"})
+
+
+# --- a text is refused as a whole -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("char", ["\x03", "\x1b", "\x7f", "\x00", "\ud800"])
+async def test_a_control_character_anywhere_stops_the_text_before_it_starts(
+    rig: Rig, char: str
+) -> None:
+    with pytest.raises(ToolError, match="caracteres de controle"):
+        await rig.call("santo_screen_type", {"text": "rm -rf x\n" + "a" * 100 + char})
+    assert rig.backend.events == []
+    assert rig.gate.calls == []
+
+
+async def test_the_backend_is_asked_about_the_whole_text_first(rig: Rig) -> None:
+    def refuse(text: str) -> None:
+        assert text == "a\n" + "b" * 80
+        raise ValueError("sem tecla livre")
+
+    rig.backend.check_text = refuse  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match=r"^sem tecla livre$"):
+        await rig.call("santo_screen_type", {"text": "a\r\n" + "b" * 80})
+    assert rig.backend.events == []
+
+
+async def test_tabs_and_line_ends_are_text(rig: Rig) -> None:
+    await rig.call("santo_screen_type", {"text": "a\tb\r\n"})
+    assert rig.backend.checked == ["a\tb\n"]

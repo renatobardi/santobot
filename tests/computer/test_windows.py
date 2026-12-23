@@ -698,3 +698,7 @@ def test_a_rewrite_with_the_same_size_and_times_is_seen(
 
 def test_java_is_always_asked_about() -> None:
     assert {"java.exe", "javaw.exe"} <= windows.WindowsBackend.always_ask
+
+
+def test_any_text_without_control_characters_can_be_typed() -> None:
+    windows.WindowsBackend(FakeNative()).check_text("ação 😀")

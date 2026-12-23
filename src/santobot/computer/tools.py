@@ -51,6 +51,7 @@ from santobot.computer.backend import (
     clean_name,
     load_backend,
     validate_key,
+    validate_text,
 )
 from santobot.computer.capture import WindowView, capture_png, png_size, to_screen
 from santobot.gate import Gate
@@ -478,6 +479,10 @@ class ComputerController:
     async def type_text(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
         text = arguments["text"]
+        try:
+            validate_text(text)
+        except ValueError as error:
+            raise ToolError(str(error)) from error
         detail = {"text": text[:_PREVIEW], "text_length": len(text)}
         app = await self._authorize(agent_id, backend, "santo_screen_type", detail)
         record = {"tool": "santo_screen_type", "app": app.target, "text_length": len(text)}
@@ -493,6 +498,11 @@ class ComputerController:
         typed = sending = 0
         async with self._input_lock:
             await self._require_front(backend, app)
+            try:
+                whole = functools.partial(backend.check_text, "".join(pieces))
+                await self._ask_backend(backend, whole)
+            except (ComputerUnavailable, ValueError) as error:
+                raise ToolError(str(error)) from error
             self._record(*record)
             try:
                 for piece in pieces:

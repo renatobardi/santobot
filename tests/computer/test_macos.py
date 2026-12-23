@@ -927,3 +927,7 @@ def test_native_ownership(tmp_path: Path) -> None:
     assert native.owned(str(tmp_path / "gone"))  # what cannot be read is not vouched for
     if os.geteuid() != 0:
         assert not native.owned("/bin/ls")
+
+
+def test_any_text_without_control_characters_can_be_typed() -> None:
+    make()[0].check_text("ação 😀")
