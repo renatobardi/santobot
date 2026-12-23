@@ -200,6 +200,10 @@ def site() -> Iterator[Site]:
                 "for(let i=0;i<1500;i++){const f=document.createElement('input');"
                 "f.type='password';f.value='secret-number-'+i;d.appendChild(f)}</script>"
             )
+            buttons = "<button id=b class='k' onclick=this.textContent=1>Go</button>"
+            pages["/shows"] = "<p>Your password is hunter2</p>" + buttons
+            pages["/shows-split"] = "<p><b>hun</b><b hidden>ter2</b></p>" + buttons
+            pages["/shows-attribute"] = "<p data-was=hunter2>x</p>" + buttons
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
@@ -1712,3 +1716,64 @@ async def test_a_password_being_typed_is_one_password(site: Site, session: Brows
             await session.click_ref(refs["Go"])
     await _person_types(session, "")
     await session.click("#b")
+
+
+# --- where the password is on a later page, selectors cannot ask about it ---------------------
+
+_PLAIN_ONLY = "only a plain CSS selector"
+
+
+async def _remember_hunter2(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/getform"))
+    await _person_types(session)
+    await session.accessibility_tree()
+
+
+@pytest.mark.parametrize("path", ["/shows", "/shows-split", "/shows-attribute"])
+async def test_only_plain_selectors_where_a_password_shows(
+    site: Site, session: BrowserSession, path: str
+) -> None:
+    await _remember_hunter2(site, session)
+    await session.goto(site.ok(path))
+    probes = (
+        ':text-matches("^Your password is h")',
+        "p:has-text('hunter')",
+        "text=Your password is h",
+        "text=/h.*/",
+        "p:text('h')",
+        'p:text-is("x")',
+        "role=button[name=/^h/]",
+        "//p[contains(text(),'h')]",
+        "xpath=//p",
+        "p[data-was^=h]",
+        "#b >> text=Go",
+        'internal:text="h"',
+        "..",
+        "p:right-of(#b)",
+        '"Go"',
+    )
+    for probe in probes:
+        for attempt in (
+            session.snapshot(probe),
+            session.wait(selector=probe, timeout_s=1),
+            session.click(probe),
+        ):
+            with pytest.raises(BrowserError, match=f"{_PLAIN_ONLY}|frame|value"):
+                await attempt
+    for plain in ("#b", "button.k", "body > button:nth-child(2)", "p + #b, #b"):
+        assert (await session.snapshot(plain)).text
+    await session.click("#b")
+    tree = (await session.accessibility_tree()).text
+    await session.click_ref(_ref(tree, "button", "1"))
+
+
+async def test_every_selector_works_again_where_no_password_shows(
+    site: Site, session: BrowserSession
+) -> None:
+    await _remember_hunter2(site, session)
+    await session.goto(site.ok("/"))
+    assert (await session.snapshot("text=Hello")).text == "Hello SantoBot"
+    assert (await session.accessibility_tree("h1")).text
+    await session.goto(site.ok("/shows"))
+    with pytest.raises(BrowserError, match=_PLAIN_ONLY):
+        await session.accessibility_tree("p[title]")

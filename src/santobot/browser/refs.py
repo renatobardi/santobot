@@ -71,6 +71,7 @@ _MIN_MASKED = 4  # characters: hiding every "a" or "12" would blank the page
 # A page decides how many password fields it has and how long their values are.
 _MAX_PASSWORDS = 20  # remembered in a session; a page that brings more stays off limits
 _MAX_PASSWORD = 1000  # characters remembered of each
+_TEXT_NODE = 3
 _YIELD_EVERY = 200  # nodes: a long loop lets the event loop turn, so that the deadline can fire
 # A field with one of these, or of type password, holds what only the person may type and see.
 _AUTOCOMPLETE = frozenset(("current-password", "new-password"))
@@ -323,6 +324,7 @@ class References:
         self._last: dict[tuple[str, int], str] = {}  # field -> what it was last seen holding
         self._mask: re.Pattern[str] | None = None  # all of ``_values``, in every spelling
         self._flooded: set[str] = set()  # loaders of top documents with more than fit
+        self.shows = False  # whether the page, at the last look, held one of ``_values``
         self._sessions: list[Any] = []  # one per out-of-process frame
 
     def redact(self, text: str) -> str:
@@ -372,6 +374,7 @@ class References:
         self._last.clear()
         self._flooded.clear()
         self._mask = None
+        self.shows = False
 
     def clear(self) -> None:
         self._targets = {}
@@ -612,6 +615,7 @@ class References:
             for frame, (session, _) in frames.items():
                 roots.setdefault(session, frame)
             top = frames[main][1]["loaderId"]
+            written: list[str] = []  # the text and attributes of each document
             filled = False
             seen = 0
             for session, root in roots.items():
@@ -622,15 +626,21 @@ class References:
                     for n in nodes
                     if "contentDocument" in n and "frameId" in n
                 }
+                texts: dict[str, list[str]] = {}
                 for node in nodes:
                     seen += 1
                     if seen % _YIELD_EVERY == 0:
                         await asyncio.sleep(0)
                     frame = _nearest(node["nodeId"], parents, documents, root)
-                    if node.get("localName") != "input" or frame not in frames:
+                    if frame not in frames:
                         continue
                     if frame != main and not self._in_scope(frames[frame][1]):
                         continue  # nothing is read from it
+                    if node.get("nodeType") == _TEXT_NODE:
+                        texts.setdefault(frame, []).append(node["nodeValue"])
+                    written.extend(node.get("attributes", [])[1::2])
+                    if node.get("localName") != "input":
+                        continue
                     loader = frames[frame][1]["loaderId"]
                     if not self._note(loader, node) or top in self._flooded:
                         continue
@@ -638,6 +648,9 @@ class References:
                     filled |= bool(held)
                     if not self._remember(held, (loader, node["backendNodeId"])):
                         self._flooded.add(top)
+                # Joined as a selector reads them: an element's text runs across its children.
+                written.extend("".join(pieces) for pieces in texts.values())
+            self.shows = any(self.redact(text) != text for text in (page.url, *written))
             return filled or top in self._flooded
         finally:
             await _detach(sessions)

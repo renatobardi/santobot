@@ -63,6 +63,19 @@ _NO_FRAMES = (
     "element's reference"
 )
 _MAX_HELD = 500
+# Where a password seen earlier is on the page, a selector that matches by text or by attribute
+# tells what it is, guess by guess. Only CSS that names elements by tag, class, id and position
+# is taken then: no quotes, no ``[``, no ``=``, no engine and no other pseudo-class.
+_PLAIN_CSS = re.compile(
+    r"(?:[\w\s#.*,>+~()-]"
+    r"|:(?:first-child|last-child|only-child|first-of-type|last-of-type|checked|disabled|enabled"
+    r"|focus|not|is|has|where)(?![-\w])"
+    r"|:nth-(?:child|of-type)\([0-9n+\s-]+\))+"
+)
+_PLAIN_ONLY = (
+    "while a password seen earlier is on this page, only a plain CSS selector is taken (tags, "
+    "#ids, .classes): use a reference from santo_browser_snapshot"
+)
 # A selector testing a value answers, by matching or not, what a password field holds. Looked for
 # once escapes and comments are undone: CSS ``[value…]``, XPath ``@value`` or any attribute, and
 # the engines that match a component's own properties.
@@ -182,6 +195,12 @@ def _refuse_value_test(selector: str) -> None:
         )
 
 
+def _require_plain(selector: str) -> None:
+    plain = _PLAIN_CSS.fullmatch(selector) and ">>" not in selector
+    if not plain or selector.lstrip().startswith(".."):  # ``..`` is XPath to Playwright
+        raise BrowserError(_PLAIN_ONLY)
+
+
 def _locate(page: Any, selector: str) -> Any:
     """A locator for ``selector``, refused unresolved if it could leave the top document."""
     if any(step in selector for step in _ENTERS_FRAMES):
@@ -240,12 +259,14 @@ class BrowserSession:
         """
         if selector is not None:
             _refuse_value_test(selector)
-        return await self._locked(
-            read=lambda page: _bounded(
-                self._refs.snapshot(self._browser_context(), page, self._cdp, selector)
-            ),
-            looking=selector is None,
-        )
+
+        async def read(page: Any) -> str:
+            if selector is not None:
+                self._check_selector(selector)
+            context = self._browser_context()
+            return await _bounded(self._refs.snapshot(context, page, self._cdp, selector))
+
+        return await self._locked(read=read, looking=selector is None)
 
     async def click_ref(self, ref: str) -> PageSnapshot:
         return await self._locked(lambda page: _bounded(self._refs.click(ref)))
@@ -519,13 +540,13 @@ class BrowserSession:
         assert self._browser is not None
         wanted = " ".join(text.split())
         if selector:
-            await _locate(page, selector).count()  # a malformed selector fails at once
+            await self._locate(page, selector).count()  # a malformed selector fails at once
         while self._blocked is None:
             try:
                 if ref:
                     found = await self._refs.visible(ref)
                 elif selector:
-                    found = bool(await _locate(page, selector).count()) and bool(
+                    found = bool(await self._locate(page, selector).count()) and bool(
                         await self._on_element(page, selector, "is_visible")
                     )
                 elif text:
@@ -660,10 +681,18 @@ class BrowserSession:
 
         The element is found once, checked, and then that same element is used.
         """
-        element = await _locate(page, selector).first.element_handle()
+        element = await self._locate(page, selector).first.element_handle()
         if await element.owner_frame() is not page.main_frame:  # a way in we do not know of
             raise BrowserError(_NO_FRAMES)
         return element
+
+    def _check_selector(self, selector: str) -> None:
+        if self._refs.shows:
+            _require_plain(selector)
+
+    def _locate(self, page: Any, selector: str) -> Any:
+        self._check_selector(selector)
+        return _locate(page, selector)
 
     def _browser_context(self) -> Any:
         assert self._browser is not None
