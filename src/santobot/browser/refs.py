@@ -381,6 +381,8 @@ class References:
         # (loader, "id" or "name", value) of those: a field put in the place of one is one.
         self._names: set[tuple[str, str, str]] = set()
         self._doubtful = False  # a press may have landed elsewhere since the last snapshot
+        # Held while node ids are in use: asking for a document again replaces them all.
+        self._dom = asyncio.Lock()
         self._sessions: list[Any] = []  # one per out-of-process frame
 
     def clear(self) -> None:
@@ -488,6 +490,10 @@ class References:
 
     async def _subtree(self, cdp: Any, selector: str) -> set[int]:
         """DOM node ids of the first element matching ``selector`` and everything in it."""
+        async with self._dom:
+            return await self._under(cdp, selector)
+
+    async def _under(self, cdp: Any, selector: str) -> set[int]:
         document = await cdp.send("DOM.getDocument", {"depth": 0})
         found = await cdp.send(
             "DOM.querySelector", {"nodeId": document["root"]["nodeId"], "selector": selector}
@@ -619,6 +625,10 @@ class References:
         Notes their password fields, as a "show password" button cannot change what they are.
         Returns whether one of them is filled in, which is all that is asked of its value.
         """
+        async with self._dom:
+            return await self._look_through(context, page, cdp)
+
+    async def _look_through(self, context: Any, page: Any, cdp: Any) -> bool:
         sessions: list[Any] = []
         try:
             frames = await self._every_frame(context, page, cdp, sessions)
@@ -933,7 +943,8 @@ class References:
 
     async def _within(self, target: _Target) -> set[int]:
         """The element and what is inside it, frames and what hangs from them left out."""
-        nodes = await _nodes(target.cdp)
+        async with self._dom:
+            nodes = await _nodes(target.cdp)
         parents = _parents(nodes)
         start = next(node["nodeId"] for node in nodes if node["backendNodeId"] == target.node)
         under = {start: True}

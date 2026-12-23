@@ -1120,3 +1120,50 @@ async def test_a_tab_being_opened_holds_its_place(session: FakeSession) -> None:
     await session.tab_open(OK)
     await asyncio.sleep(0.01)
     assert len(await _listing(session)) == 8
+
+
+class DomCdp:
+    """Node ids as Chrome gives them: asking for the document again replaces them all."""
+
+    def __init__(self) -> None:
+        self.generation = 0
+
+    async def send(self, method: str, params: Any = None) -> Any:
+        await asyncio.sleep(0)
+        if method == "Page.getFrameTree":
+            frame = {"id": "main", "loaderId": "l", "url": OK, "securityOrigin": OK}
+            return {"frameTree": {"frame": frame}}
+        if method == "Page.createIsolatedWorld":
+            return {"executionContextId": 1}
+        if method == "Runtime.evaluate":
+            return {"result": {"value": 1}}
+        if method == "Memory.getDOMCounters":
+            return {"nodes": 1}
+        if method == "DOM.getDocument":
+            self.generation += 1
+            return {"root": {"nodeId": self.generation}}
+        if method == "DOM.querySelector":
+            if params["nodeId"] != self.generation:
+                raise FakeError("Could not find node with given id")
+            return {"nodeId": self.generation * 10}
+        if method == "DOM.describeNode":
+            if params["nodeId"] != self.generation * 10:
+                raise FakeError("Could not find node with given id")
+            return {"node": {"backendNodeId": 7}}
+        assert method == "DOM.getFlattenedDocument"
+        return {"nodes": [{"nodeId": 1, "backendNodeId": 7}]}
+
+
+async def test_a_survey_does_not_replace_the_node_ids_a_snapshot_is_using() -> None:
+    refs = References(lambda url: True)
+    page: Any = type("Page", (), {"frames": [object()]})()
+    for delay in range(12):  # at every point of the other's work
+        cdp = DomCdp()
+
+        async def survey(wait: int = delay, cdp: DomCdp = cdp) -> None:
+            for _ in range(wait):
+                await asyncio.sleep(0)
+            await refs.survey(None, page, cdp)
+
+        found, _ = await asyncio.gather(refs._subtree(cdp, "#f"), survey())
+        assert found == {7}
