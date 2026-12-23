@@ -159,6 +159,27 @@ def test_the_focused_element_and_focusing() -> None:
     assert source.same(field, field) and not source.same(field, root)
 
 
+@pytest.mark.parametrize(
+    ("error", "raised"),
+    [
+        (FAILURE, ElementGone),
+        (UNSUPPORTED, ElementGone),
+        (INVALID, ElementGone),
+        (CANNOT, ComputerUnavailable),
+    ],
+)
+def test_only_no_value_means_that_nothing_has_the_focus(
+    error: int, raised: type[Exception]
+) -> None:
+    source, native = reader()
+    root = source.root(source.target())
+    native.errors["AXFocusedUIElement"] = error
+    with pytest.raises(raised):
+        source.focused(root)
+    native.errors["AXFocusedUIElement"] = NO_VALUE
+    assert source.focused(root) is None
+
+
 def test_needs_accessibility_and_a_front_application() -> None:
     source, _ = reader(trusted=False)
     with pytest.raises(ComputerUnavailable, match="Acessibilidade"):

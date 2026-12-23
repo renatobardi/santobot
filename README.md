@@ -244,6 +244,10 @@ Ferramentas `santo_screen_capture`, `_elements`, `_click`, `_type`, `_key`, `_sc
     não recebe texto, tecla que escreve nem colar (quem digita é a pessoa). Um campo que o app não
     marca (senha exibida como texto, app sem acessibilidade) não é reconhecido; no Linux, nenhum é.
     Colar pelo menu ou pelo botão direito não é impedido.
+  - Para escrever, só passa sem leitura do foco quando o sistema diz que nada tem o foco ou quando
+    não há árvore de acessibilidade (Linux). Se o app não responde, dá erro ou o elemento com foco
+    não pode ser lido, a digitação é recusada com o motivo; apps que expõem mal a acessibilidade
+    podem não aceitar texto.
   - O foco é conferido antes de cada pedaço digitado, não a cada tecla.
   - Clique por `ref` vai no centro da posição atual do elemento: algo do próprio app por cima dele
     recebe o clique. Uma lista que reaproveita linhas com o mesmo nome pode trocar o que há ali.

@@ -410,6 +410,7 @@ AX_TIMEOUT_S = 1.0
 # AXError values (checked against ApplicationServices by the tests).
 _AX_OK, _AX_INVALID, _AX_CANNOT, _AX_UNSUPPORTED, _AX_NO_VALUE = 0, -25202, -25204, -25205, -25212
 _SECURE_FIELD = "AXSecureTextField"
+_SILENT = "O app não respondeu à leitura de acessibilidade."
 _PRESSABLE = frozenset(
     [
         "AXButton",
@@ -457,7 +458,7 @@ class MacElements:
         if error == _AX_OK:
             return value
         if error == _AX_CANNOT:
-            raise ComputerUnavailable("O app não respondeu à leitura de acessibilidade.")
+            raise ComputerUnavailable(_SILENT)
         if error == _AX_INVALID or (strict and error not in (_AX_NO_VALUE, _AX_UNSUPPORTED)):
             raise ElementGone(attribute)
         return None
@@ -516,8 +517,16 @@ class MacElements:
         return found[:limit]
 
     def focused(self, root: object) -> object | None:
-        found: object | None = self._get(root, "AXFocusedUIElement")
-        return found
+        """``None`` only if the application says nothing has the focus; else it raises."""
+        error, found = self._native.ax_get(root, "AXFocusedUIElement")
+        if error == _AX_NO_VALUE:
+            return None
+        if error == _AX_CANNOT:
+            raise ComputerUnavailable(_SILENT)
+        if error != _AX_OK:
+            raise ElementGone("AXFocusedUIElement")
+        element: object | None = found
+        return element
 
     def same(self, one: object, other: object) -> bool:
         return bool(self._native.ax_same(one, other))

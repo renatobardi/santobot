@@ -84,6 +84,7 @@ _FOCUS_TRIES, _FOCUS_WAIT_S = 5, 0.05  # focusing may take a moment to show
 _STALE = "referência velha ou desconhecida: leia de novo com santo_screen_elements"
 _UNREADABLE = "não foi possível ler os elementos da tela: tente de novo"
 _NOT_FOCUSED = "o foco não está no elemento pedido"
+_UNTOLD = "não foi possível saber se o foco é um campo de senha"
 _SECURE = "é um campo seguro (senha): quem digita nele é a pessoa"
 _SETTLE_S = 0.1  # after a tab or a newline, for the focus to show where it went
 _NO_ELEMENTS = "a leitura de elementos da tela não é suportada neste sistema"
@@ -758,34 +759,33 @@ class ComputerController:
     async def _check_focus(self, backend: InputBackend, field: _Seen | None) -> None:
         """Before writing: never into a password field, and only into ``field`` if one was asked.
 
-        Without ``field``, what cannot be told (an application that exposes no focus, a system
-        with no accessibility tree) does not stop ordinary typing; a hung application does.
+        Two answers let typing through without ``field``: the system says that nothing has the
+        focus, or it has no accessibility tree at all. Anything else that keeps the focused
+        element from being known refuses.
         """
         source = backend.elements
         if source is None:
             return
 
         def check(target: object) -> None:
-            focused = source.focused(source.root(target))
-            if field is not None and (focused is None or not source.same(focused, field.handle)):
-                raise _Refused(_NOT_FOCUSED)
-            if focused is not None and source.read(focused).secure:
-                raise _Refused(_SECURE)
+            try:
+                focused = source.focused(source.root(target))
+                if field is not None and (
+                    focused is None or not source.same(focused, field.handle)
+                ):
+                    raise _Refused(_NOT_FOCUSED)
+                if focused is not None and source.read(focused).secure:
+                    raise _Refused(_SECURE)
+            except ElementGone as error:  # its text may be the application's
+                raise _Refused(f"{_UNTOLD}: o elemento com foco não pode ser lido") from error
+            except ComputerUnavailable as error:
+                raise _Refused(f"{_UNTOLD}: {error}") from error
 
         try:
             target = await self._ask_backend(backend, source.target)
-
-            def told() -> None:
-                try:
-                    check(target)
-                except (ElementGone, ComputerUnavailable):
-                    if field is not None:
-                        raise
-
-            await self._in_tree_thread(told)
         except ComputerUnavailable as error:
-            if field is not None:
-                raise ToolError(str(error)) from error
+            raise _Refused(f"{_UNTOLD}: {error}") from error
+        await self._in_tree_thread(functools.partial(check, target))
 
     async def press_key(self, agent_id: str, arguments: JsonDict) -> str:
         backend = await self._load()

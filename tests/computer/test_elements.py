@@ -487,21 +487,33 @@ async def test_other_keys_still_work_in_a_secure_field(screen: Screen, key: str)
     assert screen.backend.events == [("key", key, ())]
 
 
-@pytest.mark.parametrize("why", ["nothing", "gone", "silent"])
-async def test_ordinary_typing_goes_on_when_the_focus_cannot_be_told(
-    screen: Screen, why: str
-) -> None:
-    if why != "nothing":
-        screen.ui.focus_on = screen.ui.field
-        screen.ui.field.gone = why == "gone"
-
-    def silent(n: Node) -> None:
-        if why == "silent":
-            raise ComputerUnavailable("sem resposta")
-
-    screen.ui.on_read = silent
+async def test_ordinary_typing_goes_on_when_nothing_has_the_focus(screen: Screen) -> None:
     await screen.call("santo_screen_type", {"text": "oi"})
     assert screen.backend.events == [("type", "oi")]
+
+
+@pytest.mark.parametrize(("name", "arguments"), [BY_REF[1], ("santo_screen_key", {"key": "a"})])
+@pytest.mark.parametrize("why", ["unreadable", "silent", "no focus answer"])
+async def test_writing_is_refused_when_the_focus_cannot_be_told(
+    screen: Screen, why: str, name: str, arguments: dict[str, Any]
+) -> None:
+    screen.ui.focus_on = screen.ui.password
+    screen.ui.password.gone = why == "unreadable"
+    if why == "silent":
+
+        def silent(n: Node) -> None:
+            raise ComputerUnavailable("o app não respondeu")
+
+        screen.ui.on_read = silent
+    if why == "no focus answer":
+
+        def focused(root: object) -> object | None:
+            raise ElementGone("AXFocusedUIElement")
+
+        screen.ui.focused = focused  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match="não foi possível saber se o foco é um campo de senha"):
+        await screen.call(name, arguments)
+    assert screen.backend.events == []
 
 
 async def test_typing_is_refused_if_the_app_hangs_on_the_focus(
