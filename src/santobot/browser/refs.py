@@ -649,7 +649,11 @@ class References:
         Returns whether one of them is filled in, which is all that is asked of its value.
         """
         async with self._dom:
-            return await self._look_through(context, page, cdp)
+            try:
+                return await self._look_through(context, page, cdp)
+            except RefError:  # too large to be looked through: it may hold one
+                self.has_password_field = True
+                raise
 
     async def _look_through(self, context: Any, page: Any, cdp: Any) -> bool:
         sessions: list[Any] = []

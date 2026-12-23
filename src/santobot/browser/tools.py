@@ -273,18 +273,26 @@ class BrowserManager:
             raise ToolError(str(error)) from error
         except NavigationBlocked as blocked:
             raise ToolError("the page is leaving the approved sites: nothing was sent") from blocked
+        if self._sessions.get(agent_id) is not session:  # closed: none is started for this
+            raise ToolError("the browser was closed while waiting: nothing was sent")
         sent = [
             {"path": str(path), "bytes": len(content), "sha256": uploads.digest(content)}
             for path, content in files
         ]
 
+        given = False
+
         def audit() -> None:
+            nonlocal given
+            given = True
             if self._audit is not None:
                 payload = {"url": url, "host": host, "files": sent}
                 self._audit.record("browser.upload", agent_id=agent_id, payload=payload)
 
         named = [(path.name, content) for path, content in files]
         page = await self._following(agent_id, session, lambda s: s.upload(target, named, audit))
+        if not given:  # led off the approved sites and back: the page shown is not the one
+            raise ToolError("the page had left the approved sites: nothing was sent, ask again")
         listed = "\n".join(f"{path.name} ({len(content)} bytes)" for path, content in files)
         said = f"given to the file input of {host}:\n{listed}"
         if page.text.startswith("["):  # a dialog, or the page still loading

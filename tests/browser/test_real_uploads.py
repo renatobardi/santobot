@@ -273,3 +273,19 @@ async def test_nobody_is_asked_about_a_file_the_page_would_not_take(
     (tmp_path / "outside.txt").write_bytes(b"x")  # reading it would be asked about
     text, asked = await _run(whole, web, _upload(tmp_path / "outside.txt"))
     assert "not a file input" in text and not asked, text
+
+
+@pytest.mark.parametrize("meanwhile", ["approvals forgotten", "browser closed"])
+async def test_nothing_is_said_to_be_sent_when_nothing_was(
+    web: Web, whole: App, work: Path, meanwhile: str
+) -> None:
+    async def change() -> None:
+        if meanwhile == "browser closed":
+            await whole.core.browser.close_agent(whole.agent)
+        else:
+            whole.core.browser.forget_agent(whole.agent, interrupts=False)
+
+    text, _ = await _run(whole, web, _upload("report.txt"), during=change)
+    assert "nothing was sent" in text and "given to the file input" not in text, text
+    assert not _events(whole, "browser.upload")
+    assert meanwhile != "browser closed" or whole.agent not in whole.core.browser._sessions

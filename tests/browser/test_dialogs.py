@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from santobot.browser.dialogs import DialogError, Dialogs, quoted
+from santobot.browser.refs import References, RefError
 
 OK = "https://ok.example/"
 
@@ -117,3 +118,17 @@ async def test_a_page_with_a_password_field_gives_no_text_and_takes_no_yes(kind:
 def test_a_secret_is_redacted_before_the_text_is_cut() -> None:
     secret = "ghp_" + "a1B2" * 10
     assert "ghp_" not in quoted("x" * 280 + " " + secret)
+
+
+async def test_a_page_too_large_to_look_through_may_hold_a_password(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    refs = References(lambda url: True)
+
+    async def too_large(*args: object) -> bool:
+        raise RefError("too large")
+
+    monkeypatch.setattr(refs, "_look_through", too_large)
+    with pytest.raises(RefError):
+        await refs.survey(None, None, None)
+    assert refs.has_password_field
