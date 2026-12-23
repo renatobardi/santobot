@@ -1157,13 +1157,13 @@ class DomCdp:
 async def test_a_survey_does_not_replace_the_node_ids_a_snapshot_is_using() -> None:
     refs = References(lambda url: True)
     page: Any = type("Page", (), {"frames": [object()]})()
-    for delay in range(12):  # at every point of the other's work
+    for delay in range(12):  # begun at every point of the other's work
         cdp = DomCdp()
 
-        async def survey(wait: int = delay, cdp: DomCdp = cdp) -> None:
+        async def snapshot_of_a_part(wait: int = delay, cdp: DomCdp = cdp) -> set[int]:
             for _ in range(wait):
                 await asyncio.sleep(0)
-            await refs.survey(None, page, cdp)
+            return await refs._subtree(cdp, "#f")
 
-        found, _ = await asyncio.gather(refs._subtree(cdp, "#f"), survey())
+        _, found = await asyncio.gather(refs.survey(None, page, cdp), snapshot_of_a_part())
         assert found == {7}
