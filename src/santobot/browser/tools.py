@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from santobot.agents import AgentStore
 from santobot.audit import Audit
+from santobot.browser import uploads
 from santobot.browser.batch import register_batch, step_seen
 from santobot.browser.channels import detect_channel
 from santobot.browser.downloads import Downloads
@@ -33,7 +34,7 @@ from santobot.browser.driver import (
 from santobot.computer.capture import png_size
 from santobot.gate import Gate
 from santobot.paths import ensure_private_dir
-from santobot.permissions.rules import Action, RuleKind
+from santobot.permissions.rules import Action, RuleKind, is_under, real_target
 from santobot.redact import redact_url
 from santobot.tools import (
     Image,
@@ -54,6 +55,8 @@ _MAX_TYPED = 2000
 _MAX_FIELDS = 20
 _KEEP_SHOTS = 20
 _MAX_SCROLL_PX = 5000
+_OWN_DATA = "SantoBot's own data is never uploaded"
+_BY_RULES = "the agent's rules do not let it read that file"
 _BATCH_RUNNING = "a batch of yours is running: call again once it has answered"
 # The agent whose batch this task is running: its steps are not other calls.
 _in_batch: ContextVar[str] = ContextVar("santobot_in_batch", default="")
@@ -206,6 +209,107 @@ class BrowserManager:
     def leading_away(self, agent_id: str) -> bool:
         session = self._sessions.get(agent_id)
         return session is not None and session.leading_away
+
+    def check_upload(self, agent_id: str, arguments: JsonDict) -> None:
+        """Before anybody is asked: what would be refused whatever they answered."""
+        _optional_target(arguments)
+        paths = arguments["paths"]
+        if not 1 <= len(paths) <= uploads.MAX_FILES:
+            raise ToolError(f"give 1 to {uploads.MAX_FILES} files: at most 5 at a time")
+        if agent_id not in self._sessions:
+            raise ToolError("no page open: use santo_browser_open first")
+        for path in paths:
+            self._uploadable(agent_id, path)
+
+    def _uploadable(self, agent_id: str, path: str) -> Path:
+        """The real location of ``path``, unless policy refuses to have it read, or it is in
+        SantoBot's own data: that no rule and no mode lets be sent.
+        """
+        workspace = self._agents.get(agent_id).workspace
+        real = real_target(path, workspace)
+        if real is None:
+            raise ToolError("a path that cannot be followed, or SantoBot's own data: not uploaded")
+        home = self._agents.home
+        if is_under(str(real), home, workspace):
+            own = self._agents.agent_dir(agent_id) / "workspace"  # the only folder inside it
+            if workspace.resolve() != own.resolve() or not real.is_relative_to(own.resolve()):
+                raise ToolError(_OWN_DATA)
+        for target in (path, str(real)):
+            if self._gate.denies(agent_id, Action(RuleKind.READ, target)):
+                raise ToolError(_BY_RULES)
+        return real
+
+    async def upload(
+        self, agent_id: str, ref: str, selector: str, paths: list[str]
+    ) -> PageSnapshot:
+        """Send files to a file input of the page: each one readable by the agent's rules, and
+        then, unless in full mode, only once a person agreed to these files and this site.
+        """
+        session = self._sessions.get(agent_id)
+        if session is None:  # closed since the precheck
+            raise ToolError("no page open: use santo_browser_open first")
+        chosen: list[tuple[str, uploads.Seen]] = []
+        try:
+            # The page first: nobody is asked about a file that it would not take.
+            target, seen = await session.upload_target(ref=ref, selector=selector)
+            if len(paths) > 1 and not target.file_input.multiple:
+                raise ToolError("the input takes only one file")
+            for path in paths:
+                real = self._uploadable(agent_id, path)
+                await self._gate.require(
+                    agent_id,
+                    Action(RuleKind.READ, str(real)),
+                    title=f"Ler: {real}",
+                    detail={"path": str(real), "requested": path},
+                )
+                chosen.append((path, uploads.look(self._unmoved(agent_id, path, real))))
+            url = redact_url(target.file_input.url)
+            host = await self._ask_to_send(agent_id, url, [file for _, file in chosen])
+            files = []
+            for path, file in chosen:
+                self._unmoved(agent_id, path, file.path)  # the rules may have changed too
+                files.append((file.path, uploads.read(file)))
+        except uploads.UploadError as error:
+            raise ToolError(str(error)) from error
+        except NavigationBlocked as blocked:
+            raise ToolError("the page is leaving the approved sites: nothing was sent") from blocked
+        sent = [
+            {"path": str(path), "bytes": len(content), "sha256": uploads.digest(content)}
+            for path, content in files
+        ]
+
+        def audit() -> None:
+            if self._audit is not None:
+                payload = {"url": url, "host": host, "files": sent}
+                self._audit.record("browser.upload", agent_id=agent_id, payload=payload)
+
+        named = [(path.name, content) for path, content in files]
+        page = await self._following(agent_id, session, lambda s: s.upload(target, named, audit))
+        listed = "\n".join(f"{path.name} ({len(content)} bytes)" for path, content in files)
+        said = f"given to the file input of {host}:\n{listed}"
+        if page.text.startswith("["):  # a dialog, or the page still loading
+            said = f"{said}\n{page.text.partition(chr(10))[0]}"
+        return replace(page, text=said, notes=(*seen.notes, *page.notes))
+
+    def _unmoved(self, agent_id: str, path: str, real: Path) -> Path:
+        """``real``, if ``path`` still leads there and may still be read."""
+        if self._uploadable(agent_id, path) != real:
+            raise ToolError("the path changed while waiting: nothing was sent")
+        return real
+
+    async def _ask_to_send(self, agent_id: str, url: str, files: list[uploads.Seen]) -> str:
+        """Data leaving: a person is asked whatever the rules, except in full mode."""
+        host = url_host(url)
+        many = "arquivo" if len(files) == 1 else f"{len(files)} arquivos"
+        shown = [{"path": str(f.path), "bytes": f.size, "host": host} for f in files]
+        await self._gate.require(
+            agent_id,
+            Action(RuleKind.BROWSER, url),
+            title=f"Enviar {many} para {host}",
+            detail={"url": url, "files": shown},
+            ask_always=not self._gate.unattended(agent_id),
+        )
+        return host
 
     def check_dialog(self, agent_id: str, arguments: JsonDict) -> None:
         """Before anybody is asked: an answer that would be refused reaches no person."""
@@ -397,6 +501,12 @@ def _optional_target(arguments: JsonDict, *others: str) -> dict[str, str]:
         listed = ", ".join(repr(name) for name in names)
         raise ToolError(f"give at most one of {listed}")
     return given
+
+
+def _check_files(arguments: JsonDict) -> None:
+    _optional_target(arguments)
+    if not arguments["paths"]:
+        raise ToolError(f"give 1 to {uploads.MAX_FILES} files")
 
 
 def _fields(arguments: JsonDict) -> list[dict[str, str]]:
@@ -673,6 +783,30 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         downloads,
         read_only=True,
         show=lambda agent, page: page.text,
+    )
+
+    async def upload(agent: str, args: JsonDict) -> PageSnapshot:
+        ref, selector = args.get("ref", ""), args.get("selector", "")
+        return await manager.upload(agent, ref, selector, args["paths"])
+
+    tool(
+        "santo_browser_upload",
+        f"Give 1 to {uploads.MAX_FILES} files (20 MB each, no folders) to a file input of the "
+        "current page, given by a snapshot reference (ref) or a selector, or, with neither, to "
+        "the file chooser the page just opened. Paths are relative to your workspace or "
+        "absolute, and must be files you may read. Sending a file is data leaving: the person is "
+        "asked to approve each upload, with the files and the site, except in full mode. Once "
+        "given, the page's scripts can read the files. " + _REFUSED,
+        _schema(
+            ["paths"],
+            ref=text,
+            selector=text,
+            paths={"type": "array", "items": text, "maxItems": uploads.MAX_FILES},
+        ),
+        upload,
+        show=lambda agent, page: page.text,
+        check=_check_files,
+        precheck=manager.check_upload,
     )
 
     async def dialog(agent: str, args: JsonDict) -> PageSnapshot:

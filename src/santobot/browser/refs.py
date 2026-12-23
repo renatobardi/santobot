@@ -56,6 +56,8 @@ _STATES = (
     "level",
 )
 
+_CHANGED_INPUT = "the page or its file input changed while waiting: nothing was sent"
+_GONE_CHOOSER = "the file chooser is gone: open it again, or give a ref or selector"
 TYPED_BY_PERSON = "password fields are typed by the person, not by the agent"
 OUTSIDE = "a frame outside the approved sites"
 _THREW = "the element could not be acted on: the page does not let it be"
@@ -155,6 +157,12 @@ _FIELD = "function () {" + _FIELD_OF + " return fieldOf(this); }"
 _VISIBLE = """function () {
   const box = this.getBoundingClientRect();
   return box.width > 0 && box.height > 0 && getComputedStyle(this).visibility === 'visible';
+}"""
+_FILE_KIND = """function () {
+  if (!(this instanceof HTMLInputElement) || this.type !== 'file') return 'other';
+  if (this.matches(':disabled')) return 'disabled';
+  if (this.webkitdirectory) return 'folder';
+  return this.multiple ? 'many' : 'one';
 }"""
 _CHECKED = """function () {
   if (this.matches('input[type=checkbox], input[type=radio]')) return this.checked;
@@ -364,6 +372,15 @@ async def _require_small_process(session: Any) -> None:
     await session.send("HeapProfiler.collectGarbage")
     if (await session.send("Memory.getDOMCounters"))["nodes"] > _MAX_PROCESS_NODES:
         raise RefError(_TOO_LARGE)
+
+
+@dataclass(frozen=True)
+class FileInput:
+    """A file input and the document that owns it."""
+
+    target: _Target
+    url: str  # the document's, or its origin if it has no address of its own
+    multiple: bool
 
 
 class References:
@@ -1004,6 +1021,65 @@ class References:
         await self._press(target, pressed, world, name, main)
         if await self._call(target, box, _CHECKED) is not checked:
             raise RefError(f"clicking {name} did not change it")
+
+    async def file_input(self, ref: str) -> FileInput:
+        target, element, _, _ = await self._resolve(ref)
+        return await self._file_input(target, element)
+
+    async def file_input_of(self, cdp: Any, element: Any) -> FileInput:
+        """By a Playwright element of the top document, which may be the input's label."""
+        target, found, _ = await self._adopt(cdp, element)
+        field = await self._field(target, found)
+        node = (await cdp.send("DOM.describeNode", {"objectId": field}))["node"]
+        return await self._file_input(replace(target, node=node["backendNodeId"]), field)
+
+    async def file_input_at(self, cdp: Any, frame: str, node: int) -> FileInput:
+        """By the node of a file chooser the page opened."""
+        found = (await frames_of(cdp)).get(frame)
+        if found is None:
+            raise RefError(_GONE_CHOOSER)
+        target = _Target(cdp, frame, found[1]["loaderId"], node, "", "")
+        try:
+            element = await self._object(target, node, await _world(cdp, frame))
+        except Exception as error:
+            raise RefError(_GONE_CHOOSER) from error
+        return await self._file_input(target, element)
+
+    async def _file_input(self, target: _Target, element: str) -> FileInput:
+        found = (await frames_of(target.cdp)).get(target.frame)
+        if found is None or not self.in_scope(found[1]):
+            raise RefError(f"the input is in {OUTSIDE}")
+        kind = await self._call(target, element, _FILE_KIND)
+        if kind == "folder":
+            raise RefError("the input takes a folder: folders are not uploaded")
+        if kind not in ("one", "many"):
+            raise RefError("the element is not a file input that can be given a file")
+        info = found[1]
+        url = info["url"]
+        if not url.startswith(("http:", "https:")):
+            url = info["securityOrigin"]
+        return FileInput(target, url, kind == "many")
+
+    async def set_files(self, wanted: FileInput, paths: list[str]) -> None:
+        """Give ``paths`` to the input, if it is still the one of the same document."""
+        target = wanted.target
+        try:
+            found = (await frames_of(target.cdp)).get(target.frame)
+            if found is None or found[1]["loaderId"] != target.loader:
+                raise RefError(_CHANGED_INPUT)
+            element = await self._object(
+                target, target.node, await _world(target.cdp, target.frame)
+            )
+            if not await self._call(target, element, "function () { return this.isConnected; }"):
+                raise RefError(_CHANGED_INPUT)
+            if (await self._file_input(target, element)).url != wanted.url:
+                raise RefError(_CHANGED_INPUT)
+            given = {"files": paths, "backendNodeId": target.node}
+            await target.cdp.send("DOM.setFileInputFiles", given)
+        except RefError:
+            raise
+        except Exception as error:  # the node or its frame no longer exists
+            raise RefError(_CHANGED_INPUT) from error
 
     async def type(self, ref: str, text: str) -> None:
         """Replace the content of a text field or editable element."""

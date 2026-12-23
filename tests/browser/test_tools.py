@@ -41,6 +41,9 @@ class FakeGate:
     def denies(self, agent_id: str, action: Action) -> bool:
         return action.target in self.denied
 
+    def unattended(self, agent_id: str) -> bool:
+        return False
+
     async def require(
         self,
         agent_id: str,
@@ -271,6 +274,7 @@ def test_tool_definitions(registry: ToolRegistry) -> None:
         "santo_browser_tab_close",
         "santo_browser_batch",
         "santo_browser_dialog",
+        "santo_browser_upload",
         "santo_browser_downloads",
     }
     assert all(t.input_schema["additionalProperties"] is False for t in tools.values())
