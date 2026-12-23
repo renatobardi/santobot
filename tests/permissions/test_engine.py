@@ -315,6 +315,29 @@ _EVERY_MODE = [M.ASK, M.ACCEPT_EDITS, M.SMART, M.FULL_SANDBOX, M.FULL]
         "echo $(santobot agents)",
         "time santobot agents",
         "(python -m santobot agents)",
+        # project runners
+        "uv run santobot agents",
+        "uv run python -m santobot agents",
+        "uv run -m santobot agents",
+        "uv run --with requests santobot agents",
+        "uv run .venv/bin/santobot agents",
+        "uvx santobot agents",
+        "poetry run santobot agents",
+        "pipx run santobot==0.1.0 agents",
+        "pdm run santobot agents",
+        "hatch run santobot agents",
+        "rye run santobot agents",
+        "uv run bash -c 'santobot agents'",
+        # Windows shells and launchers
+        'cmd /c "santobot agents"',
+        "cmd.exe /c santobot.exe agents",
+        r"C:\Windows\System32\cmd.exe /c santobot agents",
+        "powershell -Command santobot agents",
+        'pwsh -c "santobot run ana x"',
+        "start santobot agents",
+        # a glob as the program: the line cannot be read
+        "/bin/santo*ot agents",
+        "santo?ot agents",
     ],
 )
 def test_santobots_own_command_line_needs_the_person(ws: Path, command: str, mode: M) -> None:
@@ -337,6 +360,11 @@ def test_santobots_own_command_line_needs_the_person(ws: Path, command: str, mod
         'grep -rn "santobot run" README.md',
         "cat src/santobot/cli.py > copia.py",
         "env | grep SANTOBOT_HOME",
+        "uv run pytest",
+        "poetry run ruff check",
+        "uv run mypy src/santobot",
+        "uv pip show santobot",
+        "cmd /c type docs/santobot.md",
     ],
 )
 def test_only_mentioning_santobot_is_not_calling_it(ws: Path, command: str, mode: M) -> None:

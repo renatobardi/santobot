@@ -76,6 +76,18 @@ _WRAPPERS = frozenset(
         "fish",
     ]
 )
+# Only for noticing SantoBot's own command line. Project runners, with the word after which comes
+# what they run, and the Windows shells and launchers.
+_RUNNERS = {
+    "uv": "run",
+    "uvx": None,
+    "poetry": "run",
+    "pipx": "run",
+    "pdm": "run",
+    "hatch": "run",
+    "rye": "run",
+}
+_WINDOWS_SHELLS = frozenset(["cmd", "powershell", "pwsh", "start"])
 
 
 def _is_bare_mcp(text: str) -> bool:
@@ -359,6 +371,8 @@ def _exec_blocks(pattern: str, line: str) -> bool:
 _NAMES_SANTOBOT = re.compile(
     r"(?<![\w.-])santobot(\.exe)?(?![\w./\\-])|(?<![\w-])-[a-z]*m\s*santobot(?![\w-])"
 )
+# As what a runner runs: bare or installed, maybe with a version. Not a folder of that name.
+_RUN_AS_SANTOBOT = re.compile(r"([\w-]+:|.*/(bin|scripts)/)?santobot(\.exe)?([@=<>~].*)?")
 _PYTHON = re.compile(r"(python[0-9.]*w?|py)(\.exe)?")
 _RUNS_SANTOBOT = re.compile(r"(?:^| )-[a-z]*m ?santobot(\.[\w.]+)?(?= |$)")
 
@@ -378,12 +392,39 @@ def calls_santobot(line: str) -> bool:
                 return True
             if _PYTHON.fullmatch(program) and _RUNS_SANTOBOT.search(" ".join(words[1:])):
                 return True
-            wrapped = wrapped or program in _WRAPPERS
+            name = program.removesuffix(".exe")
+            run = _run_by(name, words[1:])
+            if any(map(_RUN_AS_SANTOBOT.fullmatch, run)) or _RUNS_SANTOBOT.search(" ".join(run)):
+                return True
+            wrapped = (
+                wrapped or name in _WINDOWS_SHELLS or not _WRAPPERS.isdisjoint((program, *run))
+            )
+    if parts is None and _globs_santobot(line):
+        return True
     if parts is not None and not wrapped:
         return False
     return any(
         _NAMES_SANTOBOT.search(re.sub(quoting, "", line).casefold())
         for quoting in (r"['\"]", r"['\"\\]")
+    )
+
+
+def _run_by(program: str, arguments: list[str]) -> list[str]:
+    """The words a project runner passes on; none when this is not one running something."""
+    if program not in _RUNNERS:
+        return []
+    after = _RUNNERS[program]
+    if after is None:
+        return arguments
+    return arguments[arguments.index(after) + 1 :] if after in arguments else []
+
+
+def _globs_santobot(line: str) -> bool:
+    """Whether a glob in the line, such as ``/bin/santo*ot``, may stand for the program."""
+    names = (w.casefold().rsplit("/", 1)[-1].removesuffix(".exe") for w in line.split())
+    return any(
+        set(name) & set("*?[") and len(name.strip("*?")) >= 3 and fnmatchcase("santobot", name)
+        for name in names
     )
 
 
