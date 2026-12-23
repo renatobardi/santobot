@@ -1057,3 +1057,63 @@ async def test_the_empty_channel_does_not_promise_that_nothing_will_run(site: Si
     page = (await site.get(f"/channels/{channel}")).text
     assert "não acorda ninguém" not in page
     assert "pode disparar rotinas" in page
+
+
+# --- follow-ups ----------------------------------------------------------------------------------
+
+
+def followup(site: Site, agent_id: str = "ana", name: str = "Retorno: ver o deploy") -> int:
+    return site.core.routines.create(
+        agent_id,
+        name=name,
+        prompt=name.removeprefix("Retorno: "),
+        schedule_kind="once",
+        schedule_expr="2999-01-01T10:00",
+        origin={"followup": 1},
+    ).id
+
+
+async def test_a_follow_up_shows_who_made_it_and_is_cancelled(site: Site) -> None:
+    site.core.create_agent("Ana")
+    site.core.create_agent("Bia")
+    mine = site.core.routines.create(
+        "ana", name="Da pessoa", prompt="p", schedule_kind="once", schedule_expr="2999-01-01T10:00"
+    ).id
+    assert "criada pelo agente" not in (await site.get("/routines")).text
+    own, other = followup(site), followup(site, "bia", "Retorno: da Bia")
+
+    assert (await site.get("/routines")).text.count("criada pelo agente") == 2
+    page = section((await site.get("/agents/ana")).text, "proatividade")
+    assert "criada pelo agente" in page and "ver o deploy" in page
+    assert "Da pessoa" not in page and "da Bia" not in page
+
+    for foreign in (mine, other, 999):
+        assert (await site.post(f"/agents/ana/followups/{foreign}/cancel")).status == 404
+    reply = await site.post(f"/agents/ana/followups/{own}/cancel", hx=True)
+    assert reply.status == 200 and "Nenhum retorno pendente." in reply.text
+    assert [r.id for r in site.core.routines.list()] == [mine, other]
+
+
+async def test_the_proactivity_switch(site: Site) -> None:
+    site.core.create_agent("Ana")
+    page = section((await site.get("/agents/ana")).text, "proatividade")
+    assert "Proatividade" in page and "Desligar" in page
+
+    off = await site.post("/agents/ana/proactivity", {"proactive": "off"}, hx=True)
+    assert off.status == 200 and "Ligar" in off.text and "<html" not in off.text
+    assert not site.core.agents.get("ana").proactive
+    await site.post("/agents/ana/proactivity", {"proactive": "on"})
+    assert site.core.agents.get("ana").proactive
+    bad = await site.post("/agents/ana/proactivity", {"proactive": "talvez"}, hx=True)
+    assert bad.status == 422
+    assert (await site.post("/agents/nope/proactivity", {"proactive": "off"})).status == 404
+
+
+async def test_a_follow_up_is_not_offered_as_a_source(site: Site) -> None:
+    site.core.create_agent("Ana")
+    own = followup(site)
+    page = (await site.get("/routines")).text
+    sources = page.split('name="after_routine_id"')[1].split("</select>")[0]
+    assert f'value="{own}"' not in sources
+    reply = await site.post("/routines", event_form("after", after_routine_id=str(own)), hx=True)
+    assert reply.status == 422 and "outra rotina deste agente" in reply.text

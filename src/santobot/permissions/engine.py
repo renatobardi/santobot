@@ -32,6 +32,8 @@ _EDIT_MODES = (PermissionMode.ACCEPT_EDITS, PermissionMode.SMART)
 _EDITS = "Editar arquivos na pasta de trabalho"
 # Writing here can turn an edit into code execution or more permissions.
 _PROTECTED_DIRS = frozenset({".git", ".devin"})
+# Scheduling its own return is something the agent may do on its own from "smart" upwards.
+_SMART_TOOLS = frozenset(f"mcp__santobot__santo_followup_{name}" for name in ("create", "cancel"))
 # After one of these, what a later command reaches can no longer be checked in advance.
 _PATH_REDIRECTORS = frozenset({"cd", "pushd", "popd", "ln", "cp", "mv", "export"})
 _CONTENT_READERS = frozenset({"cat", "head", "tail", "wc", "grep", "rg"})
@@ -64,6 +66,8 @@ class AgentPolicy:
     deny: tuple[Rule, ...] = ()
     # SantoBot's own data: only a rule of the agent opens it. ``None`` skips the check.
     santobot_home: Path | None = None
+    # MCP tools the user has switched off: refused, so that nobody is asked about them.
+    off: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -241,6 +245,8 @@ def decide(
     is_exec = action.kind is RuleKind.EXEC
     words = _shell_arguments(action.target, workspace) if is_exec else set()
 
+    if action.kind is RuleKind.MCP and action.target in agent.off:
+        return Decision(Effect.DENY, "Proatividade desligada pelo usuário: nada foi agendado.")
     if rule := _blocking(org.deny, action, workspace, words, read):
         return Decision(Effect.DENY, "Bloqueado pela organização.", rule.text, org=True)
     if rule := _blocking(agent.deny, action, workspace, words, read):
@@ -278,6 +284,9 @@ def decide(
         return allowed
     if agent.mode in _EDIT_MODES and _is_workspace_edit(action, workspace):
         return Decision(Effect.ALLOW, "Edição dentro da pasta de trabalho liberada pelo modo.")
+    smart = agent.mode is PermissionMode.SMART and action.kind is RuleKind.MCP
+    if smart and action.target in _SMART_TOOLS:
+        return Decision(Effect.ALLOW, "Retorno do próprio agente liberado pelo modo.")
     return Decision(Effect.ASK, "Precisa da sua aprovação.")
 
 

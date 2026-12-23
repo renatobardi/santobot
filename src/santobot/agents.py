@@ -33,6 +33,7 @@ class Agent:
     permission_mode: str
     queue_paused: bool
     created_at: str
+    proactive: bool
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,7 @@ def _agent(row: sqlite3.Row) -> Agent:
         row["permission_mode"],
         bool(row["queue_paused"]),
         row["created_at"],
+        bool(row["proactive"]),
     )
 
 
@@ -147,6 +149,10 @@ class AgentStore:
     def set_model(self, agent_id: str, model: str | None) -> None:
         self.get(agent_id)
         self._db.execute("UPDATE agents SET model = ? WHERE id = ?", (model, agent_id))
+
+    def set_proactive(self, agent_id: str, proactive: bool) -> None:
+        self.get(agent_id)
+        self._db.execute("UPDATE agents SET proactive = ? WHERE id = ?", (int(proactive), agent_id))
 
     def set_queue_paused(self, agent_id: str, paused: bool) -> None:
         self.get(agent_id)

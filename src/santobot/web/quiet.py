@@ -31,6 +31,10 @@ def _lowers_mode(request: Request, form: FormData) -> bool:
     return form.getlist("mode") == ["ask"]
 
 
+def _turns_proactivity_off(request: Request, form: FormData) -> bool:
+    return form.getlist("proactive") == ["off"]
+
+
 def _restricts(request: Request, form: FormData) -> bool:
     return form.getlist("effect") in (["deny"], ["ask"])
 
@@ -56,6 +60,7 @@ _ONLY_REDUCES: dict[object, Callable[[Request, FormData], bool]] = {
     routes_ui.disable_routine: _always,
     routes_ui.decide: _rejects,
     routes_ui.set_mode: _lowers_mode,
+    routes_ui.set_proactivity: _turns_proactivity_off,
     routes_ui.add_rule: _restricts,
     routes_ui.remove_rule: _removes_allow_rule,
     routes_ui.set_categories: _only_removes_categories,

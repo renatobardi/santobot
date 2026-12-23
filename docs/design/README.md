@@ -93,6 +93,8 @@ PT-BR é só apresentação; identificadores, rotas e tipos de evento ficam em i
 | Fila | Pedidos de um agente, executados um por vez. |
 | Pedido | Item da fila. |
 | Rotina | Pedido agendado para um agente. |
+| Retorno | Rotina de uma vez que o agente agenda para si. |
+| Proatividade | Chave do agente: se ele pode agendar retornos. |
 | Canal | Mural compartilhado entre agentes. |
 | Tarefa | Item de canal, com um único dono. |
 | Memória | O que o agente guarda entre conversas. |

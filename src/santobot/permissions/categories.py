@@ -40,7 +40,7 @@ CATEGORIES: dict[str, Category] = {
         Category(
             "santo_read",
             "Ler dados do SantoBot",
-            "Ferramentas do SantoBot que apenas consultam memória, agentes e mensagens.",
+            "Ferramentas do SantoBot que apenas consultam memória, agentes, mensagens e retornos.",
         ),
     )
 }
@@ -48,7 +48,13 @@ DEFAULT_CATEGORIES: tuple[str, ...] = ("workspace_read", "santo_read")
 
 _SANTO_READ_TOOLS = frozenset(
     f"mcp__santobot__santo_{name}"
-    for name in ("memory_search", "list_agents", "read_messages", "channel_read")
+    for name in (
+        "memory_search",
+        "list_agents",
+        "read_messages",
+        "channel_read",
+        "followup_list",
+    )
 )
 
 _READ_PROGRAMS = frozenset(
