@@ -3,5 +3,14 @@
 {% block title %}Aprovações{% endblock %}
 {% block content %}
 {% call ui.page_head("Aprovações") %}O agente fica parado até você decidir. Nada é aprovado sozinho.{% endcall %}
+<div class="stack">
 {% include "_approvals.html" %}
+<section id="avisos" class="card" aria-labelledby="titulo-avisos">
+  <h2 id="titulo-avisos">Avisos</h2>
+  <p class="muted">Notificações do navegador quando um agente precisa de você. O número no título da aba aparece sempre.</p>
+  <p id="estado-avisos" role="status"></p>
+  <div><button type="button" id="ativar-avisos">Ativar avisos</button></div>
+  {% include "_notices.html" %}
+</section>
+</div>
 {% endblock %}
