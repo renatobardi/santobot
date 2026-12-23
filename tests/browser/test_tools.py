@@ -155,9 +155,6 @@ class FakeSession:
         self._load(self.world.links.get("screenshot", self.url))
         return PageSnapshot(self.url, "Title", "", png=PNG)
 
-    def redact(self, text: str) -> str:
-        return text.replace("hunter2", "[password]")
-
     async def close(self) -> None:
         self.closed = True
 
@@ -295,14 +292,35 @@ async def test_rejected_redirect_is_not_followed(registry: ToolRegistry, world: 
 async def test_a_blocked_address_is_stored_and_shown_without_secrets(
     registry: ToolRegistry, world: World
 ) -> None:
-    led = "https://ann:letmein@b.example/landing?pw=hunter2#hunter2"
+    led = "https://ann:letmein@b.example/landing?password=hunter2"
     world.redirects[A] = led
     await _open(registry, A)
     _, action, title, detail = world.gate.calls[1]
-    shown = "https://b.example/landing?pw=[password]#[password]"
+    shown = "https://b.example/landing?password=[REDACTED]"
     assert (action.target, detail, title) == (shown, {"url": shown}, "Navegar para b.example")
     assert world.log[-1] == f"goto {led}"  # the address itself is only used to go there
     assert "letmein" not in str(world.gate.calls)
+
+
+async def test_an_address_the_agent_opens_is_stored_without_secrets(
+    registry: ToolRegistry, world: World
+) -> None:
+    led = "https://ann:letmein@a.example/?token=abc123&q=1"
+    await _open(registry, led)
+    _, action, _, detail = world.gate.calls[0]
+    shown = "https://a.example/?token=[REDACTED]&q=1"
+    assert (action.target, detail) == (shown, {"url": shown})
+    assert world.log[-1] == f"goto {led}"
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["ftp://ann:letmein@a.example/", "https://a.example/ ?token=abc123", "https:///?token=abc123"],
+)
+async def test_an_invalid_address_is_not_quoted_back(registry: ToolRegistry, url: str) -> None:
+    with pytest.raises(ToolError, match="URL") as refused:
+        await _open(registry, url)
+    assert "letmein" not in str(refused.value) and "abc123" not in str(refused.value)
 
 
 async def test_second_block_is_an_error(registry: ToolRegistry, world: World) -> None:
@@ -636,7 +654,7 @@ async def test_no_page_open(
     [
         (BrowserUnavailable("instale o Chrome"), "instale o Chrome"),
         (BrowserError("Timeout 30000ms exceeded."), "Timeout 30000ms"),
-        (ValueError("bad selector"), "bad selector"),
+        (ValueError("Port is not a number: bad"), "^invalid URL or selector$"),
     ],
 )
 async def test_driver_failures_become_tool_errors(
@@ -845,3 +863,15 @@ async def test_close_all_survives_a_failing_close(
     with pytest.raises(RuntimeError, match="boom"):
         await manager.close_all()
     assert slow.closed
+
+
+def test_the_tools_say_what_a_filled_password_does(registry: ToolRegistry) -> None:
+    said = {t.name.removeprefix("santo_browser_"): t.description for t in registry.list()}
+    sealed = "While a password is filled in"
+    assert f"{sealed}, answers only that it is" in said["snapshot"]
+    for name in ("read", "click", "type", "fill", "select", "key", "scroll", "screenshot"):
+        assert "Refused while a password is filled in" in said[name], name
+    assert "with no argument" in said["wait"] and sealed in said["wait"]
+    for name in ("open", "back", "forward", "reload"):
+        assert f"{sealed}, the answer holds nothing of the page" in said[name], name
+    assert "displays a password" not in said["screenshot"]

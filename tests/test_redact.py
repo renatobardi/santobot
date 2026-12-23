@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from santobot.redact import REDACTED, redact, redact_obj
+from santobot.redact import REDACTED, redact, redact_obj, redact_url
 
 R = REDACTED
 # Fake values assembled at runtime so that secret scanners do not flag this file.
@@ -334,3 +334,37 @@ def test_review_gaps_leave_ordinary_text(text: str) -> None:
 def test_redact_obj_docker_auth() -> None:
     obj = {"auths": {"r.io": {"auth": "dTpw"}}, "auth": {"type": "basic"}}
     assert redact_obj(obj) == {"auths": {"r.io": {"auth": R}}, "auth": {"type": "basic"}}
+
+
+# --- addresses: by the name of the parameter, never by what it holds ------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        ("https://ann:pw@a.example:8443/x?q=1", "https://a.example:8443/x?q=1"),
+        (
+            "https://a.example/cb?code_id=7&access_token=abc&q=two+words#id_token=xyz&state=1",
+            "https://a.example/cb?code_id=7&access_token=[REDACTED]&q=two+words"
+            "#id_token=[REDACTED]&state=1",
+        ),
+        ("https://a.example/?Password=x;api-key=y", None),
+        ("https://a.example/?pass%77ord=x&client_secret=y", None),
+        ("https://a.example/#/reset?token=abc", "https://a.example/#/reset?token=[REDACTED]"),
+        ("https://a.example/token=in/path?q=password", None),
+        ("https://a.example/?token=&flag", "https://a.example/?token=&flag"),
+        ("about:blank", "about:blank"),
+        ("http://[::1]:3000/?secret=1", "http://[::1]:3000/?secret=[REDACTED]"),
+    ],
+)
+def test_redact_url(url: str, shown: str | None) -> None:
+    hidden = {
+        "https://a.example/?Password=x;api-key=y": (
+            "https://a.example/?Password=[REDACTED];api-key=[REDACTED]"
+        ),
+        "https://a.example/?pass%77ord=x&client_secret=y": (
+            "https://a.example/?pass%77ord=[REDACTED]&client_secret=[REDACTED]"
+        ),
+        "https://a.example/token=in/path?q=password": url,
+    }
+    assert redact_url(url) == (hidden[url] if shown is None else shown)

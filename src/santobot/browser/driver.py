@@ -15,17 +15,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from santobot.browser.refs import WAITS, References, RefError
 from santobot.paths import ensure_private_dir
+from santobot.redact import redact_url
 
 _MAX_TEXT = 20_000
 # Both well under the deadline, which is for a page that does not answer at all: one stalled
@@ -38,6 +38,7 @@ _ACTION_TIMEOUT_MS = 10_000
 _DEADLINE_S = 30.0
 _STOP_S = 5.0  # for a cancelled action to unwind, and for the browser to close
 _CLOSED = "the browser was closed"
+_ERROR_PAGE = re.compile("chrome-error:")  # where Chrome goes when a request fails
 _HOST = re.compile(r"[a-z0-9._-]+|[0-9a-f]*:[0-9a-f:.]+")
 _T = TypeVar("_T")
 _POLL_MS = 100
@@ -64,19 +65,11 @@ _NO_FRAMES = (
     "element's reference"
 )
 _WRITTEN = "written"  # all that typing says: what a field holds is not read back
-# Where a password seen earlier is on the page, a selector that matches by text or by attribute
-# tells what it is, guess by guess. Only CSS that names elements by tag, class, id and position
-# is taken then: no quotes, no ``[``, no ``=``, no engine and no other pseudo-class.
-_PLAIN_CSS = re.compile(
-    r"(?:[\w\s#.*,>+~()-]"
-    r"|:(?:first-child|last-child|only-child|first-of-type|last-of-type|checked|disabled|enabled"
-    r"|focus|not|is|has|where)(?![-\w])"
-    r"|:nth-(?:child|of-type)\([0-9n+\s-]+\))+"
-)
-_PLAIN_ONLY = (
-    "while a password seen earlier is on this page, only a plain CSS selector is taken (tags, "
-    "#ids, .classes): use a reference from santo_browser_snapshot"
-)
+# Said instead of what Playwright says, which quotes the selector.
+_BAD_SELECTOR = "the selector is not valid"
+# Playwright's own engines, which are not public syntax: several take selectors inside strings,
+# however escaped, and match attributes their own way.
+_INTERNAL = "internal:"
 # A selector testing a value answers, by matching or not, what a password field holds. Looked for
 # once escapes and comments are undone: CSS ``[value…]``, XPath ``@value`` or any attribute, and
 # the engines that match a component's own properties.
@@ -131,14 +124,14 @@ class Launched:
 def url_host(url: str) -> str:
     """Host of a navigable URL; ``ValueError`` for anything a browser might read differently."""
     if any(c.isspace() or not c.isprintable() or c == "\\" for c in url):
-        raise ValueError(f"URL com espaços ou caracteres inválidos: {url!r}")
+        raise ValueError("URL com espaços ou caracteres inválidos")
     parts = urlsplit(url)
     _ = parts.port  # raises ValueError on a malformed port
     host = (parts.hostname or "").rstrip(".")
     if parts.scheme not in ("http", "https") or not parts.netloc.isascii():
-        raise ValueError(f"URL não permitida (só http/https, host em ASCII/punycode): {url!r}")
+        raise ValueError("URL não permitida (só http/https, host em ASCII/punycode)")
     if not _HOST.fullmatch(host):
-        raise ValueError(f"URL sem host válido: {url!r}")
+        raise ValueError("URL sem host válido")
     return host
 
 
@@ -162,6 +155,12 @@ def clean_text(text: str) -> str:
     return text if len(text) <= _MAX_TEXT else text[:_MAX_TEXT] + "…[truncated]"
 
 
+def _without_query(url: str) -> str:
+    """``url`` up to its path: what follows may be what was typed."""
+    parts = urlsplit(url)
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
+
+
 def _overlap(box: Mapping[str, float] | None, area: Mapping[str, float]) -> dict[str, float] | None:
     """The part of ``box`` inside ``area``, both as Playwright boxes; ``None`` if there is none."""
     if box is None:
@@ -172,6 +171,12 @@ def _overlap(box: Mapping[str, float] | None, area: Mapping[str, float]) -> dict
     if width <= 0 or height <= 0:
         return None
     return {"x": x, "y": y, "width": width, "height": height}
+
+
+def _refuse_selector(selector: str) -> None:
+    if _INTERNAL in selector:
+        raise BrowserError(f"{_INTERNAL} engines are not selector syntax: use CSS, text or XPath")
+    _refuse_value_test(selector)
 
 
 def _refuse_value_test(selector: str) -> None:
@@ -196,17 +201,11 @@ def _refuse_value_test(selector: str) -> None:
         )
 
 
-def _require_plain(selector: str) -> None:
-    plain = _PLAIN_CSS.fullmatch(selector) and ">>" not in selector
-    if not plain or selector.lstrip().startswith(".."):  # ``..`` is XPath to Playwright
-        raise BrowserError(_PLAIN_ONLY)
-
-
 def _locate(page: Any, selector: str) -> Any:
     """A locator for ``selector``, refused unresolved if it could leave the top document."""
     if any(step in selector for step in _ENTERS_FRAMES):
         raise BrowserError(_NO_FRAMES)
-    _refuse_value_test(selector)
+    _refuse_selector(selector)
     return page.locator(selector)
 
 
@@ -263,11 +262,9 @@ class BrowserSession:
         Its references replace those of any earlier snapshot.
         """
         if selector is not None:
-            _refuse_value_test(selector)
+            _refuse_selector(selector)
 
         async def read(page: Any) -> str:
-            if selector is not None:
-                self._check_selector(selector)
             context = self._browser_context()
             return await _bounded(self._refs.snapshot(context, page, self._cdp, selector))
 
@@ -305,7 +302,7 @@ class BrowserSession:
                 await asyncio.wait_for(waiting, timeout_s)
             except TimeoutError:
                 await self._check_scope()
-                # Not quoted back: masked, a right guess of a password would show as such.
+                # Nothing the agent wrote is quoted back.
                 wanted = "the text" if text else "the element"
                 what = wanted if text or ref or selector else "the page to load"
                 raise BrowserError(f"timed out after {timeout_s:g} s waiting for {what}") from None
@@ -343,7 +340,7 @@ class BrowserSession:
         shortcut = name in _SHORTCUTS and bool(held & {"Control", "Meta"})
         cuts = name == "Delete" and "Shift" in held
         if not known or not (name in _KEYS or shortcut) or cuts:
-            raise BrowserError(f"key not allowed: {key!r}")
+            raise BrowserError("key not allowed: see the tool's list")
 
         async def act(page: Any) -> None:
             context = self._browser_context()
@@ -384,7 +381,7 @@ class BrowserSession:
 
         Stops at the first field that fails, with a ``BrowserError`` that also says it.
         """
-        filled: list[str] = []
+        filled: list[int] = []
         failure = ""
 
         async def act(page: Any) -> None:
@@ -396,7 +393,6 @@ class BrowserSession:
                     failure = f"stopped at field {number}: refused: {WAITS}"
                     return
                 ref, selector = field.get("ref", ""), field.get("selector", "")
-                name = f"ref {ref}" if ref else f"selector {json.dumps(selector)}"
                 try:
                     if ref:
                         await _bounded(self._refs.type(ref, field["text"]))
@@ -404,12 +400,12 @@ class BrowserSession:
                         await self._fill(page, selector, field["text"])
                 except (self._browser.error, RefError, BrowserError, TimeoutError) as error:
                     reason = str(error).partition("\n")[0] or "the page did not answer in time"
-                    failure = f"stopped at field {number} ({name}): refused: {reason}"
+                    failure = f"stopped at field {number}: refused: {reason}"
                     return
-                filled.append(name)
+                filled.append(number)
 
         async def report(page: Any) -> str:
-            lines = [f"{number}. {name}: {_WRITTEN}" for number, name in enumerate(filled, 1)]
+            lines = [f"field {number}: {_WRITTEN}" for number in filled]
             if failure:
                 earlier = "\n".join(["Filled before it:", *lines]) if lines else "Nothing filled."
                 raise BrowserError(f"{failure}\n{earlier}")
@@ -421,7 +417,6 @@ class BrowserSession:
         """PNG of the visible area, or of the visible part of one element, in CSS pixels.
 
         It shows whatever is on screen there, frames of sites that were not approved included.
-        Refused while the page displays a password.
         """
         png = b""
 
@@ -438,16 +433,12 @@ class BrowserSession:
             area = _overlap(box, {"x": 0, "y": 0, **view})
             if area is None:
                 raise BrowserError("the element is not visible on the page")
-            context = self._browser_context()
-            png = await self._refs.capture(context, page, self._cdp, area)
+            png = await self._refs.capture(self._cdp, area)
             return ""
 
         snapshot = await self._locked(read=read)
-        return replace(snapshot, png=png)
-
-    def redact(self, text: str) -> str:
-        """``text`` without the passwords seen on the page, for whatever goes to the agent."""
-        return self._refs.redact(text)
+        # A sealed page has no title and gets no picture, whenever the sealing happened.
+        return snapshot if snapshot.text == WAITS else replace(snapshot, png=png)
 
     async def close(self) -> None:
         """Shut the browser down, giving up on whatever action is using it."""
@@ -468,17 +459,7 @@ class BrowserSession:
 
     async def _move(self, move: Callable[[Any], Awaitable[object]]) -> PageSnapshot:
         """Move through history or reload, like any other navigation."""
-
-        async def act(page: Any) -> None:
-            assert self._browser is not None
-            try:
-                await move(page)
-            except self._browser.error:
-                # The error page of an aborted move lands late: blanking must come after it.
-                await page.wait_for_timeout(self.settle_ms)
-                raise
-
-        return await self._locked(act, leaving=True)
+        return await self._locked(move, leaving=True)
 
     async def _locked(
         self,
@@ -520,30 +501,27 @@ class BrowserSession:
                 )
             if task.cancelled():
                 raise BrowserError(_CLOSED)
-            try:
-                return task.result()
-            except BrowserError as error:
-                raise BrowserError(self.redact(str(error))) from error
+            return task.result()
 
     async def _appears(self, page: Any, text: str, ref: str, selector: str) -> None:
         """Return once what is awaited is there, or a blocked navigation ends the wait."""
         assert self._browser is not None
         wanted = " ".join(text.split())
         if selector:
-            await self._locate(page, selector).count()  # a malformed selector fails at once
+            await self._count(page, selector)  # a malformed selector fails at once
         while self._blocked is None:
             try:
                 if ref:
                     found = await self._refs.visible(ref)
                 elif selector:
-                    found = bool(await self._locate(page, selector).count()) and bool(
+                    found = bool(await self._count(page, selector)) and bool(
                         await self._on_element(page, selector, "is_visible")
                     )
                 elif text:
                     # Not the whole survey each time: the one before the wait has looked.
                     if await self._refs.filled_now(self._cdp):
                         raise BrowserError(WAITS)
-                    shown = self.redact(await self._on_element(page, "body", "inner_text"))
+                    shown = await self._on_element(page, "body", "inner_text")
                     found = wanted in " ".join(shown.split())
                 else:
                     await page.wait_for_load_state("load")
@@ -581,7 +559,6 @@ class BrowserSession:
                 await page.wait_for_timeout(self.settle_ms)  # a script may navigate again
                 loading = loading or not await self._loaded(page)
                 await self._check_scope()
-                await self._survey()
             if read is not None:
                 text = await read(page)
             elif selector is not None:
@@ -592,6 +569,9 @@ class BrowserSession:
                 text = f"{_STILL_LOADING}\n{text}".rstrip()
             title = await page.title()
             await self._check_scope()
+            # Last, over what was just read: a page that is sealed by now gives none of it.
+            if await self._survey():
+                return PageSnapshot(_without_query(page.url), "", WAITS)
         except self._browser.error as error:
             await self._check_scope()  # an aborted navigation surfaces as a Playwright error
             # First line only: the call log that follows can quote page content.
@@ -600,7 +580,7 @@ class BrowserSession:
             raise BrowserError(str(error)) from error
         except TimeoutError as error:
             raise BrowserError("the page did not answer in time") from error
-        return PageSnapshot(self.redact(page.url), self.redact(title), self.redact(text))
+        return PageSnapshot(redact_url(page.url), title, text)
 
     async def _loaded(self, page: Any) -> bool:
         """Wait for the load event, but not for ever."""
@@ -624,6 +604,8 @@ class BrowserSession:
                 raise BrowserError("a página não pôde ser carregada")
             if route_decision(url, True, True, self.is_allowed) == "continue":
                 return
+        if self._blocked is not None:
+            await self._error_page()
         self._blocked = None
         await self._blank()
         raise NavigationBlocked(url)
@@ -646,8 +628,7 @@ class BrowserSession:
     async def _visible_text(self, page: Any) -> str:
         if not await page.locator("body").count():  # not there yet, or a document without one
             return ""
-        # Masked before anything is cut, so that no part of a password survives the cut.
-        return clean_text(self.redact(await self._on_element(page, "body", "inner_text")))
+        return clean_text(await self._on_element(page, "body", "inner_text"))
 
     async def _survey(self) -> bool:
         """Note the password fields; whether one is filled in."""
@@ -657,10 +638,7 @@ class BrowserSession:
         return await self._refs.survey(context, self._page, self._cdp)
 
     async def _read_element(self, page: Any, selector: str) -> str:
-        element = await self._element(page, selector)
-        if await _bounded(self._refs.is_secret(self._cdp, element)):
-            return "[hidden: password field]"
-        return clean_text(self.redact(await element.inner_text()))
+        return clean_text(await self._on_element(page, selector, "inner_text"))
 
     async def _on_element(self, page: Any, selector: str, method: str, *arguments: str) -> Any:
         """Call ``method`` on the first match of ``selector``."""
@@ -671,18 +649,23 @@ class BrowserSession:
 
         The element is found once, checked, and then that same element is used.
         """
-        element = await self._locate(page, selector).first.element_handle()
+        assert self._browser is not None
+        try:
+            element = await _locate(page, selector).first.element_handle()
+        except self._browser.error as error:
+            timed_out = "Timeout" in str(error)
+            reason = "no element matched the selector in time" if timed_out else _BAD_SELECTOR
+            raise BrowserError(reason) from error
         if await element.owner_frame() is not page.main_frame:  # a way in we do not know of
             raise BrowserError(_NO_FRAMES)
         return element
 
-    def _check_selector(self, selector: str) -> None:
-        if self._refs.shows:
-            _require_plain(selector)
-
-    def _locate(self, page: Any, selector: str) -> Any:
-        self._check_selector(selector)
-        return _locate(page, selector)
+    async def _count(self, page: Any, selector: str) -> int:
+        assert self._browser is not None
+        try:
+            return int(await _locate(page, selector).count())
+        except self._browser.error as error:
+            raise BrowserError(_BAD_SELECTOR) from error
 
     def _browser_context(self) -> Any:
         assert self._browser is not None
@@ -692,6 +675,15 @@ class BrowserSession:
         """Whether a frame's content may be read: same scope as a top-level navigation."""
         scoped = route_decision(url, True, True, self.is_allowed) == "continue"
         return scoped and not self.is_forbidden(url)
+
+    async def _error_page(self) -> None:
+        """Wait for the error page of a request that was failed, which can still be on its way.
+
+        Blanking before it lands leaves ``about:blank`` pending, to cut off the next navigation.
+        """
+        assert self._browser is not None
+        with contextlib.suppress(self._browser.error):  # none is coming: blank what is there
+            await self._page.wait_for_url(_ERROR_PAGE, wait_until="commit", timeout=_STOP_S * 1000)
 
     async def _blank(self) -> None:
         assert self._browser is not None

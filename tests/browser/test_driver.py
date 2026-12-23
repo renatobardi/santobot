@@ -172,6 +172,9 @@ class FakePage(Emitter):
     async def wait_for_load_state(self, state: str, **options: float) -> None:
         pass
 
+    async def wait_for_url(self, url: object, **options: object) -> None:
+        pass
+
     def set_default_timeout(self, ms: float) -> None:
         pass
 
@@ -277,7 +280,6 @@ class FakeSession(BrowserSession):
         self.stopped = 0
         self._refs.type_element = self._type_element  # type: ignore[method-assign]
         self._refs.survey = self._nothing_to_note  # type: ignore[method-assign]
-        self._refs.is_secret = self._is_secret  # type: ignore[method-assign]
         self._refs.click_element = self._click_element  # type: ignore[method-assign]
 
     async def _click_element(self, cdp: object, element: Element) -> None:
@@ -285,9 +287,6 @@ class FakeSession(BrowserSession):
 
     async def _nothing_to_note(self, *args: object, **kwargs: object) -> bool:
         return False
-
-    async def _is_secret(self, cdp: object, element: Element) -> bool:
-        return element.page.password
 
     async def _type_element(self, cdp: object, element: Element, text: str) -> None:
         if element.page.password:
@@ -654,16 +653,11 @@ async def test_cancelled_launch_stops_playwright(
         "//input[attribute :: value]",
         "//input[@*[name()='value']='h']",
         "//input[attribute::node()='h']",
-        'internal:attr=[value="h"]',
-        r'body >> internal:has="input[\u0076alue^=h]"',
         "_react=Input[value^='h']",
         "_vue=input[name='x']",
         'input:not([a="/*"])[value^="h"]:not([a="*/"])',  # strings that look like a comment
         'xpath=//input["/*"][starts-with(@value,"h")]["*/"]',
         'input:not([a="/*"])[/**/value^="h"]',
-        r'body >> internal:has="input[/**/value^=h]"',
-        "internal:has=\"_react=X[props.value ^= 'h']\"",
-        'body >> internal:and="_vue=x"',
     ],
 )
 async def test_a_selector_may_not_test_a_value(session: FakeSession, selector: str) -> None:
@@ -691,10 +685,71 @@ async def test_other_selectors_that_mention_value_are_taken(
     assert (await session.snapshot(selector)).text == f"inside {selector}"
 
 
-async def test_a_remembered_password_is_taken_out_of_error_messages(session: FakeSession) -> None:
+@pytest.mark.parametrize(
+    "selector",
+    [
+        'internal:attr=["value"=h]',
+        'internal:attr=[value="h"]',
+        r'body >> internal:has="internal:has=\"input[\\u005cu0076alue^=h]\""',
+        r'body >> internal:has="input[\u0076alue^=h]"',
+        "internal:has=\"_react=X[props.value ^= 'h']\"",
+        'body >> internal:and="_vue=x"',
+        'internal:text="words"i',
+        "*internal:role=textbox",
+    ],
+)
+async def test_an_internal_engine_is_not_a_selector_the_agent_may_use(
+    session: FakeSession, selector: str
+) -> None:
     await session.goto(OK)
-    session._refs._remember("hunter2")
-    session.page.fail = 'Element <input value="HUNTER2"> is not visible'
-    with pytest.raises(BrowserError) as error:
-        await session.click("#nope")
-    assert str(error.value) == 'Element <input value="[password]"> is not visible'
+    for attempt in (
+        session.snapshot(selector),
+        session.accessibility_tree(selector),
+        session.click(selector),
+        session.wait(selector=selector, timeout_s=1),
+    ):
+        with pytest.raises(BrowserError, match="not selector syntax"):
+            await attempt
+
+
+# --- the error page of a blocked navigation may land after the navigation failed -------------
+
+
+class LateErrorPage(FakePage):
+    """As Chrome does under load, and as observed: the failed navigation returns before its
+    error page is in place. A navigation started meanwhile is cut off by it and yet lands
+    later, cutting off the one after."""
+
+    pending = ""  # what is still on its way
+
+    async def goto(self, url: str, wait_until: str = "load") -> None:
+        if self.pending.startswith("chrome-error:"):
+            self.url, self.pending = self.pending, url
+            raise FakeError(f"interrupted by another navigation to {self.url}")
+        if self.pending:
+            self.url, self.pending = self.pending, ""
+            if self.url != url:
+                raise FakeError(f"interrupted by another navigation to {self.url}")
+        try:
+            await super().goto(url, wait_until)
+        except FakeError:
+            self.url, self.pending = "about:blank", self.url
+            raise
+
+    async def wait_for_url(self, url: object, **options: object) -> None:
+        if self.pending:
+            self.url, self.pending = self.pending, ""
+
+
+@pytest.mark.parametrize("path", ["direct", "redirect"])
+async def test_a_block_is_over_only_once_the_blank_page_is_in_place(
+    session: FakeSession, path: str
+) -> None:
+    await session.goto(OK)
+    page = session.page
+    page.__class__ = LateErrorPage
+    page.redirects[OK + "chain"] = BAD
+    with pytest.raises(NavigationBlocked):
+        await session.goto(BAD if path == "direct" else OK + "chain")
+    assert page.url == "about:blank"
+    assert (await session.goto(OK)).url == OK
