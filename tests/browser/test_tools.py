@@ -275,6 +275,7 @@ def test_tool_definitions(registry: ToolRegistry) -> None:
         "santo_browser_batch",
         "santo_browser_dialog",
         "santo_browser_upload",
+        "santo_browser_request_takeover",
         "santo_browser_downloads",
     }
     assert all(t.input_schema["additionalProperties"] is False for t in tools.values())

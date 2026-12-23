@@ -58,6 +58,7 @@ class Supervisor:
         self._workers: dict[str, _Worker] = {}
         self._callbacks: list[Callable[[Task], None]] = []
         self._claim_checks: list[Callable[[Task], str | None]] = []
+        self._pause_callbacks: list[Callable[[str], None]] = []
 
     async def start(self) -> None:
         self._approvals.expire_orphans()
@@ -111,6 +112,8 @@ class Supervisor:
         """No further task starts; the running turn goes on."""
         self._agents.set_queue_paused(agent_id, True)
         self._audit.record("queue.paused", agent_id=agent_id)
+        for callback in self._pause_callbacks:
+            callback(agent_id)
 
     def resume(self, agent_id: str) -> None:
         self._agents.set_queue_paused(agent_id, False)
@@ -148,6 +151,9 @@ class Supervisor:
     def on_task_claimed(self, check: Callable[[Task], str | None]) -> None:
         """``check`` may refuse a task that is about to run by returning the reason."""
         self._claim_checks.append(check)
+
+    def on_paused(self, callback: Callable[[str], None]) -> None:
+        self._pause_callbacks.append(callback)
 
     def effective_mode(self, agent_id: str) -> PermissionMode:
         """What the agent may do right now: ASK while it has no open session."""

@@ -11,7 +11,7 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Iterator
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,6 +20,7 @@ from santobot.audit import Audit
 from santobot.browser import uploads
 from santobot.browser.batch import register_batch, step_seen
 from santobot.browser.channels import detect_channel
+from santobot.browser.control import Control
 from santobot.browser.downloads import Downloads
 from santobot.browser.driver import (
     TABS_FULL,
@@ -31,6 +32,7 @@ from santobot.browser.driver import (
     site_of,
     url_host,
 )
+from santobot.browser.refs import WAITS
 from santobot.computer.capture import png_size
 from santobot.gate import Gate
 from santobot.paths import ensure_private_dir
@@ -60,6 +62,40 @@ _BY_RULES = "the agent's rules do not let it read that file"
 _BATCH_RUNNING = "a batch of yours is running: call again once it has answered"
 # The agent whose batch this task is running: its steps are not other calls.
 _in_batch: ContextVar[str] = ContextVar("santobot_in_batch", default="")
+
+_REQUEST = "santo_browser_request_takeover"
+_MAX_REASON = 300
+_WATCH_S = 0.2  # to notice that a request for a takeover is no longer wanted
+_REMIND_S = 30 * 60.0
+_HANDED_BACK = (
+    "the person handed the browser back. References from before are stale: take a new "
+    "santo_browser_snapshot."
+)
+_REFUSED_TAKEOVER = "the person refused to take the browser over: carry on without it."
+_ENDED = {  # why a takeover ended without a hand-back
+    "closed": "the person closed the browser while they had it: nothing was done",
+    "paused": "the agent was paused while the person had the browser: nothing was done",
+    "deleted": "the agent was deleted: nothing was done",
+    "shutdown": "SantoBot is closing: nothing was done",
+}
+
+
+@dataclass(eq=False)
+class _Request:
+    reason: str
+    tab: str  # the one the agent was on when it asked
+    answer: asyncio.Future[str]
+
+
+@dataclass(frozen=True)
+class TakeoverState:
+    """What the panel says of one agent's browser."""
+
+    holder: str  # "agent", "taking", "person" or "returning"
+    reason: str  # of the request that waits, in the agent's words
+    reloaded: bool  # a hidden browser was opened again to be seen
+    reminded: bool  # it has been long with the person
+    sealed: bool  # handed back with a password filled in, which the agent waits out
 
 
 def _is_loopback(host: str) -> bool:
@@ -97,6 +133,7 @@ class BrowserManager:
     """One browser session per agent, plus the hosts each one was let into."""
 
     batch_budget_s = 120.0  # of work: what a person takes to answer is not counted
+    remind_s = _REMIND_S
 
     def __init__(
         self,
@@ -128,6 +165,216 @@ class BrowserManager:
         # A batch has the agent's browser to itself: no other call may move it under a step.
         self._calls: Counter[str] = Counter()
         self._batching: set[str] = set()
+        # The takeover, per agent and in memory only.
+        self._controls: dict[str, Control] = {}
+        self._requests: dict[str, _Request] = {}
+        self._since: dict[str, float] = {}
+        self._reminders: dict[str, asyncio.TimerHandle] = {}
+        self._reloaded: set[str] = set()
+        self._reminded: set[str] = set()
+        self._sealed: set[str] = set()
+        self._barred: dict[str, tuple[object, str]] = {}  # the turn that gets no browser, why
+        self._ending: set[asyncio.Task[None]] = set()
+
+    # --- who has the browser ------------------------------------------------------------------
+
+    def control(self, agent_id: str) -> Control:
+        if agent_id not in self._controls:
+            self._controls[agent_id] = Control(
+                watch=lambda: self._unwanted(agent_id), barred=lambda: self._bar(agent_id)
+            )
+        return self._controls[agent_id]
+
+    def takeover_state(self, agent_id: str) -> TakeoverState:
+        request = self._requests.get(agent_id)
+        return TakeoverState(
+            self.control(agent_id).holder,
+            request.reason if request else "",
+            agent_id in self._reloaded,
+            agent_id in self._reminded,
+            agent_id in self._sealed,
+        )
+
+    def requests(self) -> list[tuple[str, str]]:
+        """The agents that wait for somebody to take their browser over, and their reasons."""
+        return [
+            (agent_id, request.reason)
+            for agent_id, request in self._requests.items()
+            if self.control(agent_id).free
+        ]
+
+    async def take_over(self, agent_id: str) -> None:
+        """Give the person the agent's browser, in front of them. Opened if none is."""
+        self._agents.get(agent_id)
+        control = self.control(agent_id)
+        if control.free:
+            control.hold()  # now: nothing of the agent's starts while this waits its turn
+        async with control.switching:
+            if control.holder == "person":
+                return
+            control.hold()
+            request = self._requests.get(agent_id)
+            try:
+                session = self._session(agent_id)
+                reloaded = await session.take_over(request.tab if request else "")
+            except BaseException:
+                control.release()
+                raise
+            control.holder = "person"
+            self._sealed.discard(agent_id)
+            self._reminded.discard(agent_id)
+            self._reloaded.discard(agent_id)
+            if reloaded:
+                self._reloaded.add(agent_id)
+            loop = asyncio.get_running_loop()
+            self._since[agent_id] = loop.time()
+            self._reminders[agent_id] = loop.call_later(self.remind_s, self._remind, agent_id)
+            self._record("browser.taken", agent_id, {"asked": request is not None})
+
+    async def hand_back(self, agent_id: str) -> None:
+        """The agent has its browser again; whoever waited goes on."""
+        control = self.control(agent_id)
+        async with control.switching:
+            if control.holder != "person":
+                return
+            control.holder = "returning"
+            session = self._sessions.get(agent_id)
+            try:
+                if session is not None and await session.hand_back():
+                    self._sealed.add(agent_id)
+            finally:
+                self._over(agent_id, "browser.handed_back")
+                self._answer(agent_id, _HANDED_BACK)
+
+    async def end_takeover(self, agent_id: str, how: str) -> None:
+        """``how`` it ends without a hand-back: nothing that waited is done."""
+        why = _ENDED[how]
+        control = self.control(agent_id)
+        if how != "closed":  # it takes power: the turn under way gets no more of the browser
+            self._bar_off(agent_id, why)
+            if request := self._requests.pop(agent_id, None):
+                request.answer.set_exception(ToolError(why))
+        async with control.switching:
+            if control.holder != "person":
+                return
+            control.holder = "returning"
+            session = self._sessions.get(agent_id)
+            try:
+                if session is not None and how == "closed":
+                    await session.dismiss()
+                elif session is not None and how == "paused":
+                    await session.hand_back()  # it goes on existing: every guard on again
+            finally:
+                self._over(agent_id, "browser.takeover_ended", why, {"why": how})
+                if request := self._requests.pop(agent_id, None):
+                    request.answer.set_exception(ToolError(why))
+
+    def paused(self, agent_id: str) -> None:
+        self._end_soon(agent_id, "paused")
+
+    def refuse_takeover(self, agent_id: str) -> bool:
+        """Say no to the request that waits; ``False`` if none does."""
+        if agent_id not in self._requests or not self.control(agent_id).free:
+            return False
+        self._record("browser.refused", agent_id, {})
+        self._answer(agent_id, _REFUSED_TAKEOVER)
+        return True
+
+    async def request_takeover(self, agent_id: str, reason: str) -> str:
+        """Ask the person to take the browser over; return once they hand it back or refuse."""
+        reason = reason.strip()
+        if not reason:
+            raise ToolError("say why you need the person")
+        if agent_id in self._requests:
+            raise ToolError("you have already asked: wait for that answer")
+        if why := self._bar(agent_id):
+            raise ToolError(why)
+        session = self._sessions.get(agent_id)
+        answer: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        request = _Request(reason, "" if session is None else session.selected_id, answer)
+        self._requests[agent_id] = request
+        unwanted = self._unwanted(agent_id)
+        try:
+            self._record("browser.takeover_requested", agent_id, {})
+            while not answer.done():
+                if why := unwanted():
+                    raise ToolError(why)
+                await asyncio.wait({answer}, timeout=_WATCH_S)
+            return answer.result()
+        finally:
+            if self._requests.get(agent_id) is request:  # given up before anybody answered
+                del self._requests[agent_id]
+                self._record("browser.takeover_withdrawn", agent_id, {})
+
+    def unsealed(self, agent_id: str) -> None:
+        """The agent has read a page again: the note about its wait is over."""
+        if agent_id in self._sealed:
+            self._sealed.discard(agent_id)
+            if self._audit is not None:
+                self._audit.publish_transient(
+                    "browser.takeover_note", agent_id=agent_id, payload={}
+                )
+
+    def _answer(self, agent_id: str, answer: str) -> None:
+        request = self._requests.pop(agent_id, None)
+        if request is not None and not request.answer.done():
+            request.answer.set_result(answer)
+
+    def _over(
+        self,
+        agent_id: str,
+        kind: str,
+        why: str = "",
+        payload: dict[str, object] | None = None,
+    ) -> None:
+        if timer := self._reminders.pop(agent_id, None):
+            timer.cancel()
+        seconds = round(asyncio.get_running_loop().time() - self._since.pop(agent_id))
+        self._reloaded.discard(agent_id)
+        self._reminded.discard(agent_id)
+        self.control(agent_id).release(why)
+        self._record(kind, agent_id, {"seconds": seconds, **(payload or {})})
+
+    def _remind(self, agent_id: str) -> None:
+        """Once, and nothing is taken back: only the person gives it back."""
+        self._reminded.add(agent_id)
+        seconds = round(asyncio.get_running_loop().time() - self._since[agent_id])
+        self._record("browser.takeover_reminder", agent_id, {"seconds": seconds})
+
+    def _unwanted(self, agent_id: str) -> Callable[[], str]:
+        """Why a call that starts to wait now is no longer wanted."""
+        gone, turn = caller_gone.get(), self._turn(agent_id)
+
+        def why() -> str:
+            if gone is not None and gone.is_set():
+                return "nobody is waiting for the answer"
+            if turn is None or self._turn(agent_id) != turn:
+                return "the request was cancelled or is over: nothing was done"
+            return self._bar(agent_id)
+
+        return why
+
+    def _bar(self, agent_id: str) -> str:
+        barred = self._barred.get(agent_id)
+        if barred is None or self._turn(agent_id) != barred[0]:
+            return ""
+        return barred[1]
+
+    def _bar_off(self, agent_id: str, why: str) -> None:
+        if not self.control(agent_id).free or agent_id in self._requests:
+            self._barred[agent_id] = self._turn(agent_id), why
+
+    def _end_soon(self, agent_id: str, how: str) -> None:
+        if how != "closed":
+            self._bar_off(agent_id, _ENDED[how])  # now, not when the task gets to run
+        task = asyncio.ensure_future(self.end_takeover(agent_id, how))
+        self._ending.add(task)
+        task.add_done_callback(self._ending.discard)
+
+    def _record(self, kind: str, agent_id: str, payload: dict[str, object]) -> None:
+        """Who had it and for how long: never an address or anything of a page."""
+        if self._audit is not None:
+            self._audit.record(kind, agent_id=agent_id, payload=payload)
 
     @contextlib.contextmanager
     def using(self, agent_id: str) -> Iterator[None]:
@@ -324,6 +571,8 @@ class BrowserManager:
         session = self._sessions.get(agent_id)
         if session is None:
             raise ToolError("no page open: use santo_browser_open first")
+        if not self.control(agent_id).free:  # the person's dialogs are not looked at
+            return
         if why := session.dialog_refusal(arguments["accept"], arguments.get("text")):
             raise ToolError(f"browser error: {why}")
 
@@ -365,16 +614,23 @@ class BrowserManager:
     def _hidden(self, agent_id: str) -> bool:
         return self._headless or self._agents.get(agent_id).browser_hidden
 
-    async def close_agent(self, agent_id: str) -> None:
+    async def close_agent(self, agent_id: str, how: str = "deleted") -> None:
         self.forget_agent(agent_id)
+        await self.end_takeover(agent_id, how)
         session = self._sessions.pop(agent_id, None)
         if session is not None:
             await session.close()
         self._downloads.pop(agent_id, None)  # the id may be given to another agent
+        self._controls.pop(agent_id, None)
+        self._barred.pop(agent_id, None)
+        self._sealed.discard(agent_id)
 
     async def close_all(self) -> None:
         results = await asyncio.gather(
-            *(self.close_agent(agent_id) for agent_id in list(self._sessions)),
+            *(
+                self.close_agent(agent_id, "shutdown")
+                for agent_id in {*self._sessions, *self._controls}
+            ),
             return_exceptions=True,  # one failing close must not leave the others running
         )
         for result in results:
@@ -431,6 +687,9 @@ class BrowserManager:
                 on_popup_blocked=lambda url: self._popup_blocked(agent_id, url),
             )
             session.downloads = self._downloads_of(agent_id)
+            session.control = self.control(agent_id)
+            session.windowless = self._headless
+            session.on_closed = lambda: self._end_soon(agent_id, "closed")
         return session
 
     def downloads(self, agent_id: str) -> str:
@@ -591,6 +850,9 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
         async def handler(agent_id: str, arguments: JsonDict) -> str | ToolResult:
             try:
                 with manager.using(agent_id):
+                    # While the person has the browser nothing of the agent's goes near it.
+                    if why := await manager.control(agent_id).wait():
+                        raise ToolError(why)
                     page = await run(agent_id, arguments)
             except BrowserUnavailable as error:
                 raise ToolError(str(error)) from error
@@ -598,6 +860,8 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
                 raise ToolError("invalid URL or selector") from error
             except BrowserError as error:
                 raise ToolError(f"browser error: {error}") from error
+            if page.url and page.text != WAITS:
+                manager.unsealed(agent_id)
             shown = show(agent_id, page)
             if not page.notes:
                 return shown
@@ -901,4 +1165,20 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
             _history(manager, move),
         )
 
+    async def request_takeover(agent_id: str, arguments: JsonDict) -> str:
+        return await manager.request_takeover(agent_id, arguments["reason"])
+
+    registry.register(
+        Tool(
+            _REQUEST,
+            "Ask the person to take your browser over, for what only they can do: signing in, a "
+            "second factor, a CAPTCHA. Say why in 'reason', which they are shown. Waits until they "
+            "hand it back or refuse. Meanwhile and while they have it your browser tools wait. You "
+            "are not told what they did: take a new santo_browser_snapshot.",
+            _schema(
+                ["reason"], reason={"type": "string", "minLength": 1, "maxLength": _MAX_REASON}
+            ),
+            request_takeover,
+        )
+    )
     register_batch(registry, manager, checks)
