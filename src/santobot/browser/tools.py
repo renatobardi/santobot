@@ -660,7 +660,8 @@ class BrowserManager:
 
     async def _ask_to_send(self, agent_id: str, url: str, files: list[uploads.Seen]) -> str:
         """Data leaving: a person is asked whatever the rules, except in full mode."""
-        host = url_host(url)
+        url_host(url)  # refused unless it is an address a browser reads one way
+        host = _shown_host(url)  # with its port, if unusual: another service of the same name
         many = "arquivo" if len(files) == 1 else f"{len(files)} arquivos"
         shown = [{"path": str(f.path), "bytes": f.size, "host": host} for f in files]
         await self._gate.require(
