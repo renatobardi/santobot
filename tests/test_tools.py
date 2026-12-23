@@ -4,7 +4,15 @@ from typing import Any
 
 import pytest
 
-from santobot.tools import BridgeTokens, Tool, ToolError, ToolRegistry
+from santobot.tools import (
+    MAX_IMAGE_BYTES,
+    BridgeTokens,
+    Image,
+    Tool,
+    ToolError,
+    ToolRegistry,
+    ToolResult,
+)
 
 SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -210,3 +218,43 @@ def test_tokens_unknown_or_empty(token: str) -> None:
     tokens = BridgeTokens()
     tokens.issue("a")
     assert tokens.agent_for(token) is None
+
+
+# --- results with images -------------------------------------------------------------------
+
+
+def returning(result: str | ToolResult) -> ToolRegistry:
+    async def handler(agent_id: str, arguments: dict[str, Any]) -> str | ToolResult:
+        return result
+
+    return make_registry(make_tool(input_schema={"type": "object"}, handler=handler))
+
+
+def picture(size: int, name: str = "a.png") -> Image:
+    return Image(b"\x89PNG\r\n\x1a\n".ljust(size, b"\0"), name)
+
+
+@pytest.mark.parametrize(
+    "result",
+    ["plain", ToolResult("shot"), ToolResult("shot", (picture(MAX_IMAGE_BYTES), picture(10)))],
+)
+async def test_call_returns_text_and_images_within_the_limits_untouched(
+    result: str | ToolResult,
+) -> None:
+    assert await returning(result).call("ana", "santo_echo", {}) == result
+
+
+async def test_an_image_over_the_limit_is_left_out_with_a_note() -> None:
+    result = ToolResult("saved to a.png", (picture(MAX_IMAGE_BYTES + 1),))
+    assert await returning(result).call("ana", "santo_echo", {}) == ToolResult(
+        "saved to a.png\n1 image(s) not attached (at most 2 per result, 3145728 bytes each); "
+        "the files are on disk."
+    )
+
+
+async def test_images_beyond_the_second_are_left_out_with_a_note() -> None:
+    pictures = (picture(10, "a"), picture(11, "b"), picture(12, "c"))
+    result = await returning(ToolResult("three", pictures)).call("ana", "santo_echo", {})
+    assert isinstance(result, ToolResult)
+    assert result.images == pictures[:2]
+    assert result.text.startswith("three\n1 image(s) not attached")

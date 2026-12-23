@@ -53,6 +53,10 @@ tipo e só com o nome do agente no texto.
 Dados ficam em `~/.santobot` (ou `SANTOBOT_HOME`): `santobot.db`, perfis de navegador, capturas de
 tela e a configuração do Devin de cada agente.
 
+As capturas (`santo_browser_screenshot` e `santo_screen_capture`) vão como imagem para o agente, e
+portanto para o modelo; a auditoria guarda só caminho, tamanho e SHA-256. Imagem não passa pela
+redação: uma captura pode mostrar segredos que estejam na tela.
+
 ## Uso por scripts
 
 Desligado por padrão. Só com `santobot serve --scripts` um script desta máquina pode enviar pedidos
