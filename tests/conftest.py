@@ -9,6 +9,9 @@ import pytest
 
 from santobot.db import Database
 
+# What each launch of a browser asked for, before it was forced to be windowless.
+ASKED_HEADLESS: list[bool] = []
+
 
 @pytest.fixture
 def db(tmp_path: Path) -> Iterator[Database]:
@@ -37,3 +40,26 @@ def _no_real_devin(monkeypatch: pytest.MonkeyPatch) -> None:
         return await spawn(program, *args, **options)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", guarded)
+
+
+@pytest.fixture(autouse=True)
+def asked_headless(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """No test opens a window: every launch is headless, whatever was asked, and noted."""
+    ASKED_HEADLESS.clear()
+    try:
+        from playwright.async_api import BrowserType
+    except ImportError:
+        return ASKED_HEADLESS
+
+    def force(name: str) -> None:
+        real = getattr(BrowserType, name)
+
+        def forced(self: Any, *args: Any, **options: Any) -> Any:
+            ASKED_HEADLESS.append(options.get("headless", True))
+            return real(self, *args, **{**options, "headless": True})
+
+        monkeypatch.setattr(BrowserType, name, forced)
+
+    force("launch")
+    force("launch_persistent_context")
+    return ASKED_HEADLESS
