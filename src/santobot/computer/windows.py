@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import functools
 import hashlib
 import ntpath
 import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Sequence
+import threading
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any, cast
 
 from santobot.computer.backend import (
@@ -17,6 +20,8 @@ from santobot.computer.backend import (
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    Element,
+    ElementGone,
     ElementSource,
     Resolved,
     ScreenWindow,
@@ -361,6 +366,76 @@ class WindowsNative:
             raise ComputerUnavailable(MISSING_EXTRA) from error
         self._keyboard: Any = keyboard
         self._mouse: Any = mouse
+        self._com = threading.local()
+
+    def foreground_window(self) -> int | None:
+        if sys.platform != "win32":
+            return None
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32")
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        window: int | None = user32.GetForegroundWindow()
+        return window
+
+    @contextlib.contextmanager
+    def _uia(self) -> Iterator[Any]:
+        """UI Automation in this thread; whatever it raises is an element that cannot be read."""
+        import comtypes
+        from pywinauto.uia_defines import IUIA
+
+        if not getattr(self._com, "ready", False):
+            with contextlib.suppress(OSError):  # a thread already set up another way
+                comtypes.CoInitializeEx(0)  # multithreaded: elements cross our threads
+            self._com.ready = True
+        try:
+            yield IUIA()
+        except (comtypes.COMError, ValueError, OSError) as error:
+            raise ElementGone(str(error)) from error
+
+    def uia_from_window(self, window: int) -> Any:
+        with self._uia() as uia:
+            return uia.iuia.ElementFromHandle(window)
+
+    def uia_focused(self) -> Any:
+        with self._uia() as uia:
+            return uia.iuia.GetFocusedElement() or None  # a null pointer is falsy
+
+    def uia_children(self, element: Any, limit: int) -> list[Any]:
+        with self._uia() as uia:
+            walker = uia.iuia.ControlViewWalker
+            found: list[Any] = []
+            child = walker.GetFirstChildElement(element)
+            while child and len(found) < limit:
+                found.append(child)
+                child = walker.GetNextSiblingElement(child)
+            return found
+
+    def uia_get(self, element: Any, name: str) -> Any:
+        with self._uia():
+            return getattr(element, f"Current{name}")
+
+    def uia_control_type(self, element: Any) -> str:
+        with self._uia() as uia:
+            kinds = uia.known_control_type_ids
+            return str(kinds.get(element.CurrentControlType, "Desconhecido"))
+
+    def uia_value(self, element: Any) -> str | None:
+        with self._uia():
+            from pywinauto.uia_defines import NoPatternInterfaceError, get_elem_interface
+
+            try:
+                return str(get_elem_interface(element, "Value").CurrentValue or "")
+            except NoPatternInterfaceError:
+                return None
+
+    def uia_focus(self, element: Any) -> None:
+        with self._uia():
+            element.SetFocus()
+
+    def uia_same(self, one: Any, other: Any) -> bool:
+        with self._uia() as uia:
+            return bool(uia.iuia.CompareElements(one, other))
 
     def click(self, button: str, coords: tuple[int, int]) -> None:
         self._mouse.click(button=button, coords=coords)
@@ -580,6 +655,79 @@ def _require_exe_name(identifier: str) -> None:
         raise ValueError("no Windows, use o nome do executável, com .exe (ex.: notepad.exe)")
 
 
+_PRESSABLE = frozenset(
+    [
+        "Button",
+        "CheckBox",
+        "ComboBox",
+        "DataItem",
+        "Edit",
+        "Hyperlink",
+        "ListItem",
+        "MenuItem",
+        "RadioButton",
+        "Slider",
+        "Spinner",
+        "SplitButton",
+        "TabItem",
+        "TreeItem",
+    ]
+)
+
+
+class WindowsElements:
+    """The UI Automation tree of the foreground window."""
+
+    def __init__(self, native: Any) -> None:
+        self._native = native
+
+    def target(self) -> object:
+        window = self._native.foreground_window()
+        if not window:
+            raise ComputerUnavailable("Não foi possível identificar a janela em primeiro plano.")
+        return window
+
+    def root(self, target: object) -> object:
+        return self._native.uia_from_window(target)
+
+    def read(self, handle: object) -> Element:
+        get = functools.partial(self._native.uia_get, handle)
+        secure = bool(get("IsPassword"))  # asked first: without it nothing else is read
+        kind = str(self._native.uia_control_type(handle))
+        value = "" if secure else str(self._native.uia_value(handle) or "")
+        states = [] if get("IsEnabled") else ["desativado"]
+        if get("HasKeyboardFocus"):
+            states.append("focado")
+        bounds = None
+        rect = get("BoundingRectangle")
+        if rect is not None and rect.right > rect.left and rect.bottom > rect.top:
+            bounds = (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
+        return Element(
+            kind,
+            str(get("Name") or ""),
+            value,
+            states=tuple(states),
+            bounds=bounds,
+            secure=secure,
+            actionable=kind in _PRESSABLE,
+            owner=get("ProcessId"),
+        )
+
+    def children(self, handle: object, limit: int) -> Sequence[object]:
+        found: list[object] = self._native.uia_children(handle, limit)
+        return found
+
+    def focused(self, root: object) -> object | None:
+        found: object | None = self._native.uia_focused()
+        return found
+
+    def same(self, one: object, other: object) -> bool:
+        return bool(self._native.uia_same(one, other))
+
+    def focus(self, handle: object) -> None:
+        self._native.uia_focus(handle)
+
+
 class WindowsBackend:
     exact_capture = False
     threaded_lookups = False
@@ -588,6 +736,7 @@ class WindowsBackend:
 
     def __init__(self, native: Any = None) -> None:
         self._native: Any = native if native is not None else WindowsNative()
+        self.elements = WindowsElements(self._native)
 
     def frontmost_app(self) -> AppInfo:
         name = self._native.foreground_process_name()
