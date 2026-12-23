@@ -58,6 +58,9 @@ from santobot.tools import Image, JsonDict, Tool, ToolError, ToolRegistry, ToolR
 _T = TypeVar("_T")
 _Handler = Callable[[str, JsonDict], Awaitable[str | ToolResult]]
 _MAX_TEXT = 2000
+# Characters typed between two looks at which application is in front: at most about 1.3 s,
+# on the slowest path there is (Linux, characters the keyboard layout lacks).
+_TYPE_PIECE = 32
 _PREVIEW = 200
 _KEEP_SHOTS = 20
 _MAX_SCROLL = 20  # wheel notches
@@ -82,6 +85,15 @@ _SCOPE_NOTE = (
     "session. If another app is in front after approval, ask the user to bring the approved one "
     "back and retry."
 )
+
+
+def _pieces(text: str) -> Iterator[str]:
+    """Short runs of a text, each newline on its own: it is what runs a command line."""
+    for line_number, line in enumerate(text.replace("\r\n", "\n").replace("\r", "\n").split("\n")):
+        if line_number:
+            yield "\n"
+        for start in range(0, len(line), _TYPE_PIECE):
+            yield line[start : start + _TYPE_PIECE]
 
 
 def _layers(
@@ -440,8 +452,28 @@ class ComputerController:
         detail = {"text": text[:_PREVIEW], "text_length": len(text)}
         app = await self._authorize(agent_id, backend, "santo_screen_type", detail)
         record = {"tool": "santo_screen_type", "app": app.target, "text_length": len(text)}
-        await self._send(backend, app, lambda: backend.type_text(text), record=(agent_id, record))
+        await self._type(backend, app, text, (agent_id, record))
         return f"Typed {len(text)} characters."
+
+    async def _type(
+        self, backend: InputBackend, app: AppInfo, text: str, record: tuple[str, JsonDict]
+    ) -> None:
+        """Typing takes seconds and the focus may move meanwhile: look again before each piece."""
+        pieces = list(_pieces(text))
+        total = sum(map(len, pieces))
+        typed = 0
+        async with self._input_lock:
+            await self._require_front(backend, app)
+            self._record(*record)
+            try:
+                for piece in pieces:
+                    await self._require_front(backend, app)
+                    await self._post(functools.partial(backend.type_text, piece))
+                    typed += len(piece)
+            except (ToolError, ComputerUnavailable, ValueError) as error:
+                stopped = f"digitação interrompida após {typed} de {total} caracteres: "
+                why = getattr(error, "why", str(error))
+                raise _Refused(f"{stopped}{error}", f"{stopped}{why}") from error
 
     async def press_key(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()

@@ -293,7 +293,7 @@ async def test_type_shows_the_human_a_truncated_preview(rig: Rig) -> None:
     detail = rig.gate.calls[0][3]
     assert detail["text"] == "a" * 200
     assert detail["text_length"] == 500
-    assert rig.backend.events == [("type", text)]
+    assert "".join(event[1] for event in rig.backend.events) == text
 
 
 @pytest.mark.parametrize(("name", "arguments"), [*INPUTS, ("santo_screen_capture", {})])
@@ -1404,3 +1404,66 @@ def test_the_description_says_what_the_picture_holds(rig: Rig) -> None:
     (tool,) = [t for t in rig.registry.list() if t.name == "santo_screen_capture"]
     assert "only the windows of the application in front" in tool.description
     assert "untrusted data" in tool.description
+
+
+# --- a long text is typed piece by piece ----------------------------------------------------------
+
+
+async def test_a_text_is_typed_in_small_pieces_with_newlines_alone(rig: Rig) -> None:
+    await rig.call("santo_screen_type", {"text": "a" * 70 + "\r\nls\nx"})
+    pieces = [event[1] for event in rig.backend.events]
+    assert pieces == ["a" * 32, "a" * 32, "a" * 6, "\n", "ls", "\n", "x"]
+
+
+@pytest.mark.parametrize(("after", "typed"), [(1, 32), (3, 70), (4, 71)])
+async def test_typing_stops_when_the_front_application_changes(
+    rig: Rig, after: int, typed: int
+) -> None:
+    post = rig.backend._post
+
+    def steal_focus(*event: Any) -> None:
+        post(*event)
+        if len(rig.backend.events) == after:
+            rig.backend.app = TERMINAL
+
+    rig.backend._post = steal_focus  # type: ignore[method-assign]
+    with pytest.raises(ToolError) as error:
+        await rig.call("santo_screen_type", {"text": "a" * 70 + "\nrm -rf x\n"})
+    assert len(rig.backend.events) == after
+    assert str(error.value) == (
+        f"digitação interrompida após {typed} de 80 caracteres: o app em primeiro plano "
+        "mudou; traga TextEdit para frente e tente de novo"
+    )
+    assert "Terminal" in rig.audit.events[-1][2]["reason"]
+
+
+async def test_typing_reports_how_far_it_got_when_the_backend_fails(rig: Rig) -> None:
+    post = rig.backend._post
+
+    def fail_later(*event: Any) -> None:
+        if rig.backend.events:
+            raise ComputerUnavailable("teclado sumiu")
+        post(*event)
+
+    rig.backend._post = fail_later  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match="após 32 de 40 caracteres: teclado sumiu"):
+        await rig.call("santo_screen_type", {"text": "b" * 40})
+
+
+async def test_a_cancelled_text_stops_after_the_piece_in_flight(rig: Rig) -> None:
+    typing, finish = threading.Event(), threading.Event()
+    post = rig.backend._post
+
+    def slow(*event: Any) -> None:
+        typing.set()
+        finish.wait(5)
+        post(*event)
+
+    rig.backend._post = slow  # type: ignore[method-assign]
+    call = asyncio.create_task(rig.call("santo_screen_type", {"text": "c" * 100}))
+    await asyncio.to_thread(typing.wait, 5)
+    call.cancel()
+    await asyncio.wait({call})
+    finish.set()
+    await asyncio.sleep(0.1)
+    assert [event[1] for event in rig.backend.events] == ["c" * 32]
