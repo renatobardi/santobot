@@ -141,11 +141,14 @@ class FakeGate:
         self.events_when_asked: list[int] = []
         self.ruled: set[str] = set()  # targets an allow rule covers
         self.denied: set[str] = set()
+        self.checked: list[Action] = []
 
     def allows(self, agent_id: str, action: Action) -> bool:
+        self.checked.append(action)
         return action.target in self.ruled
 
     def denies(self, agent_id: str, action: Action) -> bool:
+        self.checked.append(action)
         return action.target in self.denied
 
     async def require(
@@ -1003,3 +1006,37 @@ async def test_titles_keep_no_invisible_characters(rig: Rig) -> None:
     rig.backend.window_list = [WindowInfo(EDITOR, "a\u202eb\u2028c")]
     [_, line] = await list_windows(rig)
     assert line == '- "TextEdit" (com.apple.TextEdit): "a\\u202eb\\u2028c"'
+
+
+# --- deny rules see every name the application has ----------------------------------------------
+
+LOCALIZED = AppInfo("Editor", "com.apple.TextEdit", aliases=("TextEdit",))
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        *INPUTS,
+        ("santo_screen_capture", {}),
+        ("santo_app_open", {"app": "com.apple.TextEdit"}),
+        ("santo_app_focus", {"app": "com.apple.TextEdit"}),
+    ],
+)
+async def test_every_request_carries_every_name(
+    rig: Rig, name: str, arguments: dict[str, Any]
+) -> None:
+    rig.backend.app = LOCALIZED
+    rig.backend.installed["com.apple.TextEdit"] = LOCALIZED
+    rig.backend.running["com.apple.TextEdit"] = LOCALIZED
+    await rig.call(name, arguments)
+    action = rig.gate.calls[0][1]
+    assert set(action.aliases) == {"Editor", "com.apple.TextEdit", "TextEdit"}
+
+
+async def test_window_list_asks_the_policy_with_every_name(rig: Rig) -> None:
+    rig.gate.ruled = {"com.apple.TextEdit"}
+    rig.backend.window_list = [WindowInfo(LOCALIZED, "x")]
+    await list_windows(rig)
+    assert [set(action.aliases) for action in rig.gate.checked] == [
+        {"Editor", "com.apple.TextEdit", "TextEdit"}
+    ] * 2  # denies and allows

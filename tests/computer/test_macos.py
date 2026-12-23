@@ -24,6 +24,7 @@ class FakeNative:
         self.installed = {"com.apple.notes": notes}
         self.opened: dict[str, tuple[str, str, str]] = {}
         self.launched: list[str] = []
+        self.files: dict[str, tuple[str, ...]] = {}
         self.frame: tuple[int, int, int, int] = (0, 25, 1470, 861)  # menu bar and Dock out
 
     def windows(self) -> list[dict[str, Any]]:
@@ -34,6 +35,9 @@ class FakeNative:
 
     def running(self, bundle_id: str) -> tuple[str, str, str] | None:
         return self.opened.get(bundle_id.casefold())
+
+    def other_names(self, bundle_id: str) -> tuple[str, ...]:
+        return self.files.get(bundle_id, ())
 
     def launch(self, url: str) -> None:
         self.launched.append(url)
@@ -516,3 +520,31 @@ def test_list_windows_of_applications_only() -> None:
         WindowInfo(AppInfo("TextEdit", "com.apple.TextEdit"), "notes.txt"),
         WindowInfo(AppInfo("tool", None), ""),
     ]
+
+
+def test_every_app_carries_the_names_of_its_files() -> None:
+    backend, native = make()
+    native.app = ("Editor de Texto", "com.apple.TextEdit")
+    native.files = {"com.apple.TextEdit": ("TextEdit",), "com.apple.Notes": ("Notes",)}
+    assert backend.frontmost_app().aliases == ("TextEdit",)
+    native.apps = {1: "com.apple.TextEdit"}
+    native.window_list = [window(1, SCREEN, owner="Editor de Texto")]
+    assert backend.list_windows()[0].app.aliases == ("TextEdit",)
+    assert backend.find_app("com.apple.Notes").aliases == ("Notes",)
+
+
+def test_native_names_of_an_application_on_disk() -> None:
+    """Over fake system modules: nothing of this Mac is read."""
+    app = SimpleNamespace(
+        bundleURL=lambda: SimpleNamespace(lastPathComponent=lambda: "TextEdit.app"),
+        executableURL=lambda: SimpleNamespace(lastPathComponent=lambda: "TextEditBin"),
+    )
+    running = SimpleNamespace(
+        runningApplicationsWithBundleIdentifier_=lambda bundle_id: (
+            [app] if bundle_id == "com.apple.TextEdit" else []
+        )
+    )
+    native = object.__new__(macos.PyObjCNative)
+    native._appkit = SimpleNamespace(NSRunningApplication=running)
+    assert native.other_names("com.apple.TextEdit") == ("TextEdit", "TextEditBin")
+    assert native.other_names("com.apple.Nope") == ()

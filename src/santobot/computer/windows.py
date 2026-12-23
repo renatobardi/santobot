@@ -259,6 +259,10 @@ class WindowsNative:
         return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)  # SM_CXSCREEN, SM_CYSCREEN
 
 
+def _app(process: str) -> AppInfo:
+    return AppInfo(process, None, aliases=(ntpath.splitext(process)[0],))
+
+
 def _require_exe_name(identifier: str) -> None:
     if not _EXE_NAME.fullmatch(identifier):
         raise ValueError("no Windows, use o nome do executável, com .exe (ex.: notepad.exe)")
@@ -272,7 +276,7 @@ class WindowsBackend:
         name = self._native.foreground_process_name()
         if not name:
             raise ComputerUnavailable("Não foi possível identificar o app em primeiro plano.")
-        return AppInfo(str(name), None)
+        return _app(str(name))
 
     def accessibility_granted(self) -> bool:
         return True
@@ -287,8 +291,7 @@ class WindowsBackend:
 
     def list_windows(self) -> list[WindowInfo]:
         return [
-            WindowInfo(AppInfo(str(name), None), str(title))
-            for _, name, title in self._native.windows()
+            WindowInfo(_app(str(name)), str(title)) for _, name, title in self._native.windows()
         ]
 
     def is_system_shortcut(self, key: str, modifiers: Sequence[str] = ()) -> bool:
@@ -304,7 +307,7 @@ class WindowsBackend:
         path = self._native.executable(identifier)
         if path is None:
             raise ValueError(f"app não encontrado: {identifier}")
-        return AppInfo(ntpath.basename(path), None)
+        return _app(ntpath.basename(path))
 
     def open_app(self, app: AppInfo) -> None:
         path = self._native.executable(app.name)
@@ -320,7 +323,7 @@ class WindowsBackend:
         found = self._window_of(identifier)
         if found is None:
             raise ValueError(f"o app não está aberto: {identifier}")
-        return AppInfo(found[1], None)
+        return _app(found[1])
 
     def focus_app(self, app: AppInfo) -> None:
         found = self._window_of(app.name)

@@ -71,6 +71,10 @@ _SCOPE_NOTE = (
 )
 
 
+def _app_action(app: AppInfo) -> Action:
+    return Action(RuleKind.APP, app.target, app.names)
+
+
 class _ForeignPointError(ToolError):
     """The window at a point is not the approved app's, or cannot be told."""
 
@@ -193,11 +197,11 @@ class ComputerController:
     async def open_app(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
         app = self._lookup(backend.find_app, arguments["app"])
-        target = app.bundle_id or app.name
+        target = app.target
         label = app.name if app.name == target else f"{app.name} ({target})"
         await self._gate.require(
             agent_id,
-            Action(RuleKind.APP, target),
+            _app_action(app),
             title=f"Abrir o app {label}",
             detail={"app": app.name, "bundle_id": app.bundle_id, "action": "santo_app_open"},
         )
@@ -208,7 +212,7 @@ class ComputerController:
         backend = self._load()
         app = self._lookup(backend.running_app, arguments["app"])
         await self._approve(agent_id, app, "santo_app_focus", {})
-        target = app.bundle_id or app.name
+        target = app.target
         await self._switch(agent_id, "santo_app_focus", target, lambda: backend.focus_app(app))
         return f"Asked the system to bring {app.name} to the front."
 
@@ -241,8 +245,7 @@ class ComputerController:
         approved = self._approved.get(agent_id, set())
         lines = []
         for window in windows:
-            target = window.app.bundle_id or window.app.name
-            action = Action(RuleKind.APP, target)
+            target, action = window.app.target, _app_action(window.app)
             if self._gate.denies(agent_id, action):
                 continue
             if target in approved or self._gate.allows(agent_id, action):
@@ -299,13 +302,13 @@ class ComputerController:
 
     async def _approve(self, agent_id: str, app: AppInfo, tool: str, detail: JsonDict) -> None:
         """Ask the gate to let the agent control ``app``, once per session."""
-        target = app.bundle_id or app.name
+        target = app.target
         # Held across the await: a forget_agent meanwhile orphans this set, so it stays forgotten.
         approved = self._approved.setdefault(agent_id, set())
         if target not in approved:
             await self._gate.require(
                 agent_id,
-                Action(RuleKind.APP, target),
+                _app_action(app),
                 title=f"Controlar o app {app.name} (nesta sessão)",
                 detail={"app": app.name, "bundle_id": app.bundle_id, "action": tool, **detail},
             )
@@ -350,7 +353,7 @@ class ComputerController:
         points: Sequence[tuple[int, int]],
     ) -> None:
         app = await self._authorize(agent_id, backend, tool, detail)
-        record = (agent_id, {"tool": tool, "app": app.bundle_id or app.name, **detail})
+        record = (agent_id, {"tool": tool, "app": app.target, **detail})
         await self._send(backend, app, post, points, strict=True, record=record)
 
     async def _send(
@@ -382,7 +385,7 @@ class ComputerController:
         if owner is None:
             if strict:
                 raise _ForeignPointError(f"não foi possível identificar a janela no ponto {point}")
-        elif owner.casefold() != (app.bundle_id or app.name).casefold():
+        elif owner.casefold() != app.target.casefold():
             raise _ForeignPointError(f"o ponto {point} pertence a {owner}, não a {app.name}")
 
     def _record(self, agent_id: str, payload: JsonDict) -> None:

@@ -304,3 +304,41 @@ def test_mcp() -> None:
     assert matches("mcp__atlassian__*", RuleKind.MCP, "mcp__atlassian__search")
     assert not matches("mcp__atlassian__*", RuleKind.MCP, "mcp__Atlassian__search")
     assert blocks("mcp__atlassian__*", RuleKind.MCP, "mcp__Atlassian__search")
+
+
+# --- an application goes by several names -----------------------------------------------------
+
+
+def named(target: str, *aliases: str) -> Action:
+    return Action(RuleKind.APP, target, aliases)
+
+
+TEXTEDIT = named("com.apple.TextEdit", "TextEdit", "com.apple.TextEdit", "Editor de Texto")
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "App(com.apple.TextEdit)",
+        "App(TextEdit)",
+        "App(textedit.app)",
+        "App(Editor de Texto)",
+        "App(/Applications/TextEdit.app)",
+    ],
+)
+def test_a_deny_or_ask_rule_matches_any_name_of_the_app(rule: str) -> None:
+    assert rule_blocks(parse_rule(rule), TEXTEDIT)
+
+
+def test_a_deny_rule_for_another_app_does_not_match() -> None:
+    assert not rule_blocks(parse_rule("App(Notes)"), TEXTEDIT)
+
+
+@pytest.mark.parametrize("rule", ["App(TextEdit)", "App(Editor de Texto)"])
+def test_allow_does_not_get_wider_with_the_other_names(rule: str) -> None:
+    assert not rule_matches(parse_rule(rule), TEXTEDIT)
+    assert rule_matches(parse_rule("App(com.apple.TextEdit)"), TEXTEDIT)
+
+
+def test_names_do_not_change_what_an_action_is() -> None:
+    assert Action(RuleKind.APP, "com.apple.TextEdit") == TEXTEDIT

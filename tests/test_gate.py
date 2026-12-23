@@ -285,3 +285,17 @@ def test_allows_is_what_passes_without_asking(world: World) -> None:
     world.org = OrgPolicy(deny=(parse_rule("App(com.apple.Notes)"),))
     assert not world.gate.allows("ana", action)
     assert world.approvals.recent() == []
+
+
+async def test_a_denial_by_name_holds_for_the_bundle_id_even_in_full_mode(world: World) -> None:
+    world.mode = PermissionMode.FULL
+    world.agents.add_rule("ana", "deny", "App(TextEdit)")
+    action = Action(RuleKind.APP, "com.apple.TextEdit", ("TextEdit",))
+    assert world.gate.denies("ana", action)
+    with pytest.raises(ToolError):
+        await world.gate.require("ana", action, title="t")
+
+
+async def test_an_allow_by_name_still_does_not_release_the_bundle_id(world: World) -> None:
+    world.agents.add_rule("ana", "allow", "App(TextEdit)")
+    assert not world.gate.allows("ana", Action(RuleKind.APP, "com.apple.TextEdit", ("TextEdit",)))

@@ -294,3 +294,14 @@ def test_list_windows() -> None:
         WindowInfo(AppInfo("Code.exe", None), "main.py"),
         WindowInfo(AppInfo("notepad.exe", None), "a.txt - Notepad"),
     ]
+
+
+def test_the_name_without_the_extension_is_an_alias() -> None:
+    backend = windows.WindowsBackend(FakeNative())
+    for app in (
+        backend.frontmost_app(),
+        backend.find_app("notepad.exe"),
+        backend.running_app("notepad.exe"),
+        backend.list_windows()[1].app,
+    ):
+        assert app.aliases == ("notepad",)

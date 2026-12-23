@@ -712,3 +712,23 @@ def test_backend_validates_identifiers_too(identifier: str) -> None:
     for find in (backend.find_app, backend.running_app):
         with pytest.raises(ValueError, match="inválido"):
             find(identifier)
+
+
+def test_apps_carry_the_names_of_their_desktop_entries(tmp_path: Path) -> None:
+    entry(
+        tmp_path / "system",
+        "org.gnome.gedit",
+        "Name=Text Editor\nStartupWMClass=Gedit\nExec=/usr/bin/gedit %U",
+    )
+    entry(
+        tmp_path / "system",
+        "org.mozilla.firefox",
+        "Name=Firefox Web Browser\n"
+        "Exec=env A=1 /usr/bin/flatpak run --command=firefox org.mozilla.firefox",
+    )
+    backend, _ = applications(tmp_path)
+    expected = {"org.gnome.gedit", "gedit", "Text Editor", "Gedit"}
+    assert expected <= set(backend.frontmost_app().aliases)
+    assert expected <= set(backend.list_windows()[0].app.aliases)
+    firefox = backend.find_app("org.mozilla.firefox")
+    assert {"firefox", "Firefox Web Browser", "org.mozilla.firefox"} <= set(firefox.aliases)

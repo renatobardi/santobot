@@ -122,6 +122,15 @@ class PyObjCNative:
         app = apps[0]
         return str(app.localizedName()), str(app.bundleIdentifier()), app.bundleURL()
 
+    def other_names(self, bundle_id: str) -> tuple[str, ...]:
+        """File names of a running application: what a person may have written in a rule."""
+        running = self._appkit.NSRunningApplication
+        apps = running.runningApplicationsWithBundleIdentifier_(bundle_id)
+        if not apps:
+            return ()
+        urls = (apps[0].bundleURL(), apps[0].executableURL())
+        return tuple(str(u.lastPathComponent()).removesuffix(".app") for u in urls if u is not None)
+
     def launch(self, url: Any) -> None:
         """Open the application bundle, which also brings an open one to the front."""
         appkit = self._appkit
@@ -219,7 +228,11 @@ class MacBackend:
         name, bundle_id = self._native.frontmost_application()
         if not (name or bundle_id):
             raise ComputerUnavailable("Não foi possível identificar o app em primeiro plano.")
-        return AppInfo(str(name or bundle_id), None if bundle_id is None else str(bundle_id))
+        return self._app(str(name or bundle_id), None if bundle_id is None else str(bundle_id))
+
+    def _app(self, name: str, bundle_id: str | None) -> AppInfo:
+        aliases = () if bundle_id is None else self._native.other_names(bundle_id)
+        return AppInfo(name, bundle_id, aliases=tuple(aliases))
 
     def accessibility_granted(self) -> bool:
         return bool(self._native.is_trusted())
@@ -249,7 +262,7 @@ class MacBackend:
             # Layer 0 is where application windows live: no menu bar, Dock or overlays.
             if window["layer"] != 0 or window["alpha"] <= 0:
                 continue
-            app = AppInfo(str(window["owner"]), self._native.bundle_id_of(window["pid"]))
+            app = self._app(str(window["owner"]), self._native.bundle_id_of(window["pid"]))
             found.append(WindowInfo(app, str(window["title"])))
         return found
 
@@ -268,11 +281,11 @@ class MacBackend:
 
     def find_app(self, identifier: str) -> AppInfo:
         name, bundle_id, _ = self._installed(self._native.application, identifier, "encontrado")
-        return AppInfo(name, bundle_id)
+        return self._app(name, bundle_id)
 
     def running_app(self, identifier: str) -> AppInfo:
         name, bundle_id, _ = self._installed(self._native.running, identifier, "está aberto")
-        return AppInfo(name, bundle_id)
+        return self._app(name, bundle_id)
 
     def open_app(self, app: AppInfo) -> None:
         self._launch(self._native.application, app)

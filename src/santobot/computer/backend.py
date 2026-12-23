@@ -6,7 +6,7 @@ import re
 import sys
 import unicodedata
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 SPECIAL_KEYS = frozenset(
@@ -40,12 +40,26 @@ def clean_name(text: str) -> str:
 class AppInfo:
     name: str
     bundle_id: str | None
+    # File, program and entry names: whatever a deny rule may call it.
+    aliases: tuple[str, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         # Here, so that no message, approval or audit entry ever sees the raw name.
         object.__setattr__(self, "name", clean_name(self.name))
         if self.bundle_id is not None:
             object.__setattr__(self, "bundle_id", clean_name(self.bundle_id))
+        object.__setattr__(self, "aliases", tuple(map(clean_name, self.aliases)))
+
+    @property
+    def target(self) -> str:
+        """What permission rules name it by."""
+        return self.bundle_id or self.name
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        """Everything a deny or ask rule may call it."""
+        known = (self.name, self.bundle_id, *self.aliases)
+        return tuple(dict.fromkeys(name for name in known if name))
 
 
 @dataclass(frozen=True)

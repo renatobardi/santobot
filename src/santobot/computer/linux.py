@@ -359,7 +359,14 @@ _WRAPPERS = frozenset(
 class _Entry:
     path: Path
     name: str
-    program: str
+    program: str  # what Exec starts, past "env"
+    wm_class: str
+    command: str  # the program a Flatpak entry names
+
+    def names(self, entry_id: str) -> tuple[str, ...]:
+        last = entry_id.rsplit(".", 1)[-1]  # org.mozilla.firefox -> firefox
+        names = (entry_id, last, self.name, self.program, self.wm_class, self.command)
+        return tuple(dict.fromkeys(name for name in names if name))
 
 
 def _keysym(char: str) -> int:
@@ -385,7 +392,16 @@ def _read_entry(path: Path) -> _Entry | None:
     hidden = section.get("hidden", "").lower() == "true"
     if section.get("type") != "Application" or hidden or not words:
         return None
-    return _Entry(path, section.get("name", path.stem)[:80], os.path.basename(words[0]))
+    command = next((w.partition("=")[2] for w in words if w.startswith("--command=")), "")
+    if os.path.basename(words[0]) == "env":
+        words = [w for w in words[1:] if "=" not in w and not w.startswith("-")] or words
+    return _Entry(
+        path,
+        section.get("name", path.stem)[:80],
+        os.path.basename(words[0]),
+        section.get("startupwmclass", ""),
+        os.path.basename(command),
+    )
 
 
 class LinuxBackend:
@@ -401,17 +417,30 @@ class LinuxBackend:
         self._env = env
         self._run = run
         self._which = which
+        self._known: dict[str, _Entry] | None = None  # for the names of what is running
 
     def _name_of(self, window: int) -> str | None:
         name = self._native.process_name(self._native.pid_of(window))
         return None if name is None else str(name)
+
+    def _running(self, process: str) -> AppInfo:
+        """A process with every name its desktop entries give it, for the deny rules."""
+        if self._known is None:
+            self._known = self._entries()
+        names = [
+            alias
+            for entry_id, entry in self._known.items()
+            if process in (entry.program, entry.command) and process not in _WRAPPERS
+            for alias in entry.names(entry_id)
+        ]
+        return AppInfo(process, None, aliases=tuple(dict.fromkeys(names)))
 
     def frontmost_app(self) -> AppInfo:
         window = self._native.active_window()
         name = self._name_of(window) if window else None
         if name is None:
             raise ComputerUnavailable("Não foi possível identificar o app em primeiro plano.")
-        return AppInfo(name, None)
+        return self._running(name)
 
     def accessibility_granted(self) -> bool:
         return True
@@ -573,7 +602,8 @@ class LinuxBackend:
 
     def find_app(self, identifier: str) -> AppInfo:
         _require_identifier(identifier)
-        return AppInfo(self._entry(identifier).name, identifier)
+        entry = self._entry(identifier)
+        return AppInfo(entry.name, identifier, aliases=entry.names(entry.path.stem))
 
     def open_app(self, app: AppInfo) -> None:
         gio = self._which("gio")
@@ -594,7 +624,7 @@ class LinuxBackend:
         _require_identifier(identifier)
         if self._window_of(identifier) is None:
             raise ValueError(f"o app não está aberto: {identifier}")
-        return AppInfo(identifier, None)
+        return self._running(identifier)
 
     def focus_app(self, app: AppInfo) -> None:
         window = self._window_of(app.name)
@@ -606,7 +636,7 @@ class LinuxBackend:
         found = []
         for window in self._native.clients():
             if name := self._name_of(window):
-                found.append(WindowInfo(AppInfo(name, None), str(self._native.title(window))))
+                found.append(WindowInfo(self._running(name), str(self._native.title(window))))
         return found
 
 

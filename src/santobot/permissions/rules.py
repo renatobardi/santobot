@@ -11,7 +11,7 @@ import re
 import shlex
 import unicodedata
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -50,6 +50,8 @@ class Rule:
 class Action:
     kind: RuleKind
     target: str
+    # Other names of the same application, for deny and ask rules only.
+    aliases: tuple[str, ...] = field(default=(), compare=False)
 
 
 # Programs that run their arguments: a denied word anywhere in the line counts.
@@ -425,7 +427,8 @@ def rule_blocks(rule: Rule, action: Action, *, workspace: Path | None = None) ->
             host = _host(target)
             return host is None or _domain_matches(pattern, host)
         case RuleKind.APP:
-            return pattern == "*" or _app_name(target) == _app_name(pattern)
+            names = (target, *action.aliases)
+            return pattern == "*" or _app_name(pattern) in {_app_name(name) for name in names}
         case RuleKind.MCP:
             return fnmatchcase(target.casefold(), pattern.casefold())
 
