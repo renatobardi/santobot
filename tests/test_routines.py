@@ -796,12 +796,19 @@ async def test_print_runner_invocation(
     expected = print_config(
         read_only, org=policy, agent_rules=rig.agents.rules("ana"), workspace=agent.workspace
     )
-    # What the fake wrote while running was not there when the run was confined.
-    written = ("/record.json", "/config.json")
-    expected["permissions"]["deny"] = [
-        rule for rule in expected["permissions"]["deny"] if not any(w in rule for w in written)
-    ]
-    assert given["config"] == expected
+    # The folders above the test's own are shared with everything else on the machine and
+    # change between the run and now, as do the files the fake wrote while running: only what
+    # is inside this test's home is compared.
+    home = f"Read({rig.agents.home.resolve().as_posix()}/"
+
+    def stable(config: dict[str, Any]) -> dict[str, Any]:
+        deny = config["permissions"]["deny"]
+        # A rule of the agent is a pattern ("Read(**/…)"); the confinement names real paths.
+        ours = ("Read(**", home)
+        kept = [rule for rule in deny if not rule.startswith("Read(") or rule.startswith(ours)]
+        return {**config, "permissions": {**config["permissions"], "deny": kept}}
+
+    assert stable(given["config"]) == stable(expected)
     confined = [r for r in given["config"]["permissions"]["deny"] if r.endswith("/**)")]
     assert bool(confined) is read_only  # the folders around the workspace
     assert given["mode"] == PRIVATE
