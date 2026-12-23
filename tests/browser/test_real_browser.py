@@ -222,6 +222,12 @@ def site() -> Iterator[Site]:
                 "<title>Jumps</title><body style=margin:0>"
                 "<button id=b style=width:300px;height:100px>Go</button>" + frame
             )
+            pages["/pulls"] = (
+                "<title>Pulls</title><body style=margin:0><button id=b>Go</button>"
+                + frame
+                + "<script>b.focus(); setInterval(()=>document.activeElement===b"
+                " ? f.contentWindow.focus() : b.focus(), 4)</script>"
+            ).replace("display:none", "display:block;top:100px")
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
@@ -1882,6 +1888,51 @@ async def test_no_press_reaches_a_flickering_frame_unreported(
                 await session.click("#b")
             else:
                 await session.click_ref(_ref(tree, "button", "Go"))
+        except BrowserError as error:
+            reported += _ELSEWHERE in str(error)
+    assert await _received(session) <= reported
+
+
+# --- the same for keys ------------------------------------------------------------------------
+
+
+async def test_a_key_that_lands_in_a_frame_is_reported_and_stops_the_next_presses(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/jumps"))
+    await session.press_key("Tab")  # to the button
+    assert session._page is not None
+    await session._page.evaluate("() => { f.style.display = 'block'; b.focus() }")
+    await session._page.wait_for_timeout(300)
+    press = session._page.keyboard.press
+
+    async def racing(key: str) -> None:  # the focus moves after it was checked
+        session._page.keyboard.press = press  # type: ignore[union-attr]
+        await session._page.frames[1].locator("#in").focus()  # type: ignore[union-attr]
+        await press(key)
+
+    session._page.keyboard.press = racing
+    with pytest.raises(BrowserError, match=_ELSEWHERE):
+        await session.press_key("Enter")
+    assert await _received(session) == 1
+    await session._page.evaluate("() => { b.focus() }")
+    for attempt in (session.press_key("Tab"), session.click("#b")):
+        with pytest.raises(BrowserError, match="new santo_browser_snapshot"):
+            await attempt
+    await session.accessibility_tree()
+    await session.press_key("Tab")
+
+
+@pytest.mark.parametrize("key", ["Enter", "Control+a", "Shift+Tab"])
+async def test_no_key_reaches_a_frame_pulling_the_focus_unreported(
+    site: Site, session: BrowserSession, key: str
+) -> None:
+    await session.goto(site.ok("/pulls"))
+    reported = 0
+    for _ in range(15):
+        await session.accessibility_tree()
+        try:
+            await session.press_key(key)
         except BrowserError as error:
             reported += _ELSEWHERE in str(error)
     assert await _received(session) <= reported

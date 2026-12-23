@@ -14,7 +14,7 @@ import json
 import re
 import secrets
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
@@ -72,6 +72,16 @@ _HEAR_PRESS = """function () {
   const options = {capture: true, once: true};
   addEventListener('pointerdown', event => { heard.down = event.composedPath()[0]; }, options);
   addEventListener('pointerup', () => { heard.up = true; }, options);
+}"""
+# Where the keys of one press went, as the document they were meant for saw it.
+_HEAR_KEYS = """function () {
+  const heard = globalThis.santoKeys = [];
+  addEventListener('keydown', event => heard.push(event.composedPath()[0]), true);
+}"""
+_FOCUSED = "function () { return this.getRootNode().activeElement === this; }"
+_HEARD_KEYS = """function (count) {
+  const heard = globalThis.santoKeys;
+  return heard.length >= count && heard.slice(0, count).every(target => target === this);
 }"""
 WAITS = (
     "a password is filled in on this page: the person finishes signing in. You can only look "
@@ -751,28 +761,54 @@ class References:
             return True
         return await self._call(target, found, _IS_SECRET) is True
 
-    async def focus_takes_secret(self, context: Any, page: Any, cdp: Any) -> bool:
-        """Whether the focus, where keys go, is on a password field.
+    async def press_key(
+        self,
+        context: Any,
+        page: Any,
+        cdp: Any,
+        key: str,
+        send: Callable[[], Awaitable[object]],
+        leaving: frozenset[str],
+    ) -> None:
+        """Send ``key`` to the focused element, which may be inside a frame.
 
-        Raises if it is in a frame outside the scope.
+        Refused if that is in a frame outside the scope, or is a password field and the key is
+        not one of ``leaving``. The focus check is the last thing before the key, with nothing
+        awaited in between, and where the key went is checked after it.
         """
+        if self._doubtful:
+            raise RefError(_DOUBT)
         frames = await _frames(cdp)
         sessions: list[Any] = []
         frame = next(iter(frames))
         try:
             while True:
-                node = await self._focused(frames[frame][0], frame)
+                session = frames[frame][0]
+                node, element = await self._focused(session, frame)
                 if not _holds_frame(node, frame):
-                    return self._note(frames[frame][1]["loaderId"], node)
+                    break
                 frame = node.get("frameId", "")
                 if frame not in frames:
                     frames |= await self._remote_frames(context, page, sessions)
                 if frame not in frames or not self._in_scope(frames[frame][1]):
                     raise RefError(f"the focus is in {OUTSIDE}")
+            if element is None:
+                raise RefError("nothing on the page has the focus: click an element first")
+            loader = frames[frame][1]["loaderId"]
+            if self._note(loader, node) and key not in leaving:
+                only = ", ".join(sorted(leaving))
+                raise RefError(f"{TYPED_BY_PERSON}: only {only} there")
+            target = _Target(session, frame, loader, node["backendNodeId"], "", "")
+            await self._call(target, element, _HEAR_KEYS)
+            if not await self._call(target, element, _FOCUSED):
+                raise RefError("the focus moved: try again")
+            await send()
+            count = len(key.split("+"))  # the modifiers are keys too
+            await self._require_heard(target, element, _HEARD_KEYS, "the focused element", count)
         finally:
             await _detach(sessions)
 
-    async def _focused(self, cdp: Any, frame: str) -> dict[str, Any]:
+    async def _focused(self, cdp: Any, frame: str) -> tuple[dict[str, Any], str | None]:
         """The focused node of ``frame``'s document, through any shadow root."""
         world = await _world(cdp, frame)
         element = await _evaluate(cdp, world, "document.activeElement")
@@ -796,7 +832,7 @@ class References:
                 },
             )
             element = answer["result"].get("objectId")
-        return node
+        return node, element
 
     async def _adopt(self, cdp: Any, element: Any) -> tuple[_Target, str, int]:
         """The node behind a Playwright element of the top document, in a world of our own.
@@ -886,9 +922,11 @@ class References:
             name,
         )
 
-    async def _require_heard(self, target: _Target, element: str, script: str, name: str) -> None:
+    async def _require_heard(
+        self, target: _Target, element: str, script: str, name: str, *values: object
+    ) -> None:
         try:
-            heard = await self._call(target, element, script)
+            heard = await self._call(target, element, script, values=values)
         except Exception:  # the press took the page somewhere else, its documents with it
             return
         if heard is False:

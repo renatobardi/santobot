@@ -19,11 +19,12 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
-from santobot.browser.refs import TYPED_BY_PERSON, WAITS, References, RefError
+from santobot.browser.refs import WAITS, References, RefError
 from santobot.paths import ensure_private_dir
 
 _MAX_TEXT = 20_000
@@ -345,10 +346,8 @@ class BrowserSession:
 
         async def act(page: Any) -> None:
             context = self._browser_context()
-            secret = await _bounded(self._refs.focus_takes_secret(context, page, self._cdp))
-            if secret and key not in _LEAVING:
-                raise BrowserError(f"{TYPED_BY_PERSON}: only {', '.join(sorted(_LEAVING))} there")
-            await _bounded(page.keyboard.press(key))
+            send = partial(page.keyboard.press, key)
+            await _bounded(self._refs.press_key(context, page, self._cdp, key, send, _LEAVING))
 
         return await self._locked(act)
 
