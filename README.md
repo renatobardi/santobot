@@ -140,7 +140,9 @@ scripts da página podem lê-lo e mandá-lo para onde quiserem, não só para aq
 arquivos nativo nunca abre na janela do agente: o que nenhuma ação dele pediu é cancelado.
 
 Pedidos de localização, câmera, microfone, notificações, área de transferência e afins são sempre
-recusados.
+recusados. WebUSB, WebHID, Web Serial, Web Bluetooth e os seletores de arquivo/pasta do File System
+Access são retirados das páginas, e o acesso a armazenamento de terceiros é negado. No Chrome com
+janela, a flag usada para isso pode exibir um aviso de "flag não suportada".
 
 **Senhas no navegador.** O agente nunca digita em campo de senha. Enquanto um campo de senha de um
 site aprovado está preenchido, a página fica lacrada: nenhuma ferramenta do navegador devolve nada

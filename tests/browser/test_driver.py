@@ -613,6 +613,10 @@ async def test_launch_failure_is_explained(tmp_path: Path, monkeypatch: pytest.M
         "service_workers": "block",
         "chromium_sandbox": True,
         "ignore_default_args": ["--disable-popup-blocking"],  # no popup without a gesture
+        "args": [
+            "--disable-blink-features=WebUSB,WebHID,Serial,WebBluetooth,FileSystemAccessLocal,"
+            "FileSystemAccess,FileSystemAccessGetAsFileSystemHandle"
+        ],
     }
 
 

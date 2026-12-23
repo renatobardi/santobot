@@ -35,7 +35,7 @@ from urllib.parse import urlsplit, urlunsplit
 from santobot.browser.dialogs import Dialogs
 from santobot.browser.downloads import Downloads
 from santobot.browser.refs import WAITS, FileInput, References, RefError, frames_of
-from santobot.browser.site_permissions import refuse_site_permissions
+from santobot.browser.site_permissions import LAUNCH_ARGS, refuse_site_permissions
 from santobot.browser.uploads import clear as clear_staged
 from santobot.browser.uploads import stage
 from santobot.paths import ensure_private_dir
@@ -1162,6 +1162,7 @@ class BrowserSession:
                 service_workers="block",  # they would answer requests behind our back
                 chromium_sandbox=True,  # Playwright turns it off by default
                 ignore_default_args=["--disable-popup-blocking"],  # no popup without a gesture
+                args=list(LAUNCH_ARGS),
             )
         except Error as error:
             await playwright.stop()

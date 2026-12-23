@@ -53,3 +53,17 @@ async def refuse_site_permissions(cdp: Any, error: type[Exception]) -> None:
     for permission in _ALSO:
         with contextlib.suppress(error):
             await cdp.send("Browser.setPermission", {"permission": permission, "setting": "denied"})
+
+
+# Interfaces to the machine that no permission setting closes: taken out of the pages altogether,
+# frames and workers included. Storage access is refused by permission, above.
+_REMOVED = (
+    "WebUSB",
+    "WebHID",
+    "Serial",
+    "WebBluetooth",
+    "FileSystemAccessLocal",
+    "FileSystemAccess",
+    "FileSystemAccessGetAsFileSystemHandle",
+)
+LAUNCH_ARGS = (f"--disable-blink-features={','.join(_REMOVED)}",)
