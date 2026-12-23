@@ -289,9 +289,6 @@ class FakeContext(Emitter):
     async def new_cdp_session(self, page: FakePage) -> FakeCdp:
         return page.cdp
 
-    async def add_init_script(self, script: str) -> None:
-        pass
-
     async def route(self, pattern: str, handler: Callable[..., Any]) -> None:
         self.route_handler = handler
 

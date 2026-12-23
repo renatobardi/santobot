@@ -251,15 +251,11 @@ async def test_a_password_left_filled_in_seals_the_page_for_the_agent(
     session: BrowserSession, web: site.Web
 ) -> None:
     web.pages["/"] = "<title>Home</title>"
-    web.pages["/login"] = (
-        "<title>Login</title><input type=password><button onclick="
-        "\"document.querySelector('input').type='text'\">show</button>"
-    )
+    web.pages["/login"] = "<title>Login</title><input type=password>"
     await session.goto(web.ok("/"))
     page = await person_takes(session)
     await page.goto(web.ok("/login"))
     await page.locator("input").press_sequentially("MARKER")
-    await page.click("button")  # shown, on a page the agent never looked through
     assert await gives_back(session) is True
     seen = await session.accessibility_tree()
     assert "MARKER" not in f"{seen}" and "password is filled in" in seen.text
@@ -529,3 +525,18 @@ async def test_a_hidden_browser_stays_hidden_after_it_could_not_be_shown(
     real._launch = launch  # type: ignore[method-assign]
     await real.goto(web.ok("/"))
     assert asked_headless == [True, True]
+
+
+async def test_no_page_is_changed_to_mark_what_was_typed(
+    session: BrowserSession, web: site.Web
+) -> None:
+    web.pages["/"] = (
+        "<title>Home</title><input id=a type=password autocomplete=one-time-code>"
+        "<input id=b type=password>"
+    )
+    await session.goto(web.ok("/"))
+    page = pages(session)[0]
+    for field in ("#a", "#b"):
+        await page.locator(field).press_sequentially("123456")
+    attributes = "es => es.map(e => e.getAttribute('autocomplete'))"
+    assert await page.eval_on_selector_all("input", attributes) == ["one-time-code", None]

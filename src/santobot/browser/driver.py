@@ -81,14 +81,6 @@ _BACK = (
     "the person handed the browser back: references from before are stale, take a new "
     "santo_browser_snapshot"
 )
-# Run in every document: a field someone typed a password into stays theirs, however the page
-# then shows it, also on pages that were never looked through.
-_MARK_TYPED = """addEventListener('input', event => {
-  const field = event.composedPath()[0];
-  if (field instanceof HTMLInputElement && field.type === 'password'
-      && !/-password$/i.test(field.getAttribute('autocomplete') || ''))
-    field.setAttribute('autocomplete', 'current-password');
-}, true);"""
 # The site (see ``site_of``) the selected tab must still be on for this task to act on it: a
 # batch's steps were written for the page the one before it ended on.
 held_site: ContextVar[str | None] = ContextVar("santobot_held_site", default=None)
@@ -1883,7 +1875,6 @@ class BrowserSession:
             return task
 
         await context.route("**/*", on_route)
-        await context.add_init_script(_MARK_TYPED)
         context.on("page", on_page)
         # With a listener, Playwright answers no dialog by itself, in the person's windows too.
         context.on("dialog", lambda dialog: None)

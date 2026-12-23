@@ -167,7 +167,9 @@ casos ele segue como do agente). Enquanto está com você:
 Na devolução, aba em site não aprovado é esvaziada (pop-up fora do escopo é fechado), os demais
 viram abas do agente, o histórico das abas é apagado, o que ainda carregava é interrompido e os
 sites que você visitou não ficam aprovados. O que ficou visível numa página de site aprovado, o
-agente pode ler depois: não deixe ali um código de segundo fator digitado. Os cookies de sessão se
+agente pode ler depois: não deixe ali um código de segundo fator digitado. O mesmo vale para uma
+senha deixada visível ("mostrar senha") numa página que o agente ainda não tinha olhado: ela já é
+um campo de texto comum quando ele a vê. Envie ou apague antes de devolver. Os cookies de sessão se
 perdem quando o navegador fecha (mudar a opção, ou reabrir um escondido com janela). Pausar ou
 excluir o agente encerra o controle; o SantoBot só lembra você depois de 30 minutos, nunca devolve
 sozinho.
@@ -176,7 +178,7 @@ sozinho.
 site aprovado está preenchido, a página fica lacrada: nenhuma ferramenta do navegador devolve nada
 dela (nem captura), e o agente só pode esperar o carregamento ou sair; quem termina o login é você.
 Conta como campo de senha o `type=password`, o `autocomplete` `current-password`/`new-password`, o
-que já foi um no mesmo documento, o que recebeu digitação como senha e o que tem o mesmo `id` ou `name`. O SantoBot não guarda o valor
+que já foi um no mesmo documento e o que tem o mesmo `id` ou `name`. O SantoBot não guarda o valor
 de senha nenhuma. Ficam de fora: senha que o próprio site mostra como texto comum (nessa página,
 depois de o campo esvaziar, ou na seguinte), botão "mostrar senha" que troca o campo por outro sem
 nada disso, componente que não é um `input` e login dentro de quadro de site não aprovado.
