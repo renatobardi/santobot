@@ -316,6 +316,7 @@ class Downloads:
         self._running: dict[str, _Running] = {}
         self._asking = asyncio.Event()  # clear while a person is asked about one
         self._asking.set()
+        self._question: asyncio.Future[str] | None = None
         self._busy = ""  # the guid of the one being taken
         self._since = float("-inf")  # when the minute of the refusals being counted began
         self._refusals = 0  # in that minute
@@ -513,12 +514,21 @@ class Downloads:
         host = urlsplit(url.removeprefix("blob:")).hostname or "data:"
         record.state = "waiting for the person"
         self._asking.clear()  # until what becomes of the file is known
-        why = await self._confirm(path, size, host)
+        question = self._question = asyncio.ensure_future(self._confirm(path, size, host))
+        try:
+            await asyncio.wait({question})
+        finally:
+            self._question = None
+            question.cancel()  # if this was given up on; nothing for one that ended
         record.state = "downloading"
-        return why
+        return "cancelled by the agent" if question.cancelled() else question.result()
 
     async def cancel(self) -> str:
-        """Give up on the download that is running; what became of it."""
+        """Give up on the download that is running, or on asking about it."""
+        if self._question is not None:
+            self._question.cancel()
+            await asyncio.wait(set(self._tasks), timeout=_CANCEL_S)
+            return "the question was withdrawn: the file is not saved"
         running = self._running.get(self._busy)
         if running is None or running.ended.done():
             return "no download is running"

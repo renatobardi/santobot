@@ -328,3 +328,62 @@ async def test_a_download_that_keeps_coming_is_not_taken_for_stalled(
     listing = await saved.settled()
     assert "saved" in listing, listing
     assert (saved.folder / "slow.zip").stat().st_size == len(_PLENTY) + 10 * 65536
+
+
+async def _refusing(whole: App, *steps: Any) -> tuple[str, list[Any]]:
+    """A batch whose questions are left alone for a moment and then answered no."""
+    task = await whole.start(*steps)
+    asked: list[Any] = []
+    async with asyncio.timeout(60):
+        while not task.done():
+            for row in whole.core.approvals.pending():
+                await asyncio.sleep(1.5)
+                if row.id in {r.id for r in whole.core.approvals.pending()}:
+                    asked.append(row)
+                    whole.answer(row, False)
+            await asyncio.sleep(0.05)
+    result, _ = await task
+    await whole.core.supervisor.wait_idle(whole.agent)
+    return str(result), asked
+
+
+def _ask_about_downloads(web: Web, whole: App) -> None:
+    web.pages["/"] = _LINKS
+    web.pages["/file"] = attachment()
+    whole.core.add_rule(whole.agent, "ask", "Write(downloads/**)")
+
+
+async def test_a_download_with_no_request_running_asks_nobody(web: Web, whole: App) -> None:
+    _ask_about_downloads(web, whole)
+    web.pages["/"] = _LINKS + "<script>setTimeout(()=>att.click(),3000)</script>"
+    await whole.run(step("open", url=web.ok()))
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(15):
+            while not whole.core.approvals.pending():
+                if "refused" in whole.core.browser.downloads(whole.agent):
+                    break
+                await asyncio.sleep(0.05)
+    assert not whole.core.approvals.pending()
+    assert "no request is running" in whole.core.browser.downloads(whole.agent)
+
+
+async def test_one_request_is_asked_about_three_downloads_at_most(web: Web, whole: App) -> None:
+    _ask_about_downloads(web, whole)
+    again = [step("click", selector="#att"), step("downloads")]
+    text, asked = await _refusing(whole, step("open", url=web.ok()), *again * 4)
+    assert len(asked) == 3 and "3 questions" in text, text
+
+
+async def test_cancelling_withdraws_the_question_about_a_download(web: Web, whole: App) -> None:
+    _ask_about_downloads(web, whole)
+    text, asked = await _refusing(
+        whole,
+        step("open", url=web.ok()),
+        step("click", selector="#att"),
+        step("wait"),
+        step("download_cancel"),
+        step("downloads"),
+    )
+    assert not asked and "cancelled by the agent" in text, text
+    assert [row.status for row in whole.core.approvals.recent()] == ["expired"]
+    assert not (whole.core.agents.get(whole.agent).workspace / "downloads" / "report.txt").exists()
