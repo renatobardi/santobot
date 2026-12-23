@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -109,9 +110,13 @@ def _devin_config(agent: AgentPolicy, org: OrgPolicy, requested: PermissionMode)
     # would never be consulted. The denials are defence in depth. Devin does not see through
     # wrappers, globs and the like as our engine does, so there it must bring us every command.
     every_command = [_EVERY_COMMAND] if requested in _UNATTENDED else []
+    # To Devin a web search is read-only, so it would not ask in any mode, yet the words searched
+    # for leave the machine. Not one of our rules: the tool can only be named as a whole.
+    released = requested is PermissionMode.FULL and org.allows_full
+    web_search = [] if released else ["web_search"]
     permissions = {
         "allow": [],
-        "ask": texts(*org.ask, *agent.ask, *every_command),
+        "ask": [*texts(*org.ask, *agent.ask, *every_command), *web_search],
         "deny": texts(*org.deny, *agent.deny),
     }
     return json.dumps({"version": 1, "permissions": permissions}, indent=2)
@@ -129,6 +134,15 @@ def _asked_because_of_us(reported: Rule, commands: Sequence[str]) -> bool:
         and bool(commands)
         and all(rule_blocks(reported, Action(RuleKind.EXEC, command)) for command in commands)
     )
+
+
+def _is_swapped(requested: str | None, used: str) -> bool:
+    """Whether Devin, which says nothing about it, took another model than the one asked for.
+
+    A family or an alias may stand for one of its models: "sonnet" is no swap.
+    """
+    wanted = re.sub(r"[^a-z0-9]+", "-", (requested or "").lower()).strip("-")
+    return wanted not in used.lower()
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -369,6 +383,16 @@ class AgentRuntime:
         self._provider = provider
         await provider.start()
         session = await self._open_session(provider, agent)
+        if session.model is not None:
+            self._record(
+                "model.applied",
+                {
+                    "requested": agent.model,
+                    "used": session.model,
+                    "sees_images": session.sees_images,
+                    "swapped": _is_swapped(agent.model, session.model),
+                },
+            )
         resolution = resolve_mode(
             PermissionMode(agent.permission_mode),
             available_acp_modes=session.available_modes,

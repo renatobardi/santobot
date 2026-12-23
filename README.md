@@ -209,6 +209,14 @@ mais estreita que o cobre (`Exec(git status)`, `Browser(domain:…)`, o caminho 
 de confirmar. Só é oferecido quando uma regra resolveria: não aparece se quem pede é a organização,
 uma regra `ask`/`deny`, a proteção de `~/.santobot` ou se a regra conteria um segredo.
 
+**Modelo**: o Devin abre a sessão com o modelo padrão quando a conta não tem acesso ao que você
+escolheu para o agente, e não avisa. A página do agente mostra o modelo em uso, se ele vê imagens, e
+avisa na conversa quando houve troca.
+
+**Busca na web**: o Devin a trata como leitura e buscaria sem perguntar, mas o texto buscado sai da
+máquina. Por isso cada busca pede aprovação, em todos os modos menos `full`. Ainda não há regra para
+liberar buscas de vez.
+
 Entre agentes: um agente só acorda outro que não tenha mais poder que ele — modo igual ou menor,
 as mesmas regras deny/ask, nada liberado sobre uma pasta de projeto que o remetente não alcança.
 `full_sandbox` só acorda `full_sandbox`. Mensagens enviadas por você no painel não têm essa trava.

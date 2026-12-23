@@ -111,6 +111,27 @@ async def test_handshake_declares_fs_and_reports_load_capability(rig: Rig) -> No
     }
 
 
+def _models(current: str, *options: dict[str, Any]) -> dict[str, Any]:
+    option = {"id": "model", "type": "select", "currentValue": current, "options": options}
+    return {"session": {"configOptions": [{"id": "mode", "currentValue": "ask"}, option]}}
+
+
+async def test_the_session_says_which_model_is_in_use(rig: Rig) -> None:
+    images = "cognition.ai/supportsImages"
+    fast = {"value": "fast", "name": "Fast", "_meta": {images: False}}
+    slow = {"value": "slow", "name": "Slow", "_meta": {images: True}}
+    provider = await rig.ready(_models("slow", fast, slow))
+    session = await provider.open_session(cwd=rig.tmp)
+    assert (session.model, session.sees_images) == ("slow", True)
+
+
+@pytest.mark.parametrize("scenario", [{}, _models("x"), {"session": {"configOptions": None}}])
+async def test_an_agent_that_says_less_about_its_model(rig: Rig, scenario: dict[str, Any]) -> None:
+    session = await (await rig.ready(scenario)).open_session(cwd=rig.tmp)
+    assert session.sees_images is None
+    assert session.model == ("x" if scenario == _models("x") else None)
+
+
 async def test_new_session_modes_and_mcp_servers(rig: Rig) -> None:
     provider = rig.provider()
     await provider.start()

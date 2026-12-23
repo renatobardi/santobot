@@ -136,7 +136,8 @@ def handle(message: dict[str, Any], turns: list[list[dict[str, Any]]]) -> None:
         current["session"] = SESSION_ID
         mcp_servers[:] = message["params"]["mcpServers"]
         update({"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"})
-        send({"id": rid, "result": {"sessionId": SESSION_ID, "modes": MODES}})
+        result = {"sessionId": SESSION_ID, "modes": MODES, **SCENARIO.get("session", {})}
+        send({"id": rid, "result": result})
     elif method == "session/load":
         current["session"] = message["params"]["sessionId"]
         for payload in SCENARIO.get("replay", []):
