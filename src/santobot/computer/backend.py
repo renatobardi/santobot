@@ -44,6 +44,25 @@ class InputBackend(Protocol):
 
     def type_text(self, text: str) -> None: ...
     def press_key(self, key: str, modifiers: Sequence[str] = ()) -> None: ...
+    def find_app(self, identifier: str) -> AppInfo:
+        """The installed application ``identifier`` names, which is never a path or a document.
+
+        Raises ``ValueError`` if there is none.
+        """
+        ...
+
+    def open_app(self, app: AppInfo) -> None:
+        """Start what ``find_app`` returned, without arguments."""
+        ...
+
+    def running_app(self, identifier: str) -> AppInfo:
+        """Like ``find_app`` for an application that is open, named as ``frontmost_app`` does."""
+        ...
+
+    def focus_app(self, app: AppInfo) -> None:
+        """Bring to the front what ``running_app`` returned."""
+        ...
+
     def window_owner_at(self, x: int, y: int) -> str | None:
         """Who would get a click there, named like ``AppInfo`` targets; ``None`` if unknown."""
         ...

@@ -5,8 +5,9 @@ Every system call goes through ``PyObjCNative``, so tests inject a fake and noth
 
 from __future__ import annotations
 
+import re
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 from santobot.computer.backend import (
@@ -30,6 +31,7 @@ ACCESSIBILITY_HELP = (
 # CoreGraphics constants (checked against Quartz by the tests).
 _MOUSE = {"left": (1, 2, 0), "right": (3, 4, 1)}  # down event, up event, button number
 _MOVED, _DRAGGED = 5, 6
+_BUNDLE_ID = re.compile(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
 # Wheel notches as (vertical, horizontal): positive is up and left.
 _WHEEL = {"up": (1, 0), "down": (-1, 0), "left": (0, 1), "right": (0, -1)}
 _FLAGS = {"shift": 0x20000, "ctrl": 0x40000, "alt": 0x80000, "cmd": 0x100000}
@@ -97,6 +99,33 @@ class PyObjCNative:
         return (
             int(self._quartz.CGDisplayPixelsWide(display)),
             int(self._quartz.CGDisplayPixelsHigh(display)),
+        )
+
+    def application(self, bundle_id: str) -> tuple[str, str, Any] | None:
+        """(name, bundle id as installed, URL) of an installed application."""
+        workspace = self._appkit.NSWorkspace.sharedWorkspace()
+        url = workspace.URLForApplicationWithBundleIdentifier_(bundle_id)
+        if url is None:
+            return None
+        bundle = self._appkit.NSBundle.bundleWithURL_(url)
+        installed = None if bundle is None else bundle.bundleIdentifier()
+        name = str(url.lastPathComponent()).removesuffix(".app")
+        return name, str(installed or bundle_id), url
+
+    def running(self, bundle_id: str) -> tuple[str, str, Any] | None:
+        self._quartz.CFRunLoopRunInMode(self._quartz.kCFRunLoopDefaultMode, 0.01, False)
+        running = self._appkit.NSRunningApplication
+        apps = running.runningApplicationsWithBundleIdentifier_(bundle_id)
+        if not apps:
+            return None
+        app = apps[0]
+        return str(app.localizedName()), str(app.bundleIdentifier()), app.bundleURL()
+
+    def launch(self, url: Any) -> None:
+        """Open the application bundle, which also brings an open one to the front."""
+        appkit = self._appkit
+        appkit.NSWorkspace.sharedWorkspace().openApplicationAtURL_configuration_completionHandler_(
+            url, appkit.NSWorkspaceOpenConfiguration.configuration(), None
         )
 
     def windows(self) -> list[dict[str, Any]]:
@@ -223,6 +252,37 @@ class MacBackend:
                 event = self._native.mouse_event(kind, x, y, number)
                 self._native.set_click_state(event, count)
                 self._native.post(event)
+
+    def find_app(self, identifier: str) -> AppInfo:
+        name, bundle_id, _ = self._installed(self._native.application, identifier, "encontrado")
+        return AppInfo(name, bundle_id)
+
+    def running_app(self, identifier: str) -> AppInfo:
+        name, bundle_id, _ = self._installed(self._native.running, identifier, "está aberto")
+        return AppInfo(name, bundle_id)
+
+    def open_app(self, app: AppInfo) -> None:
+        self._launch(self._native.application, app)
+
+    def focus_app(self, app: AppInfo) -> None:
+        # Only the running copy: focusing must never start anything.
+        self._launch(self._native.running, app)
+
+    def _installed(
+        self, find: Callable[[str], tuple[str, str, Any] | None], identifier: str, state: str
+    ) -> tuple[str, str, Any]:
+        if not _BUNDLE_ID.fullmatch(identifier):
+            raise ValueError("no macOS, use o bundle id do app (ex.: com.apple.TextEdit)")
+        found = find(identifier)
+        if found is None:
+            raise ValueError(f"app não {state}: {identifier}")
+        return found
+
+    def _launch(self, find: Callable[[str], tuple[str, str, Any] | None], app: AppInfo) -> None:
+        found = find(app.bundle_id or app.name)
+        if found is None:
+            raise ComputerUnavailable(f"O app {app.name} não está mais disponível.")
+        self._native.launch(found[2])
 
     def move(self, x: int, y: int) -> None:
         self._require_accessibility()

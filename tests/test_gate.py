@@ -256,7 +256,7 @@ async def test_an_ask_rule_for_a_tool_holds_in_full_mode(world: World, by_org: b
 
 
 async def test_tools_that_ask_by_themselves_are_not_asked_twice(world: World) -> None:
-    for tool in ("santo_browser_open", "santo_screen_click"):
+    for tool in ("santo_browser_open", "santo_screen_click", "santo_app_open"):
         await (await call(world, f"mcp__santobot__{tool}"))
     assert world.approvals.recent() == []
 

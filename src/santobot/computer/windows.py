@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ctypes
 import ntpath
+import os
+import re
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from santobot.computer.backend import (
@@ -22,6 +24,9 @@ from santobot.computer.backend import (
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _GA_ROOT = 2
+_SW_RESTORE = 9
+_APP_PATHS = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+_EXE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\.exe", re.IGNORECASE)
 _MOUSEEVENTF_WHEEL, _MOUSEEVENTF_HWHEEL = 0x0800, 0x1000
 _WHEEL_DELTA = 120  # one notch
 # Notches as (horizontal, sign): positive is up and right.
@@ -94,6 +99,32 @@ def _process_name(window: int | None) -> str | None:
         kernel32.CloseHandle(process)
 
 
+def resolve_executable(
+    name: str,
+    registered: Callable[[str], str | None],
+    directories: Sequence[str],
+    isfile: Callable[[str], bool],
+) -> str | None:
+    """Full path of the program ``name``: what is installed for the machine comes first.
+
+    Never the current directory or ``PATH``, where a file dropped by anyone would be found.
+    ``registered`` reads the "App Paths" entry of a registry hive.
+    """
+
+    def app_path(hive: str) -> str | None:
+        path = ntpath.expandvars((registered(hive) or "").strip('"'))
+        local = re.match(r"[A-Za-z]:\\", path) is not None
+        same = ntpath.basename(path).casefold() == name.casefold()
+        return path if local and same and isfile(path) else None
+
+    if found := app_path("HKLM"):
+        return found
+    for directory in directories:
+        if isfile(path := ntpath.join(directory, name)):
+            return path
+    return app_path("HKCU")
+
+
 class WindowsNative:
     """The real system calls, one method each."""
 
@@ -159,11 +190,77 @@ class WindowsNative:
         window = user32.WindowFromPoint(wintypes.POINT(x, y))
         return _process_name(user32.GetAncestor(window, _GA_ROOT) if window else None)
 
+    def executable(self, name: str) -> str | None:
+        if sys.platform != "win32":
+            return None
+        import winreg
+
+        hives = {"HKLM": winreg.HKEY_LOCAL_MACHINE, "HKCU": winreg.HKEY_CURRENT_USER}
+
+        def registered(hive: str) -> str | None:
+            try:
+                return winreg.QueryValue(hives[hive], f"{_APP_PATHS}\\{name}") or None
+            except OSError:
+                return None
+
+        root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+        directories = [ntpath.join(root, "System32"), root]
+        return resolve_executable(name, registered, directories, os.path.isfile)
+
+    def start(self, path: str) -> None:
+        if sys.platform != "win32":
+            return
+        os.startfile(path, cwd=ntpath.dirname(path))  # noqa: S606 - ShellExecute, no arguments
+
+    def windows(self) -> list[tuple[int, str, str]]:
+        """Visible titled windows, front to back: (handle, exe name, title)."""
+        if sys.platform != "win32":
+            return []
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32")
+        visitor = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [visitor, wintypes.LPARAM]
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        found: list[tuple[int, str, str]] = []
+
+        def visit(window: int, _: int) -> bool:
+            length = user32.GetWindowTextLengthW(window)
+            if length and user32.IsWindowVisible(window):
+                title = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(window, title, length + 1)
+                if process := _process_name(window):
+                    found.append((window, process, title.value))
+            return True
+
+        user32.EnumWindows(visitor(visit), 0)
+        return found
+
+    def activate(self, window: int) -> bool:
+        if sys.platform != "win32":
+            return False
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32")
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        if user32.IsIconic(window):
+            user32.ShowWindow(window, _SW_RESTORE)
+        return bool(user32.SetForegroundWindow(window))
+
     def screen_size(self) -> tuple[int, int]:
         if sys.platform != "win32":
             raise ComputerUnavailable(MISSING_EXTRA)
         user32 = ctypes.WinDLL("user32")
         return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)  # SM_CXSCREEN, SM_CYSCREEN
+
+
+def _require_exe_name(identifier: str) -> None:
+    if not _EXE_NAME.fullmatch(identifier):
+        raise ValueError("no Windows, use o nome do executável, com .exe (ex.: notepad.exe)")
 
 
 class WindowsBackend:
@@ -194,6 +291,40 @@ class WindowsBackend:
         validate_button(button)
         action = self._native.double_click if double else self._native.click
         action(button, (x, y))
+
+    def find_app(self, identifier: str) -> AppInfo:
+        _require_exe_name(identifier)
+        path = self._native.executable(identifier)
+        if path is None:
+            raise ValueError(f"app não encontrado: {identifier}")
+        return AppInfo(ntpath.basename(path), None)
+
+    def open_app(self, app: AppInfo) -> None:
+        path = self._native.executable(app.name)
+        if path is None:
+            raise ComputerUnavailable(f"O app {app.name} não está mais disponível.")
+        try:
+            self._native.start(path)
+        except OSError as error:
+            raise ComputerUnavailable(f"O Windows não abriu {app.name}.") from error
+
+    def running_app(self, identifier: str) -> AppInfo:
+        _require_exe_name(identifier)
+        found = self._window_of(identifier)
+        if found is None:
+            raise ValueError(f"o app não está aberto: {identifier}")
+        return AppInfo(found[1], None)
+
+    def focus_app(self, app: AppInfo) -> None:
+        found = self._window_of(app.name)
+        if found is None or not self._native.activate(found[0]):
+            raise ComputerUnavailable(f"O Windows não deixou trazer {app.name} para a frente.")
+
+    def _window_of(self, process: str) -> tuple[int, str] | None:
+        for window, name, _ in self._native.windows():
+            if name.casefold() == process.casefold():
+                return int(window), str(name)
+        return None
 
     def move(self, x: int, y: int) -> None:
         self._native.move((x, y))

@@ -20,10 +20,23 @@ class FakeNative:
         self.app: tuple[str | None, str | None] = ("TextEdit", "com.apple.TextEdit")
         self.window_list: list[dict[str, Any]] = []
         self.apps: dict[int, str] = {}
+        notes = ("Notes", "com.apple.Notes", "file:///System/Applications/Notes.app")
+        self.installed = {"com.apple.notes": notes}
+        self.opened: dict[str, tuple[str, str, str]] = {}
+        self.launched: list[str] = []
         self.frame: tuple[int, int, int, int] = (0, 25, 1470, 861)  # menu bar and Dock out
 
     def windows(self) -> list[dict[str, Any]]:
         return self.window_list
+
+    def application(self, bundle_id: str) -> tuple[str, str, str] | None:
+        return self.installed.get(bundle_id.casefold())
+
+    def running(self, bundle_id: str) -> tuple[str, str, str] | None:
+        return self.opened.get(bundle_id.casefold())
+
+    def launch(self, url: str) -> None:
+        self.launched.append(url)
 
     def bundle_id_of(self, pid: int) -> str | None:
         return self.apps.get(pid)
@@ -446,3 +459,42 @@ def test_pointer_actions_need_accessibility() -> None:
         with pytest.raises(ComputerUnavailable, match="Conceda Acessibilidade"):
             action()
     assert native.posted == []
+
+
+def test_open_an_installed_app_by_bundle_id() -> None:
+    backend, native = make()
+    app = backend.find_app("com.apple.notes")
+    assert app == AppInfo("Notes", "com.apple.Notes")  # as the system spells it
+    backend.open_app(app)
+    assert native.launched == ["file:///System/Applications/Notes.app"]
+    assert native.posted == []
+
+
+@pytest.mark.parametrize("identifier", ["Notes", "com..apple", "com.apple.", "com_apple.x"])
+def test_only_bundle_ids(identifier: str) -> None:
+    backend, _ = make()
+    for find in (backend.find_app, backend.running_app):
+        with pytest.raises(ValueError, match="bundle id"):
+            find(identifier)
+
+
+def test_focus_needs_a_running_app() -> None:
+    backend, native = make()
+    with pytest.raises(ValueError, match="não está aberto"):
+        backend.running_app("com.apple.Notes")
+    with pytest.raises(ValueError, match="não encontrado"):
+        backend.find_app("com.apple.Nope")
+    native.opened = {"com.apple.notes": ("Notes", "com.apple.Notes", "file:///running")}
+    app = backend.running_app("com.apple.Notes")
+    assert app == AppInfo("Notes", "com.apple.Notes")
+    backend.focus_app(app)
+    assert native.launched == ["file:///running"]
+
+
+def test_app_gone_between_approval_and_launch() -> None:
+    backend, native = make()
+    app = AppInfo("Gone", "com.example.gone")
+    for act in (backend.open_app, backend.focus_app):
+        with pytest.raises(ComputerUnavailable):
+            act(app)
+    assert native.launched == []

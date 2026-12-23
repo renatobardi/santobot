@@ -19,7 +19,7 @@ from santobot.permissions.rules import Action, Rule, RuleKind, RuleSyntaxError, 
 from santobot.tools import ToolError
 
 # These tools ask through the gate, about the very site or app, before doing anything.
-_SELF_GATED = ("mcp__santobot__santo_browser_", "mcp__santobot__santo_screen_")
+_SELF_GATED = tuple(f"mcp__santobot__santo_{kind}_" for kind in ("browser", "screen", "app"))
 # What the "Proatividade" switch of an agent turns off.
 _PROACTIVE_TOOLS = frozenset({"mcp__santobot__santo_followup_create"})
 

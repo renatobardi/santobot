@@ -19,6 +19,7 @@ from santobot.tools import ToolError, ToolRegistry
 
 EDITOR = AppInfo("TextEdit", "com.apple.TextEdit")
 TERMINAL = AppInfo("Terminal", "com.apple.Terminal")
+NOTES = AppInfo("Notes", "com.apple.Notes")
 MOVED = "o app em primeiro plano mudou para Terminal; traga TextEdit para frente e tente de novo"
 NEEDS_AX = "Conceda Acessibilidade ao SantoBot"
 NAMES = [
@@ -29,6 +30,8 @@ NAMES = [
     "santo_screen_scroll",
     "santo_screen_move",
     "santo_screen_drag",
+    "santo_app_open",
+    "santo_app_focus",
 ]
 INPUTS: list[tuple[str, dict[str, Any]]] = [
     ("santo_screen_click", {"x": 1, "y": 2}),
@@ -50,6 +53,10 @@ class FakeBackend:
         self.owner: str | None = EDITOR.bundle_id  # of the window under a point; None = unknown
         self.owners: dict[tuple[int, int], str | None] = {}  # exceptions, point by point
         self.hit_tests: list[tuple[int, int]] = []
+        apps = (EDITOR, TERMINAL, NOTES)
+        self.installed = {app.bundle_id: app for app in apps if app.bundle_id}
+        self.running = dict(self.installed)
+        self.lookups: list[str] = []
         self.system: set[tuple[str, tuple[str, ...]]] = set()
 
     def window_owner_at(self, x: int, y: int) -> str | None:
@@ -91,6 +98,24 @@ class FakeBackend:
 
     def drag(self, path: Sequence[tuple[int, int]], duration: float) -> None:
         self._post("drag", tuple(path), duration)
+
+    def find_app(self, identifier: str) -> AppInfo:
+        self.lookups.append(identifier)
+        if identifier not in self.installed:
+            raise ValueError(f"app não encontrado: {identifier}")
+        return self.installed[identifier]
+
+    def running_app(self, identifier: str) -> AppInfo:
+        self.lookups.append(identifier)
+        if identifier not in self.running:
+            raise ValueError(f"o app não está aberto: {identifier}")
+        return self.running[identifier]
+
+    def open_app(self, app: AppInfo) -> None:
+        self._post("open", app.bundle_id or app.name)
+
+    def focus_app(self, app: AppInfo) -> None:
+        self._post("focus", app.bundle_id or app.name)
 
 
 class FakeGate:
@@ -711,3 +736,148 @@ async def test_drag_distance_is_limited(rig: Rig) -> None:
         await rig.call("santo_screen_drag", {"x": 5, "y": 50, "to_x": 2100, "to_y": 50})
     assert rig.gate.calls == []
     assert rig.backend.events == []
+
+
+# --- opening and focusing applications ------------------------------------------------------------
+
+APP_TOOLS = ["santo_app_open", "santo_app_focus"]
+
+
+@pytest.mark.parametrize(
+    ("name", "verb", "title", "result"),
+    [
+        (
+            "santo_app_open",
+            "open",
+            "Abrir o app Notes (com.apple.Notes)",
+            "Asked the system to open Notes.",
+        ),
+        (
+            "santo_app_focus",
+            "focus",
+            "Controlar o app Notes (nesta sessão)",
+            "Asked the system to bring Notes to the front.",
+        ),
+    ],
+)
+async def test_app_tools(rig: Rig, name: str, verb: str, title: str, result: str) -> None:
+    before = time.monotonic()
+    assert await rig.call(name, {"app": "com.apple.Notes"}) == result
+    [(_, action, asked, detail)] = rig.gate.calls
+    assert action == Action(RuleKind.APP, "com.apple.Notes")
+    assert asked == title
+    assert detail["action"] == name and detail["app"] == "Notes"
+    assert rig.backend.events == [(verb, "com.apple.Notes")]
+    assert rig.audit.events == [
+        ("computer.action", "bot", {"tool": name, "app": "com.apple.Notes"})
+    ]
+    last = rig.controller.last_input_at()
+    assert last is not None and last >= before
+
+
+@pytest.mark.parametrize("name", APP_TOOLS)
+async def test_app_without_rule_that_the_person_rejects(rig: Rig, name: str) -> None:
+    rig.gate.reject = True
+    with pytest.raises(ToolError, match="rejeitado"):
+        await rig.call(name, {"app": "com.apple.Notes"})
+    assert rig.backend.events == []
+    assert rig.audit.events == []
+    assert rig.controller.last_input_at() is None
+
+
+@pytest.mark.parametrize(
+    "app",
+    [
+        "/Applications/Notes.app",
+        "../Notes",
+        "C:\\Windows\\notepad.exe",
+        "https://example.com",
+        "file:///etc/passwd",
+        "notepad.exe secrets.txt",
+        "firefox --new-window",
+        "-a",
+        ".hidden",
+        "a;rm",
+        "a|b",
+        "a&b",
+        "$(id)",
+        "`id`",
+        "a>b",
+        "a\nb",
+        "Notes\n",
+        '"Notes"',
+        "%TEMP%",
+        "~user",
+        "a*",
+        "a" * 129,
+        "",
+    ],
+)
+@pytest.mark.parametrize("name", APP_TOOLS)
+async def test_only_an_app_identifier_is_taken(rig: Rig, name: str, app: str) -> None:
+    with pytest.raises(ToolError) as error:
+        await rig.call(name, {"app": app})
+    assert str(error.value) != "internal error"
+    assert rig.backend.lookups == []
+    assert rig.gate.calls == []
+    assert rig.backend.events == []
+
+
+@pytest.mark.parametrize("name", APP_TOOLS)
+async def test_unknown_app_is_not_asked_about(rig: Rig, name: str) -> None:
+    with pytest.raises(ToolError, match=r"com\.example\.Nope"):
+        await rig.call(name, {"app": "com.example.Nope"})
+    assert rig.gate.calls == []
+    assert rig.backend.events == []
+
+
+async def test_opening_is_asked_every_time(rig: Rig) -> None:
+    await rig.call("santo_screen_type", {"text": "oi"})  # approves controlling TextEdit
+    await rig.call("santo_app_open", {"app": "com.apple.TextEdit"})
+    await rig.call("santo_app_open", {"app": "com.apple.TextEdit"})
+    assert len(rig.gate.calls) == 3
+
+
+async def test_approval_to_open_is_not_approval_to_control(rig: Rig) -> None:
+    await rig.call("santo_app_open", {"app": "com.apple.Notes"})
+    rig.backend.app = NOTES
+    await rig.call("santo_screen_type", {"text": "oi"})
+    assert len(rig.gate.calls) == 2
+
+
+async def test_focus_shares_the_session_approval(rig: Rig) -> None:
+    await rig.call("santo_screen_type", {"text": "oi"})
+    await rig.call("santo_app_focus", {"app": "com.apple.TextEdit"})
+    await rig.call("santo_app_focus", {"app": "com.apple.Notes"})
+    rig.backend.app = NOTES
+    await rig.call("santo_screen_type", {"text": "oi"})
+    assert [call[1].target for call in rig.gate.calls] == ["com.apple.TextEdit", "com.apple.Notes"]
+
+
+async def test_app_tools_wait_for_the_input_being_sent(rig: Rig) -> None:
+    """Switching applications in the middle of a text would send the rest of it elsewhere."""
+    typing, finish = threading.Event(), threading.Event()
+    post = rig.backend._post
+
+    def slow(*event: Any) -> None:
+        if event[0] == "type":
+            typing.set()
+            finish.wait(5)
+        post(*event)
+
+    rig.backend._post = slow  # type: ignore[method-assign]
+    first = asyncio.create_task(rig.call("santo_screen_type", {"text": "a"}))
+    await asyncio.to_thread(typing.wait, 5)
+    second = asyncio.create_task(rig.call("santo_app_focus", {"app": "com.apple.Notes"}))
+    await asyncio.sleep(0.05)
+    assert rig.backend.events == []
+    finish.set()
+    await asyncio.gather(first, second)
+    assert [event[0] for event in rig.backend.events] == ["type", "focus"]
+
+
+@pytest.mark.parametrize("name", APP_TOOLS)
+async def test_launcher_failure_is_reported(rig: Rig, name: str) -> None:
+    rig.backend.trusted = False  # the fake refuses to post
+    with pytest.raises(ToolError, match=NEEDS_AX):
+        await rig.call(name, {"app": "com.apple.Notes"})

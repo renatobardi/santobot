@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -15,6 +16,12 @@ class FakeNative:
         self.calls: list[tuple[Any, ...]] = []
         self.process: str | None = "notepad.exe"
         self.under_pointer: str | None = "explorer.exe"
+        self.installed = {"notepad.exe": r"C:\Windows\System32\notepad.exe"}
+        self.window_list: list[tuple[int, str, str]] = [
+            (7, "Code.exe", "main.py"),
+            (9, "notepad.exe", "a.txt - Notepad"),
+        ]
+        self.may_activate = True
 
     def window_process_name_at(self, x: int, y: int) -> str | None:
         return self.under_pointer
@@ -36,6 +43,19 @@ class FakeNative:
 
     def wheel(self, delta: int, *, horizontal: bool) -> None:
         self.calls.append(("wheel", delta, horizontal))
+
+    def executable(self, name: str) -> str | None:
+        return self.installed.get(name.casefold())
+
+    def start(self, path: str) -> None:
+        self.calls.append(("start", path))
+
+    def windows(self) -> list[tuple[int, str, str]]:
+        return self.window_list
+
+    def activate(self, window: int) -> bool:
+        self.calls.append(("activate", window))
+        return self.may_activate
 
     def send_keys(self, keys: str, *, vk_packet: bool) -> None:
         self.calls.append(("send_keys", keys, vk_packet))
@@ -193,3 +213,77 @@ def test_drag_releases_the_button_if_it_fails_midway() -> None:
     with pytest.raises(RuntimeError):
         windows.WindowsBackend(native).drag([(1, 2), (3, 4)], 0.0)
     assert native.calls == [("press", (1, 2)), ("release", (1, 2))]
+
+
+def test_open_a_resolved_executable() -> None:
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    app = backend.find_app("NotePad.exe")
+    assert app == AppInfo("notepad.exe", None)
+    backend.open_app(app)
+    assert native.calls == [("start", r"C:\Windows\System32\notepad.exe")]
+
+
+@pytest.mark.parametrize("identifier", ["notepad", "report.pdf", "run.bat", "a.exe.lnk", ".exe"])
+def test_only_executable_names(identifier: str) -> None:
+    backend = windows.WindowsBackend(FakeNative())
+    for find in (backend.find_app, backend.running_app):
+        with pytest.raises(ValueError, match=r"\.exe"):
+            find(identifier)
+
+
+def test_unknown_or_gone_executable() -> None:
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    with pytest.raises(ValueError, match="não encontrado"):
+        backend.find_app("nope.exe")
+    with pytest.raises(ValueError, match="não está aberto"):
+        backend.running_app("nope.exe")
+    with pytest.raises(ComputerUnavailable):
+        backend.open_app(AppInfo("nope.exe", None))
+    with pytest.raises(ComputerUnavailable):
+        backend.focus_app(AppInfo("nope.exe", None))
+    assert native.calls == []
+
+
+def test_focus_a_running_app() -> None:
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    app = backend.running_app("NOTEPAD.EXE")
+    assert app == AppInfo("notepad.exe", None)
+    backend.focus_app(app)
+    assert native.calls == [("activate", 9)]
+    native.may_activate = False
+    with pytest.raises(ComputerUnavailable, match="não deixou"):
+        backend.focus_app(app)
+
+
+def resolve(
+    name: str, *, machine: str | None = None, user: str | None = None, files: Sequence[str] = ()
+) -> str | None:
+    registered = {"HKLM": machine, "HKCU": user}
+    return windows.resolve_executable(
+        name,
+        lambda hive: registered[hive],
+        [r"C:\Windows\System32", r"C:\Windows"],
+        lambda path: path in files,
+    )
+
+
+def test_resolves_app_paths_and_system_directories_only() -> None:
+    system = r"C:\Windows\System32\app.exe"
+    installed = r"C:\Program Files\App\app.exe"
+    mine = r"C:\Users\me\app.exe"
+    assert resolve("app.exe", files=[system]) == system
+    assert resolve("app.exe", machine=f'"{installed}"', files=[system, installed]) == installed
+    # What the user (or an agent) may write never shadows the system.
+    assert resolve("app.exe", user=mine, files=[system, mine]) == system
+    assert resolve("app.exe", user=mine, files=[mine]) == mine
+    assert resolve("app.exe") is None
+
+
+@pytest.mark.parametrize(
+    "entry", [r"C:\tools\other.exe", r"app.exe", r"tools\app.exe", r"\\server\share\app.exe"]
+)
+def test_registered_path_must_be_local_absolute_and_of_that_name(entry: str) -> None:
+    assert resolve("app.exe", machine=entry, files=[entry]) is None

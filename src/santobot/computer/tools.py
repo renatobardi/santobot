@@ -10,6 +10,9 @@ window that is not the approved app's (Dock, menu bar, another app), whenever th
 tell. Moving, scrolling and dragging are stricter: every point they touch must be known to be the
 approved app's, and the screen corners are refused (hot corners act on the system).
 
+Opening and focusing ask about the application named, never a path, URL or argument. Opening asks
+on every call that no rule allows, and does not by itself approve controlling the application.
+
 Approval of an app is not approval of what is on its screen: the SantoBot approvals panel must
 never be approvable by such a click, since an agent allowed to use a browser app could otherwise
 click its own requests through. The web layer refuses changes for a while after ``last_input_at``.
@@ -21,6 +24,7 @@ import asyncio
 import itertools
 import math
 import os
+import re
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -49,6 +53,13 @@ _MAX_DRAG = 2000  # screen points, in a straight line
 _MAX_DRAG_MS = 3000
 _DRAG_STEPS = 20
 _CORNER = 2  # screen points
+# Bundle id, exe name or desktop entry id: no path, URL, argument or shell syntax can match.
+_APP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
+_APP_NOTE = (
+    " app is a bundle id on macOS, an exe name such as notepad.exe on Windows. Never a path, "
+    "a URL, a document or arguments. Apps without an App(...) permission rule wait for human "
+    "approval."
+)
 _SCOPE_NOTE = (
     " Acts on the application in front; apps without an App(...) permission rule (bundle id "
     "on macOS, exe name on Windows) wait for human approval, once per session. If another app "
@@ -175,6 +186,47 @@ class ComputerController:
             ) from error
         return f"Dragged from ({x}, {y}) to ({to_x}, {to_y})."
 
+    async def open_app(self, agent_id: str, arguments: JsonDict) -> str:
+        backend = self._load()
+        app = self._lookup(backend.find_app, arguments["app"])
+        target = app.bundle_id or app.name
+        label = app.name if app.name == target else f"{app.name} ({target})"
+        await self._gate.require(
+            agent_id,
+            Action(RuleKind.APP, target),
+            title=f"Abrir o app {label}",
+            detail={"app": app.name, "bundle_id": app.bundle_id, "action": "santo_app_open"},
+        )
+        await self._switch(agent_id, "santo_app_open", target, lambda: backend.open_app(app))
+        return f"Asked the system to open {app.name}."
+
+    async def focus_app(self, agent_id: str, arguments: JsonDict) -> str:
+        backend = self._load()
+        app = self._lookup(backend.running_app, arguments["app"])
+        await self._approve(agent_id, app, "santo_app_focus", {})
+        target = app.bundle_id or app.name
+        await self._switch(agent_id, "santo_app_focus", target, lambda: backend.focus_app(app))
+        return f"Asked the system to bring {app.name} to the front."
+
+    def _lookup(self, find: Callable[[str], AppInfo], identifier: str) -> AppInfo:
+        if not _APP_ID.fullmatch(identifier):
+            raise ToolError("identificador de app inválido: não use caminho, URL nem argumentos")
+        try:
+            return find(identifier)
+        except (ComputerUnavailable, ValueError) as error:
+            raise ToolError(str(error)) from error
+
+    async def _switch(
+        self, agent_id: str, tool: str, target: str, post: Callable[[], None]
+    ) -> None:
+        """Change which application is in front: never while input is being sent."""
+        async with self._input_lock:
+            self._record(agent_id, {"tool": tool, "app": target})
+            try:
+                await self._post(post)
+            except (ComputerUnavailable, ValueError) as error:
+                raise ToolError(str(error)) from error
+
     async def type_text(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
         text = arguments["text"]
@@ -208,6 +260,13 @@ class ComputerController:
         self, agent_id: str, backend: InputBackend, tool: str, detail: JsonDict
     ) -> AppInfo:
         app = self._frontmost(backend)
+        await self._approve(agent_id, app, tool, detail)
+        # An approval can take minutes: never act on an app other than the one approved.
+        self._require_front(backend, app)
+        return app
+
+    async def _approve(self, agent_id: str, app: AppInfo, tool: str, detail: JsonDict) -> None:
+        """Ask the gate to let the agent control ``app``, once per session."""
         target = app.bundle_id or app.name
         # Held across the await: a forget_agent meanwhile orphans this set, so it stays forgotten.
         approved = self._approved.setdefault(agent_id, set())
@@ -219,9 +278,6 @@ class ComputerController:
                 detail={"app": app.name, "bundle_id": app.bundle_id, "action": tool, **detail},
             )
             approved.add(target)
-        # An approval can take minutes: never act on an app other than the one approved.
-        self._require_front(backend, app)
-        return app
 
     def _require_front(self, backend: InputBackend, app: AppInfo) -> None:
         now = self._frontmost(backend)
@@ -423,6 +479,22 @@ def register_computer_tools(registry: ToolRegistry, controller: ComputerControll
             controller.drag,
         ),
     )
-    for name, description, schema, handler in tools:
-        # None is read-only: even a screenshot can expose sensitive content of any app.
-        registry.register(Tool(name, description + _SCOPE_NOTE, schema, handler))
+    identifier: JsonDict = {"type": "string", "minLength": 1, "maxLength": 128}
+    app_tools = (
+        (
+            "santo_app_open",
+            "Open an installed application.",
+            _schema({"app": identifier}, "app"),
+            controller.open_app,
+        ),
+        (
+            "santo_app_focus",
+            "Bring an application that is already open to the front.",
+            _schema({"app": identifier}, "app"),
+            controller.focus_app,
+        ),
+    )
+    # None is read-only: even a screenshot can expose sensitive content of any app.
+    for group, note in ((tools, _SCOPE_NOTE), (app_tools, _APP_NOTE)):
+        for name, description, schema, handler in group:
+            registry.register(Tool(name, description + note, schema, handler))
