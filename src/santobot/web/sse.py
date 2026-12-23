@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
+from typing import Any
 
 from starlette.requests import Request
 from starlette.responses import Response
@@ -24,12 +26,19 @@ class EventStream(Response):
 
     media_type = "text/event-stream"
 
-    def __init__(self, bus: EventBus, closing: asyncio.Event, agent_id: str | None) -> None:
+    def __init__(
+        self,
+        bus: EventBus,
+        closing: asyncio.Event,
+        agent_id: str | None,
+        notice: Callable[[dict[str, Any]], dict[str, Any] | None],
+    ) -> None:
         super().__init__()
         del self.headers["content-length"]
         self._bus = bus
         self._closing = closing
         self._agent_id = agent_id
+        self._notice = notice
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         async def body(text: str, *, more: bool = True) -> None:
@@ -63,6 +72,9 @@ class EventStream(Response):
                     event = upcoming.result()
                     upcoming = asyncio.ensure_future(anext(events))
                     if self._agent_id in (None, event["agent_id"]):
+                        # Only the stream every page follows. A copy: the event is shared.
+                        if self._agent_id is None and (told := self._notice(event)):
+                            event = {**event, "notice": told}
                         # json.dumps leaves no raw newline, so the data is always one line.
                         await body(f"event: {event['kind']}\ndata: {json.dumps(event)}\n\n")
                 await body("", more=False)
@@ -73,7 +85,7 @@ class EventStream(Response):
 
 def event_stream(request: Request, agent_id: str | None = None) -> Response:
     core: Core = request.app.state.core
-    return EventStream(core.bus, request.app.state.closing, agent_id)
+    return EventStream(core.bus, request.app.state.closing, agent_id, core.notices.about)
 
 
 async def _disconnected(receive: Receive) -> None:

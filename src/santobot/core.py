@@ -363,7 +363,7 @@ def build_core(
         scheduler=scheduler,
         browser=browser,
         computer=computer,
-        notices=Notices(db),
+        notices=Notices(db, agents, queue),
         org_policy=org_policy,
         effective_mode_of=effective_mode_of,
     )
