@@ -133,7 +133,7 @@ def agents(api: _Api, args: argparse.Namespace) -> int:
             state.append(f"{agent['queued']} na fila")
         if agent["approvals"]:
             state.append(f"{agent['approvals']} aguardando aprovação")
-        lines.append(f"{agent['id']}  {agent['name']}  {' · '.join(state)}")
+        lines.append(f"{agent['id']}  {_field(agent['name'])}  {' · '.join(state)}")
     return _show(args, answer, lines or ["Nenhum agente."])
 
 
@@ -151,7 +151,9 @@ def run(api: _Api, args: argparse.Namespace) -> int:
         _say(f"Parei de esperar. O pedido {task['id']} continua no SantoBot.")
         return 130
     if task["status"] != "done":
-        why = f"falhou: {task['error']}" if task["status"] == "failed" else "cancelado."
+        why = (
+            f"falhou: {_field(task['error'] or '')}" if task["status"] == "failed" else "cancelado."
+        )
         _say(f"Pedido {task['id']} {why}")
     lines = [task["result"]] if task["result"] else []
     _show(args, task, lines)
@@ -180,7 +182,8 @@ def status(api: _Api, args: argparse.Namespace) -> int:
     if task["waiting_approval"]:
         state += ", aguardando aprovação no painel"
     lines = [f"Pedido {task['id']} ({task['agent_id']}): {state}"]
-    lines += [text for text in (task["error"], task["result"]) if text]
+    lines += [_field(task["error"])] if task["error"] else []
+    lines += [task["result"]] if task["result"] else []
     _show(args, task, lines)
     return 1 if task["status"] in ("failed", "cancelled") else 0
 
@@ -193,7 +196,7 @@ def list_routines(api: _Api, args: argparse.Namespace) -> int:
         when = f"{routine['schedule_kind']} {routine['schedule_expr']}".strip()
         state = "ativada" if routine["enabled"] else "desativada"
         parts = (str(routine["id"]), routine["agent_id"], routine["name"], when, state)
-        lines.append("  ".join(parts))
+        lines.append("  ".join(map(_field, parts)))
     return _show(args, answer, lines or ["Nenhuma rotina."])
 
 
@@ -207,8 +210,9 @@ def approvals(api: _Api, args: argparse.Namespace) -> int:
     answer = api("GET", "/approvals")
     lines = []
     for approval in answer["approvals"]:
-        why = " · ".join(filter(None, (approval["rule"], approval["reason"])))
-        lines.append(f"{approval['id']}  {approval['agent_id']}  {approval['title']}")
+        why = " · ".join(map(_field, filter(None, (approval["rule"], approval["reason"]))))
+        title = _field(approval["title"])
+        lines.append(f"{approval['id']}  {approval['agent_id']}  {title}")
         lines.append(f"   {why}")
     return _show(args, answer, lines or ["Nenhuma aprovação pendente."])
 
@@ -227,8 +231,18 @@ def _say(message: str) -> None:
 
 
 def _printable(text: str) -> str:
-    """Agents and web pages write some of this: no sequence of theirs drives the terminal."""
+    """Agents and web pages write some of this: nothing of theirs drives or reorders the terminal.
+
+    Escaped: control and format characters and the line and paragraph separators.
+    """
     return "".join(
-        f"\\u{ord(c):04x}" if c not in "\n\t" and unicodedata.category(c) == "Cc" else c
+        f"\\u{ord(c):04x}"
+        if c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")
+        else c
         for c in text.replace("\r\n", "\n")
     )
+
+
+def _field(text: str) -> str:
+    """A value that has one line to itself: it may not start another, nor a column."""
+    return _printable(text).replace("\n", "\\u000a").replace("\t", "\\u0009")

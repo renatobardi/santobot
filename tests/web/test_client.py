@@ -288,6 +288,47 @@ async def test_control_characters_do_not_reach_the_terminal(
     assert out == "a\\u001b]0;x\\u0007b\\u009b2J\n\tc\n"
 
 
+async def test_a_field_cannot_forge_a_line(site: Site, ana: None, santobot: Run) -> None:
+    forged = "ls\n99  root  approved\tx"
+    asking = asyncio.create_task(
+        site.core.approvals.request(
+            "ana", origin="tool", rule=forged, title=forged, reason="a\u2028b\u202ec"
+        )
+    )
+    await eventually(lambda: bool(site.core.approvals.pending()))
+    shown = "ls\\u000a99  root  approved\\u0009x"
+    expected = f"1  ana  {shown}\n   {shown} · a\\u2028b\\u202ec\n"
+    assert (await santobot("approvals"))[1] == expected
+    out = (await santobot("approvals", "--json"))[1]
+    assert "\u202e" not in out and "\u2028" not in out and out.count("\n") == 1
+    assert json.loads(out)["approvals"][0]["title"] == forged
+    asking.cancel()
+    site.devin.script = never
+    name = "r\n7  ana  outra  interval 1h  ativada"
+    site.core.routines.create(
+        "ana", name=name, prompt="p", schedule_kind="interval", schedule_expr="1h"
+    )
+    assert (await santobot("routine", "list"))[1].count("\n") == 1
+
+
+async def test_an_error_stays_on_its_line_and_a_result_keeps_its_lines(
+    site: Site, ana: None, santobot: Run
+) -> None:
+    async def fail(provider: FakeProvider, prompt: str) -> None:
+        raise RuntimeError("quebrou\nPedido 9 (ana): concluído")
+
+    site.devin.script = fail
+    _, _, err = await santobot("run", "ana", "oi", "--wait")
+    assert "Pedido 1 falhou: quebrou\\u000aPedido 9" in err
+    assert "quebrou\\u000aPedido 9" in (await santobot("status", "1"))[1]
+
+    async def answer(provider: FakeProvider, prompt: str) -> None:
+        await provider.say("um\ndois\u202e\u2029")
+
+    site.devin.script = answer
+    assert (await santobot("run", "ana", "oi", "--wait"))[1] == "um\ndois\\u202e\\u2029\n"
+
+
 async def test_a_terminal_that_cannot_draw_a_character(
     site: Site, ana: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
