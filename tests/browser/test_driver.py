@@ -123,6 +123,13 @@ class FakeCdp(Emitter):
         if method == "Runtime.evaluate":  # only ``location.href = "..."`` is asked here
             assert self.page is not None and set(params) == {"expression"}  # and no gesture
             await self.page._navigate(json.loads(params["expression"].partition(" = ")[2]))
+        if method == "Target.createTarget":
+            assert self.page is not None
+            context = self.page.context
+            made = await context.new_page()
+            made.cdp.info = {"targetId": str(id(made))}
+            context.windows.append(asyncio.ensure_future(context.handlers["page"](made)))
+            return {"targetId": made.cdp.info["targetId"]}
         if method == "Target.getTargetInfo":
             return {"targetInfo": self.info}
         url = "about:blank" if self.page is None else self.page.url
@@ -254,6 +261,7 @@ class FakeContext(Emitter):
     def __init__(self) -> None:
         super().__init__()
         self.redirects: dict[str, str] = {}  # as a page's, for those not yet made
+        self.windows: list[asyncio.Future[None]] = []  # page events being dealt with
         self.slow: dict[str, asyncio.Event] = {}  # URL -> when its server answers
         self.pages: list[FakePage] = [FakePage(self)]
         self.route_handler: Callable[..., Any] | None = None
@@ -1008,31 +1016,62 @@ async def test_the_deadline_says_that_every_tab_is_gone(session: FakeSession) ->
         await session.tabs()
 
 
-async def test_a_tab_where_someone_signs_in_stays_in_front(session: FakeSession) -> None:
-    await session.goto(OK)
-    await session.tab_open(OK + "two")
-    first, second = session.context.pages
-    session.sealed.add(first)  # the person may be typing there
-    await session.tab_select("t2")
-    await session.tab_select("t1")
-    await session.tab_select("t2")
-    assert second.fronted == 0
-    assert (await session.snapshot()).url == OK + "two"  # used all the same
-    with pytest.raises(BrowserError, match="a password is filled in"):
-        await session.tab_open(OK)
-    await _popup(session, OK + "pop")
-    notes = (await session.snapshot()).notes
-    assert notes == ("a popup was closed: a password is filled in on a tab",)
-    assert len(session.context.pages) == 2
-
-
-async def test_a_popup_tab_does_not_stay_in_front_of_the_selected_one(
+async def test_tabs_are_made_in_the_background_and_only_the_agent_raises_one(
     session: FakeSession,
 ) -> None:
     await session.goto(OK)
+    first = session.page
     await _popup(session, OK + "pop")
     await session.snapshot()
-    assert session.page.fronted == 1
+    popup = session.context.pages[1]
+    made = [params for method, params in first.cdp.sent if method == "Target.createTarget"]
+    assert made == [{"url": "about:blank", "background": True}]
+    assert (first.fronted, popup.fronted) == (0, 0)
+    await session.tab_open(OK + "two")
+    opened = session.context.pages[2]
+    assert (first.fronted, popup.fronted, opened.fronted) == (0, 0, 1)
+    await session.tab_select("t1")
+    await session.tab_close("t3")
+    assert (first.fronted, popup.fronted) == (1, 0)  # closing raises nothing
+
+
+async def test_nothing_is_raised_over_a_tab_where_someone_signs_in(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.sealed.add(session.page)  # the person may be typing there
+    await session.tab_open(OK + "two")  # opened and used all the same
+    second = session.context.pages[1]
+    await _popup(session, OK + "pop")
+    notes = (await session.snapshot()).notes
+    assert notes == (f"a page opened a new tab t3: {OK}pop",)
+    await session.tab_select("t2")
+    assert (second.fronted, session.context.pages[2].fronted) == (0, 0)
+
+
+async def test_a_tab_that_does_not_answer_may_hold_a_password(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.stuck.add(session.page)
+    session.front_s = session.tab_s = 0.05
+    await session.tab_open(OK + "two")
+    await session.tab_select("t2")
+    assert session.context.pages[1].fronted == 0
+
+
+async def test_the_tab_in_front_is_looked_at_again_just_before_another_is_raised(
+    session: FakeSession,
+) -> None:
+    await session.goto(OK)
+    first = session.page
+    looks: list[FakePage] = []
+
+    async def survey(context: object, page: FakePage, cdp: object) -> bool:
+        looks.append(page)
+        return page is first and looks.count(first) > 1  # typed in meanwhile
+
+    first_refs = session._refs
+    first_refs.survey = survey  # type: ignore[method-assign]
+    await session.tab_open(OK + "two")
+    assert looks == [first, first]
+    assert session.context.pages[1].fronted == 0
 
 
 async def test_a_blocked_page_is_reopened_only_in_its_own_tab(session: FakeSession) -> None:
@@ -1132,13 +1171,14 @@ async def test_a_tab_being_opened_holds_its_place(session: FakeSession) -> None:
     await session.goto(OK)
     for _ in range(6):
         await session.tab_open(OK)
-    new_page = session.context.new_page
+    send = session.page.cdp.send
 
-    async def meanwhile() -> FakePage:
-        await _popup(session, OK + "pop")
-        return await new_page()
+    async def meanwhile(method: str, params: Any = None) -> Any:
+        if method == "Target.createTarget" and len(session.context.pages) == 7:
+            await _popup(session, OK + "pop")
+        return await send(method, params)
 
-    session.context.new_page = meanwhile  # type: ignore[method-assign]
+    session.page.cdp.send = meanwhile  # type: ignore[method-assign]
     await session.tab_open(OK)
     await asyncio.sleep(0.01)
     assert len(await _listing(session)) == 8

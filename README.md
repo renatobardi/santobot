@@ -83,12 +83,14 @@ por teste automático.
 **Abas.** Cada agente tem até 8 abas só dele (`santo_browser_tabs`, `_tab_open`, `_tab_select`,
 `_tab_close`); as outras ferramentas agem na selecionada, e cada aba tem as mesmas proteções. Um
 pop-up para endereço aprovado vira aba: a janela do site não carrega nada, o endereço é reaberto
-(sem `window.opener`, sem `Referer` e sem cookies `SameSite=Strict`; login por pop-up não funciona). Isso exige um gesto (seu ou de
-um clique ou tecla do agente) num documento aprovado: o bloqueador de pop-ups do Chrome fica
-ligado. Para outro endereço, ou sem gesto, é barrado e auditado, sem pedir aprovação (sem gesto e
-vindo de quadro de outro processo, nem chega a existir e não é registrado); com senha preenchida em alguma aba, nenhuma aba nova abre e nada
-passa na frente dela; pop-up sem endereço ou que envia formulário é fechado. Senha
-preenchida lacra só a própria aba.
+(sem `window.opener`, sem `Referer` e sem cookies `SameSite=Strict`; login por pop-up não
+funciona). Isso exige um gesto (seu ou de um clique ou tecla do agente) num documento aprovado: o
+bloqueador de pop-ups do Chrome fica ligado. Para outro endereço, ou sem gesto, é barrado e
+auditado, sem pedir aprovação (sem gesto e vindo de quadro de outro processo, nem chega a existir e
+não é registrado); pop-up sem endereço ou que envia formulário é fechado. Abas nascem atrás das
+outras; só `_tab_select` e `_tab_open` trazem uma para a frente, e não quando pode haver senha
+preenchida em outra. A janela que o próprio site abre com um gesto aparece por um instante antes de
+ser fechada. Senha preenchida lacra só a própria aba.
 
 **Senhas no navegador.** O agente nunca digita em campo de senha. Enquanto um campo de senha de um
 site aprovado está preenchido, a página fica lacrada: nenhuma ferramenta do navegador devolve nada

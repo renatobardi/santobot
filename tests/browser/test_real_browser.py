@@ -2292,6 +2292,20 @@ async def _until_closed(session: BrowserSession, count: int) -> None:
             await asyncio.sleep(0.05)
 
 
+async def test_no_tab_is_made_in_front(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/popups"))
+    assert session._browser is not None
+
+    async def in_front() -> None:
+        raise AssertionError("Playwright makes its pages in front")
+
+    session._browser.context.new_page = in_front
+    page = await session.click("#approved")
+    assert page.notes == (f"a page opened a new tab t2: {site.ok('/popup')}",)
+    assert (await session.tab_open(site.ok("/form"))).title == "Form"
+    assert site.sent["/popup?q=1"] == "lax=1"  # guarded and cross-site all the same
+
+
 async def test_two_tabs_each_keep_their_state(site: Site, session: BrowserSession) -> None:
     await session.goto(site.ok("/"))
     await session.type("#q", "kept here")
@@ -2450,8 +2464,6 @@ async def test_a_sealed_tab_beside_a_usable_one(site: Site, session: BrowserSess
     await session.tab_select("t1")
     await _person_types(session)
     await session.tab_select("t2")
-    with pytest.raises(BrowserError, match="a password is filled in on a tab"):
-        await session.tab_open(site.ok("/form"))
     assert await _listing(session) == [
         f"t1: (a password is filled in) {site.ok('/sealed')}",
         f't2 (selected): "Form" {site.ok("/form")}',

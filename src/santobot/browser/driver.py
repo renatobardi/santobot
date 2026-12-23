@@ -55,10 +55,7 @@ _POPUP_S = 5.0  # for popups to load before the first answer after they were ope
 _AWAY_POPUP = "a popup to a site that was not approved was blocked"
 _UNCLICKED_POPUP = "a popup opened without a click from a page of an approved site was blocked"
 _RECENT = 32  # popups remembered between what says they were opened and their window
-_SIGNING_IN = (
-    "a password is filled in on a tab: no new tab is opened until the person finishes signing in "
-    "(santo_browser_open still works in the selected one)"
-)
+_NOT_MADE = "a new tab could not be opened"
 _NO_TAB = "no tab is open: use santo_browser_open first"
 _UNKNOWN_TAB = "no tab with that id: see santo_browser_tabs"
 TABS_FULL = f"there are already {_MAX_TABS} tabs: close one with santo_browser_tab_close first"
@@ -291,6 +288,7 @@ class BrowserSession:
     load_ms = _LOAD_TIMEOUT_MS
     tab_s = _TAB_S
     popup_s = _POPUP_S
+    front_s = 0.5  # for every tab to say whether it holds a password, before another is raised
 
     def __init__(
         self,
@@ -315,6 +313,8 @@ class BrowserSession:
         self._tabs: dict[str, Tab] = {}
         self._selected: Tab | None = None
         self._creating = asyncio.Lock()  # a page of our own is no popup while it is being guarded
+        self._born: dict[str, asyncio.Future[Any]] = {}  # target id -> the page made for it
+        self._front_tab: Tab | None = None  # the one last shown; the person may change it
         self._popups: set[asyncio.Task[None]] = set()  # popups being opened again
         self._reserved = 0  # places held for tabs that are being made
         self._awaited: set[asyncio.Task[None]] = set()  # popups an answer already waited for
@@ -372,11 +372,10 @@ class BrowserSession:
             else:
                 self._reserved += 1  # before anything is awaited: a popup may come meanwhile
                 try:
-                    if await self._signing_in():
-                        raise BrowserError(_SIGNING_IN)
                     self._selected = await self._new_tab()
                 finally:
                     self._reserved -= 1
+                await self._front()
             assert self._selected is not None
             self._tell(f"now on tab {self._selected.id}")
             return await self._run(
@@ -409,7 +408,6 @@ class BrowserSession:
             if closing is self._selected:
                 settled = [t for t in self._tabs.values() if t.id not in self._unsettled]
                 self._selected = spare or settled[-1]  # never one that may yet go
-                await self._front()
             return await self._listing()
 
         return await self._exclusive(action)
@@ -898,6 +896,7 @@ class BrowserSession:
             await self._guard_context(context)
             tab = await self._guard_page(context, page)
             self._selected = self._tabs[tab.id] = tab  # only a guarded one is used
+            self._front_tab = tab
         except browser.error as error:
             await self._shutdown()
             raise BrowserError(_reason(error)) from error
@@ -954,10 +953,18 @@ class BrowserSession:
         return next((tab for tab in self._tabs.values() if tab.page is page), None)
 
     async def _new_tab(self) -> Tab:
-        """A tab of our own, guarded before it asks for anything."""
+        """A tab of our own, made behind the others and guarded before it asks for anything.
+
+        Never ``new_page``: it shows the page at once, and takes the keys being typed in another.
+        """
+        assert self._browser is not None
+        errors = self._browser.error
         async with self._creating:
             context = self._browser_context()
-            page = await context.new_page()
+            try:
+                page = await self._made_in_background(self._live()[0].cdp)
+            except (errors, TimeoutError) as error:
+                raise BrowserError(_NOT_MADE) from error
             try:
                 tab = await self._guard_page(context, page)
             except BaseException:  # cancelled or failed: not one to keep
@@ -965,6 +972,17 @@ class BrowserSession:
                 raise
             self._tabs[tab.id] = tab
             return tab
+
+    async def _made_in_background(self, cdp: Any) -> Any:
+        blank = {"url": "about:blank", "background": True}
+        made = await _bounded(cdp.send("Target.createTarget", blank))
+        return await _bounded(self._page_of(made["targetId"]))
+
+    def _page_of(self, target: str) -> asyncio.Future[Any]:
+        """The page of a target, once the context has it."""
+        if target not in self._born:
+            self._born[target] = asyncio.get_running_loop().create_future()
+        return self._born[target]
 
     async def _discard(self, tab: Tab) -> None:
         self._tabs.pop(tab.id, None)
@@ -977,29 +995,35 @@ class BrowserSession:
             await asyncio.wait_for(page.close(), _STOP_S)
 
     async def _front(self) -> None:
-        """Show the selected tab, unless that takes another from someone signing in there: the
-        keys they are typing would go to this one.
+        """Show the selected tab, as only ``tab_select`` and ``tab_open`` ask to: nothing else
+        comes to the front. Not over a tab where someone may be typing a password, whose keys
+        would go to this one.
         """
         assert self._browser is not None
-        if self._page is None or await self._signing_in(but=self._selected):
+        target = self._selected
+        if target is None:
+            return
+        others = [tab for tab in self._live() if tab is not target]
+        if any(await asyncio.gather(*(self._may_hold_password(tab) for tab in others))):
+            return
+        # The one in front again, last: nothing slow comes between its answer and the raise.
+        if self._front_tab in others and await self._may_hold_password(self._front_tab):
             return
         with contextlib.suppress(self._browser.error, TimeoutError):
-            await asyncio.wait_for(self._page.bring_to_front(), self.tab_s)
+            await asyncio.wait_for(target.page.bring_to_front(), self.tab_s)
+            self._front_tab = target
 
-    async def _signing_in(self, but: Tab | None = None) -> bool:
-        """Whether a password is filled in on a tab, ``but`` left out."""
-        others = (tab for tab in self._live() if tab is not but)
-        return any(await asyncio.gather(*(self._holds_password(tab) for tab in others)))
-
-    async def _holds_password(self, tab: Tab) -> bool:
-        """For a tab that cannot be looked through: whether it ever had a password field."""
+    async def _may_hold_password(self, tab: Tab) -> bool:
+        """Whether a password is filled in on ``tab``, or may be: one that does not answer in
+        time may. One that cannot be looked through does if it ever had a password field.
+        """
         assert self._browser is not None
         survey = tab.refs.survey(self._browser_context(), tab.page, tab.cdp)
         task = asyncio.ensure_future(survey)
-        done, _ = await asyncio.wait({task}, timeout=self.tab_s)
+        done, _ = await asyncio.wait({task}, timeout=self.front_s)
         if not done:
             _give_up(task)
-            return tab.refs.saw_password
+            return True
         try:
             return task.result()
         except (self._browser.error, RefError, TimeoutError):
@@ -1055,16 +1079,19 @@ class BrowserSession:
             self._notes.append(note)
 
     async def _window_arrived(self, context: Any, other: Any) -> None:
-        """A page came up that may not be ours: a popup's is read and closed, then decided on."""
+        """A page came up: one of our tabs being made, or a popup's, read, closed and decided on."""
         assert self._browser is not None
         errors = self._browser.error
-        async with self._creating:  # one of our own is a tab once this is free
-            pass
-        if self._tab_of(other) is not None:
-            return
         info: dict[str, str] = {}
         with contextlib.suppress(errors, TimeoutError):
             info = await asyncio.wait_for(self._target_of(context, other), self.tab_s)
+        ours = "" if info.get("openerId") else info.get("targetId", "")
+        if ours and not self._page_of(ours).done():
+            self._page_of(ours).set_result(other)
+        async with self._creating:  # one of our own is a tab once this is free
+            self._born.pop(ours, None)
+        if self._tab_of(other) is not None:
+            return
         await self._close_page(other)
         if info.get("openerId") and info.get("url"):
             await self._popup(info["url"], info.get("openerFrameId", ""))
@@ -1124,17 +1151,13 @@ class BrowserSession:
         errors = self._browser.error
         try:
             try:
-                if await self._signing_in():  # a new tab would take the keys being typed
-                    self._tell("a popup was closed: a password is filled in on a tab")
-                    return
                 tab = await self._new_tab()
                 self._unsettled.add(tab.id)
             finally:
                 self._reserved -= 1
-        except (errors, TimeoutError):
+        except (errors, BrowserError, TimeoutError):
             return  # the browser is going away
         try:
-            await self._front()  # the new one came before the selected tab
             await self._load_popup(tab, url)
         finally:
             self._unsettled.discard(tab.id)
@@ -1265,6 +1288,8 @@ class BrowserSession:
         self._notes.clear()
         self._reserved = self._reopened = 0
         self._forms.clear()
+        self._born.clear()
+        self._front_tab = None
         self._awaited.clear()
         self._unsettled.clear()
         if browser is None:
