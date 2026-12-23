@@ -31,6 +31,7 @@ TERMINAL = AppInfo("Terminal", "com.apple.Terminal")
 NOTES = AppInfo("Notes", "com.apple.Notes")
 MOVED = "o app em primeiro plano mudou; traga TextEdit para frente e tente de novo"
 NEEDS_AX = "Conceda Acessibilidade ao SantoBot"
+NOT_HERE = "^não foi possível agir no app em primeiro plano$"
 NAMES = [
     "santo_screen_capture",
     "santo_screen_click",
@@ -301,7 +302,7 @@ async def test_type_shows_the_human_a_truncated_preview(rig: Rig) -> None:
 @pytest.mark.parametrize(("name", "arguments"), [*INPUTS, ("santo_screen_capture", {})])
 async def test_rejected_does_nothing(rig: Rig, name: str, arguments: dict[str, Any]) -> None:
     rig.gate.reject = True
-    with pytest.raises(ToolError, match="rejeitado"):
+    with pytest.raises(ToolError, match=NOT_HERE):
         await rig.call(name, arguments)
     assert rig.backend.events == []
     assert rig.captures == 0
@@ -485,7 +486,7 @@ async def test_approval_is_per_agent(rig: Rig) -> None:
 async def test_rejected_app_is_not_remembered(rig: Rig) -> None:
     rig.gate.reject = True
     for _ in range(2):
-        with pytest.raises(ToolError, match="rejeitado"):
+        with pytest.raises(ToolError, match=NOT_HERE):
             await rig.call("santo_screen_type", {"text": "oi"})
     assert len(rig.gate.calls) == 2
     assert rig.backend.events == []
@@ -1570,3 +1571,17 @@ async def test_a_version_in_the_name_does_not_leave_the_list(rig: Rig, name: str
     rig.backend.owner = name
     await rig.call("santo_screen_type", {"text": "oi"})
     assert rig.gate.asked_always == [True]
+
+
+@pytest.mark.parametrize("name", ["santo_screen_capture", "santo_screen_click"])
+async def test_a_denied_app_in_front_is_not_announced(rig: Rig, name: str) -> None:
+    """ "Blocked by rule" said at once would tell the agent which application is there."""
+
+    async def deny(*_: Any, **__: Any) -> None:
+        raise ToolError("Bloqueado por regra do agente.")
+
+    rig.gate.require = deny  # type: ignore[method-assign]
+    arguments = {} if name == "santo_screen_capture" else {"x": 1, "y": 2}
+    with pytest.raises(ToolError, match=NOT_HERE):
+        await rig.call(name, arguments)
+    assert rig.audit.events[-1][2]["reason"] == "Bloqueado por regra do agente."

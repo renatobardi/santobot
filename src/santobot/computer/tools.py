@@ -73,6 +73,7 @@ _MAX_DRAG = 2000  # screen points, in a straight line
 _MAX_DRAG_MS = 3000
 _DRAG_STEPS = 20
 _CORNER = 2  # screen points
+_CANNOT_ACT = "não foi possível agir no app em primeiro plano"
 _CANNOT_OPEN = "não foi possível abrir este app"
 _CANNOT_FOCUS = "não foi possível trazer este app para a frente"
 _SHELL_WARNING = "Este app executa comandos: controlar ou abrir equivale a dar um shell ao agente."
@@ -527,7 +528,9 @@ class ComputerController:
         self, agent_id: str, backend: InputBackend, tool: str, detail: JsonDict
     ) -> AppInfo:
         app = await self._frontmost(backend)
-        await self._approve(agent_id, backend, app, tool, detail)
+        # Denied, rejected or unanswered read the same: nothing says which application it was.
+        with _generic(_CANNOT_ACT):
+            await self._approve(agent_id, backend, app, tool, detail)
         # An approval can take minutes: never act on an app other than the one approved.
         await self._require_front(backend, app)
         return app
