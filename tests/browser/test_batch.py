@@ -792,3 +792,8 @@ async def test_the_size_limit_holds_whatever_is_in_the_answer(
     assert len(text) <= 60_000
     assert text.startswith("All 1 steps ran.") and "step 1 santo_browser_open: ok" in text
     assert text.endswith("…[cut: the answer is at its size limit]")
+
+
+async def test_the_description_has_no_word_left_over(app: App) -> None:
+    (tool,) = [t for t in app.core.tools.list() if t.name == BATCH]
+    assert "refused. refused." not in tool.description

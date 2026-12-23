@@ -108,17 +108,26 @@ selecionada; no máximo 2 imagens vão anexadas.
 
 **Diálogos do site.** `alert`, `confirm`, `prompt` e "sair da página?" não travam nem são
 respondidos sozinhos: a ação que abriu um volta com o tipo e o texto, e o agente responde com
-`santo_browser_dialog`. Enquanto está aberto, nada mais age naquela aba (as outras seguem). Sem
+`santo_browser_dialog`, citando o id dele (resposta atrasada não cai no diálogo seguinte). Enquanto está aberto, nada mais age naquela aba (as outras seguem). Sem
 resposta em 30 s é recusado; depois de 5 seguidos em um minuto, os próximos também. O de quadro de
 site não aprovado é recusado sem ser lido. "Sair da página?" é aceito quando o próprio agente manda
-navegar, recarregar, voltar ou fechar a aba. Numa página com campo de senha o texto não é mostrado e
-`confirm`/`prompt` só podem ser recusados, mesmo com o campo vazio.
+navegar, recarregar, voltar ou fechar a aba. Se há senha preenchida, ou pode ter sido preenchida desde a última
+olhada na página (algo foi digitado, ou o diálogo abriu sem o agente agindo numa página com campo de
+senha), o texto não é mostrado e `confirm`/`prompt` só podem ser recusados. Formulário de login vazio
+não bloqueia.
 
 **Downloads.** Vão para `downloads/` na pasta de trabalho do agente, com nome saneado, sem
-sobrescrever e sem permissão de execução; o SantoBot nunca abre, executa nem descompacta. Só de
+sobrescrever e sem permissão de execução. Site aprovado salva sem perguntar, mesmo nos modos que
+pedem aprovação para escrever (é a exceção documentada): um deny de `Write` recusa, e uma regra ask
+de `Write`, sua ou da organização, pergunta antes de o arquivo entrar na pasta (se o pedido
+terminar sem resposta, ele é descartado). Além disso, o SantoBot nunca abre, executa nem descompacta. Só
+documentos, imagens, áudio, vídeo, compactados, `csv`, `json`, `txt` e afins mantêm o nome; o resto
+(sem extensão inclusive) e nomes que ferramentas carregam sozinhas (`package.json`,
+`requirements.txt`, `CLAUDE.md`…) ganham `.download` no fim. Só de
 página aprovada e de endereço (redirecionamentos incluídos) em site aprovado; `blob:` e `data:` só
 de página aprovada. Um por vez, 100 MB por arquivo e 500 MB na pasta; cada um é auditado com
-endereço, tamanho e SHA-256 (`santo_browser_downloads` lista os últimos). Vale também para o que
+endereço, tamanho e SHA-256 (`santo_browser_downloads` lista os últimos). O que ficar 60 s sem avançar é cancelado, e o agente
+cancela o seu com `santo_browser_download_cancel`. Vale também para o que
 você baixar na janela do agente sem assumir o navegador. No macOS e no Windows o arquivo é marcado como vindo da internet;
 no Linux, não.
 
@@ -128,17 +137,22 @@ nunca dados do SantoBot. Enviar é saída de dados: pede sua aprovação em todo
 (perigoso)", mesmo com o site liberado, sem "Aprovar sempre"; o pedido mostra caminho, tamanho e
 site. Se o arquivo ou a página mudar enquanto você decide, nada é enviado. Depois de entregue, os
 scripts da página podem lê-lo e mandá-lo para onde quiserem, não só para aquele site. O seletor de
-arquivos nativo não abre enquanto o agente age; aberto depois, é seu.
+arquivos nativo não abre na janela enquanto ela é do agente (o que nenhuma ação dele pediu é
+cancelado); quando você assume o navegador, abre como em qualquer outro. As interfaces retiradas
+abaixo continuam fora também para você.
 
 Pedidos de localização, câmera, microfone, notificações, área de transferência e afins são sempre
-recusados.
+recusados. WebUSB, WebHID, Web Serial, Web Bluetooth e os seletores de arquivo/pasta do File System
+Access são retirados das páginas, e o acesso a armazenamento de terceiros é negado. No Chrome com
+janela, a flag usada para isso pode exibir um aviso de "flag não suportada".
 
 **Assumir o navegador.** A janela do agente é visível, a menos que você a esconda na página dele
 (mudar fecha o navegador; o perfil, com os logins que ele guarda, é o mesmo). Para um login, um
 segundo fator ou um CAPTCHA, use **Assumir o navegador** e depois **Devolver ao agente**; o agente
 também pode pedir (`santo_browser_request_takeover`, com o motivo nas palavras dele; aparece em
 Aprovações e nunca é aceito em lote). Um navegador escondido reabre com janela e recarrega as
-páginas. Enquanto está com você:
+páginas (um download do agente em andamento, ou esperando a sua resposta, se perde aí; nos outros
+casos ele segue como do agente). Enquanto está com você:
 
 - as ferramentas de navegador daquele agente esperam, até 10 minutos (um lote pausa no próximo
   passo), e as de tela são recusadas. Outro agente com controle de tela ainda poderia ver a janela;

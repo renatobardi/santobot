@@ -10,7 +10,7 @@ import asyncio
 import contextlib
 import json
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,6 +38,7 @@ def quoted(message: str) -> str:
 
 @dataclass
 class _Open:
+    id: str  # an answer names it, so that a late one does not reach the next
     kind: str
     message: str
     withheld: bool  # the page may hold a password, which the message could repeat
@@ -53,12 +54,14 @@ class Dialogs:
         cdp: Any,
         error: type[Exception],
         *,
+        numbers: Iterator[int],  # of the whole session
         answer_s: float,
         in_scope: Callable[[str], bool],
         may_hold_password: Callable[[], bool],
         tell: Callable[[str, str], None],
     ) -> None:
         self.tab = tab
+        self._numbers = numbers
         self._cdp = cdp
         self._error = error
         self._answer_s = answer_s
@@ -70,40 +73,43 @@ class Dialogs:
         self._expiring: set[asyncio.Task[None]] = set()
         self.held = asyncio.Event()  # set while one waits for the agent
         self._lent = False  # the person has the browser: theirs to see and answer
-        # The one left open meanwhile, and whether its text is withheld.
-        self._left: tuple[dict[str, Any], bool] | None = None
+        self._left: dict[str, Any] | None = None  # the one left open meanwhile
         self.departing = False  # a tool is taking the tab to another document, or closing it
 
     @property
     def open(self) -> bool:
         return self._current is not None
 
+    @property
+    def id(self) -> str:
+        return "" if self._current is None else self._current.id
+
     def lend(self) -> None:
         """Nothing is answered or timed out until ``reclaim``: not the one open now either."""
         self._lent = True
         if self._current is not None:
             event = {"type": self._current.kind, "message": self._current.message, "url": ""}
-            self._left = event, self._current.withheld
+            self._left = event
             self._drop()
 
-    def reclaim(self) -> tuple[dict[str, Any], bool] | None:
+    def reclaim(self) -> dict[str, Any] | None:
         """Watch again; the dialog still open, if one is, to be given to ``found``."""
         self._lent, left, self._left = False, self._left, None
         return left
 
-    async def found(self, left: tuple[dict[str, Any], bool]) -> None:
+    async def found(self, event: dict[str, Any]) -> None:
         """One open when the agent got the page back: held, as one it came upon."""
-        event, withheld = left
         kind = str(event["type"])
         url = str(event["url"])
         if url and not self._in_scope(url):
             await self._send(False)
         else:
-            self._hold(kind, str(event.get("message", "")), withheld=withheld)
+            # Withheld: what the person typed meanwhile may be in it.
+            self._hold(kind, str(event.get("message", "")), withheld=True)
 
     async def opened(self, event: dict[str, Any]) -> None:
         if self._lent:  # theirs: not even its text is kept for the agent's sake to see
-            self._left = event, True
+            self._left = event
             return
         kind = str(event["type"])
         if kind == "beforeunload" and self.departing:  # leaving is what the agent asked for
@@ -134,29 +140,31 @@ class Dialogs:
         assert current is not None
         kind = "leave page? (beforeunload)" if current.kind == "beforeunload" else current.kind
         article = "an" if current.kind == "alert" else "a"
-        said = f"tab {self.tab} opened {article} {kind} dialog"
+        said = f"tab {self.tab} opened {article} {kind} dialog {current.id}"
         if current.withheld:
             return (
-                f"{said}; its text is withheld, as the page has a password field: it can only be "
-                "dismissed (accept=false)"
+                f"{said}; its text is withheld, as a password may be filled in on the page: it "
+                "can only be dismissed (accept=false)"
             )
         if current.kind == "beforeunload":
             return f"{said}; accepting it leaves the page"
         return f"{said}: {quoted(current.message)}"
 
-    def refusal(self, accept: bool, text: str | None) -> str:
+    def refusal(self, dialog: str, accept: bool, text: str | None) -> str:
         """Why the open dialog cannot be given this answer, or nothing."""
         current = self._current
         assert current is not None
+        if dialog != current.id:  # what was given is not quoted back
+            return f"that dialog is gone; the one open now: {self.describe()}"
         if accept and current.withheld and current.kind in _ASKS:
             return f"it can only be dismissed: {self.describe()}"
         if text is not None and not (accept and current.kind == "prompt"):
             return "'text' only answers a prompt that is accepted"
         return ""
 
-    def take(self, accept: bool, text: str | None) -> Callable[[], Awaitable[None]]:
+    def take(self, dialog: str, accept: bool, text: str | None) -> Callable[[], Awaitable[None]]:
         """The sending of this answer to the open dialog, which is no longer held from here on."""
-        if why := self.refusal(accept, text):
+        if why := self.refusal(dialog, accept, text):
             raise DialogError(why)
         self.closed()
 
@@ -171,7 +179,7 @@ class Dialogs:
         loop = asyncio.get_running_loop()
         withheld = kind != "beforeunload" and (withheld or self._may_hold_password())
         timer = loop.call_later(self._answer_s, self._expire)
-        self._current = _Open(kind, message, withheld, timer)
+        self._current = _Open(f"d{next(self._numbers)}", kind, message, withheld, timer)
         self.held.set()
         answer = (
             f"; answer with santo_browser_dialog, or it is dismissed in {self._answer_s:g} s. "

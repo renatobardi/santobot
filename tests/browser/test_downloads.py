@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from santobot.browser.downloads import mark_from_internet, safe_name, save_into
+from santobot.browser.downloads import (
+    Downloads,
+    _Record,
+    _Running,
+    _Watched,
+    inert_name,
+    mark_from_internet,
+    safe_name,
+    save_into,
+)
 
 
 @pytest.mark.parametrize(
@@ -104,3 +115,166 @@ def test_a_secret_in_a_name_is_redacted_before_the_name_is_cut() -> None:
     name = safe_name("x" * 180 + " " + secret + ".txt")
     assert "ghp_" not in name and name.endswith(".txt")
     assert safe_name("notes.txt") == "notes.txt"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "report.pdf",
+        "photo.JPEG",
+        "song.mp3",
+        "clip.mp4",
+        "backup.tar.gz",
+        "data.csv",
+        "data.json",
+        "notes.txt",
+        "sheet.xlsx",
+        "readme.md",
+    ],
+)
+def test_a_passive_file_keeps_its_name(name: str) -> None:
+    assert inert_name(name) == name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "conftest.py",
+        "run.sh",
+        "setup.exe",
+        "page.html",
+        "Makefile",
+        "download",
+        "macro.xlsm",
+        "ci.yml",
+        "package.json",
+        "Package.JSON",
+        "tsconfig.json",
+        "tsconfig.build.json",
+        "composer.json",
+        "CMakeLists.txt",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "test_docs.txt",  # pytest runs the examples of test*.txt
+        "CLAUDE.md",
+        "AGENTS.md",
+        "\uff50ackage.json",  # a full-width letter
+        "package.j\u017fon",  # a long s, which folds to "s"
+    ],
+)
+def test_anything_else_is_made_inert(name: str) -> None:
+    assert inert_name(name) == f"{name}.download"
+
+
+def test_an_inert_name_still_fits() -> None:
+    name = inert_name(safe_name("x" * 500 + ".py"))
+    assert name.endswith(".py.download") and len(name.encode()) <= 200
+
+
+class _Swapping:
+    """A source that, while it is being copied, has the folder swapped for a link."""
+
+    def __init__(self, workspace: Path, outside: Path, fail: bool) -> None:
+        self.workspace, self.outside, self.fail = workspace, outside, fail
+        self.left = [b"hello"]
+
+    def open(self, mode: str) -> _Swapping:
+        return self
+
+    def __enter__(self) -> _Swapping:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+    def read(self, size: int) -> bytes:
+        folder = self.workspace / "downloads"
+        if not folder.is_symlink():
+            folder.rename(self.workspace / "moved")
+            folder.symlink_to(self.outside)
+        if self.fail:
+            raise OSError(28, "no space left")
+        return self.left.pop() if self.left else b""
+
+
+def _quarantined(path: Path) -> bool:
+    command = ["xattr", "-p", "com.apple.quarantine", str(path)]
+    return subprocess.run(command, capture_output=True).returncode == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links need a privilege there")
+@pytest.mark.parametrize("fail", [True, False], ids=["removing", "marking"])
+def test_a_folder_swapped_while_saving_leads_nowhere_else(tmp_path: Path, fail: bool) -> None:
+    workspace, outside = tmp_path / "work", tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    (outside / "a.txt").write_bytes(b"theirs")
+    source = _Swapping(workspace, outside, fail)
+    if fail:
+        with pytest.raises(OSError, match="no space"):
+            save_into(workspace, "a.txt", source)  # type: ignore[arg-type]
+        assert not (workspace / "moved" / "a.txt").exists()
+    else:
+        assert save_into(workspace, "a.txt", source).marked == (sys.platform == "darwin")  # type: ignore[arg-type]
+    assert (outside / "a.txt").read_bytes() == b"theirs"
+    if sys.platform == "darwin":
+        assert not _quarantined(outside / "a.txt")
+        assert fail or _quarantined(workspace / "moved" / "a.txt")
+
+
+async def _refused(downloads: Downloads, told: list[tuple[str, str]], name: str) -> None:
+    class Cdp:
+        async def send(self, method: str, params: object = None) -> None:
+            pass
+
+    async def source(frame: str) -> bool:
+        return False
+
+    watched = _Watched(
+        Cdp(),
+        RuntimeError,
+        source,
+        lambda url: False,
+        lambda url: False,
+        lambda what, bare: told.append((what, bare)),
+    )
+    running = _Running()
+    running.gone.set()
+    await downloads._refuse(watched, "g", "https://x.example/f", _Record(name), running, "no")
+
+
+def _downloads(tmp_path: Path, audit: list[dict[str, object]]) -> Downloads:
+    return Downloads(
+        tmp_path / "partial",
+        workspace=lambda: tmp_path,
+        record=lambda kind, payload: audit.append(payload),
+        denied=lambda path: False,
+    )
+
+
+async def test_a_flood_of_refusals_is_counted_rather_than_audited_one_by_one(
+    tmp_path: Path,
+) -> None:
+    audit: list[dict[str, object]] = []
+    downloads = _downloads(tmp_path, audit)
+    for _ in range(50):
+        await _refused(downloads, [], "a.txt")
+    await downloads.closed()
+    assert len(audit) == 11 and audit[-1] == {"more_refused": 40}
+
+
+async def test_the_count_is_audited_once_the_minute_is_over(tmp_path: Path) -> None:
+    audit: list[dict[str, object]] = []
+    downloads = _downloads(tmp_path, audit)
+    downloads.window_s = 0.05
+    for _ in range(12):
+        await _refused(downloads, [], "a.txt")
+    await asyncio.sleep(0.2)
+    assert audit[-1] == {"more_refused": 2}
+
+
+async def test_what_a_sealed_page_is_told_of_a_refusal_has_no_name(tmp_path: Path) -> None:
+    told: list[tuple[str, str]] = []
+    await _refused(_downloads(tmp_path, []), told, "hunter2.txt")
+    ((what, bare),) = told
+    assert "hunter2" in what and "hunter2" not in bare

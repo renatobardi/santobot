@@ -395,7 +395,10 @@ class References:
         self._main: Any = None  # the session of the top page's process
         # (loader, backend node) of every password field seen; a new document has a new loader.
         self._secrets: set[tuple[str, int]] = set()
-        self.has_password_field = False  # whether the last look through the page found one
+        # What the last look through the page found, and whether anything was typed since.
+        self.has_password_field = False
+        self.password_filled = False
+        self.typed = False
         # (loader, "id" or "name", value) of those: a field put in the place of one is one.
         self._names: set[tuple[str, str, str]] = set()
         self._doubtful = False  # a press may have landed elsewhere since the last snapshot
@@ -416,6 +419,12 @@ class References:
         url = frame["url"]
         web = url.startswith(("http:", "https:"))
         return self._allowed(frame["securityOrigin"]) and (not web or self._allowed(url))
+
+    def may_hold_password(self, acting: bool) -> bool:
+        """Whether a password may be filled in by now: it was, at the last look, or one may
+        have been filled since, by the tools or by the person while no tool was acting.
+        """
+        return self.password_filled or (self.has_password_field and (self.typed or not acting))
 
     async def document_in_scope(self, cdp: Any, frame: str) -> bool:
         """Whether ``frame``, of the session's process, holds a document in scope."""
@@ -652,7 +661,7 @@ class References:
             try:
                 return await self._look_through(context, page, cdp)
             except RefError:  # too large to be looked through: it may hold one
-                self.has_password_field = True
+                self.has_password_field = self.password_filled = True
                 raise
 
     async def _look_through(self, context: Any, page: Any, cdp: Any) -> bool:
@@ -694,7 +703,8 @@ class References:
                     if self._note(loader, node):
                         found = True
                         filled = filled or await self._is_filled(session, frame, loader, node)
-            self.has_password_field = found
+            self.has_password_field, self.password_filled = found, filled
+            self.typed = False
             return filled
         finally:
             await _detach(sessions)
@@ -812,6 +822,7 @@ class References:
             await self._call(target, element, _HEAR_KEYS)
             if not await self._call(target, element, _FOCUSED):
                 raise RefError("the focus moved: try again")
+            self.typed = True
             await send()
             count = len(key.split("+"))  # the modifiers are keys too
             await self._require_heard(
@@ -1064,8 +1075,14 @@ class References:
             url = info["securityOrigin"]
         return FileInput(target, url, kind == "many")
 
-    async def set_files(self, wanted: FileInput, paths: list[str]) -> None:
-        """Give ``paths`` to the input, if it is still the one of the same document."""
+    async def set_files(
+        self, wanted: FileInput, paths: list[str], sending: Callable[[], None]
+    ) -> None:
+        """Give ``paths`` to the input, if it is still the one of the same document.
+
+        ``sending`` is called right before: from then on the page may have the files, as its
+        scripts run before Chrome answers.
+        """
         target = wanted.target
         try:
             found = (await frames_of(target.cdp)).get(target.frame)
@@ -1078,12 +1095,13 @@ class References:
                 raise RefError(_CHANGED_INPUT)
             if (await self._file_input(target, element)).url != wanted.url:
                 raise RefError(_CHANGED_INPUT)
-            given = {"files": paths, "backendNodeId": target.node}
-            await target.cdp.send("DOM.setFileInputFiles", given)
         except RefError:
             raise
         except Exception as error:  # the node or its frame no longer exists
             raise RefError(_CHANGED_INPUT) from error
+        sending()
+        given = {"files": paths, "backendNodeId": target.node}
+        await target.cdp.send("DOM.setFileInputFiles", given)
 
     async def type(self, ref: str, text: str) -> None:
         """Replace the content of a text field or editable element."""
@@ -1091,6 +1109,7 @@ class References:
         await self._write(target, element, text, ref)
 
     async def _write(self, target: _Target, element: str, text: str, name: str) -> None:
+        self.typed = True
         secret = (target.loader, target.node)
         if secret in self._secrets:
             raise RefError(TYPED_BY_PERSON)

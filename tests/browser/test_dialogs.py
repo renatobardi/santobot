@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from typing import Any
 
 import pytest
@@ -30,6 +31,7 @@ class Tab:
             "t1",
             self.cdp,
             RuntimeError,
+            numbers=itertools.count(1),
             answer_s=answer_s,
             in_scope=lambda url: url == OK,
             may_hold_password=lambda: password,
@@ -49,7 +51,7 @@ async def test_a_held_dialog_is_answered_once() -> None:
     tab = Tab()
     await tab.open()
     assert tab.dialogs.open and tab.dialogs.held.is_set() and not tab.cdp.sent
-    await tab.dialogs.take(True, None)()
+    await tab.dialogs.take(tab.dialogs.id, True, None)()
     assert tab.cdp.sent == [{"accept": True}]
     assert not tab.dialogs.open and not tab.dialogs.held.is_set()
 
@@ -66,7 +68,7 @@ async def test_text_only_answers_an_accepted_prompt(accept: bool, kind: str) -> 
     tab = Tab()
     await tab.open(kind)
     with pytest.raises(DialogError, match="only answers a prompt"):
-        tab.dialogs.take(accept, "words")
+        tab.dialogs.take(tab.dialogs.id, accept, "words")
     assert tab.dialogs.open
 
 
@@ -89,7 +91,7 @@ async def test_only_a_few_in_a_row_are_held() -> None:
     tab = Tab()
     for _ in range(5):
         await tab.open()
-        await tab.dialogs.take(False, None)()
+        await tab.dialogs.take(tab.dialogs.id, False, None)()
     await tab.open()
     assert not tab.dialogs.open and "dialog after dialog" in tab.told[-1][0]
 
@@ -110,8 +112,8 @@ async def test_a_page_with_a_password_field_gives_no_text_and_takes_no_yes(kind:
     await tab.open(kind, "hunter2")
     assert "hunter2" not in str(tab.told) + tab.dialogs.describe()
     with pytest.raises(DialogError, match="only be dismissed"):
-        tab.dialogs.take(True, None)
-    await tab.dialogs.take(False, None)()
+        tab.dialogs.take(tab.dialogs.id, True, None)
+    await tab.dialogs.take(tab.dialogs.id, False, None)()
     assert tab.cdp.sent == [{"accept": False}]
 
 
@@ -131,4 +133,16 @@ async def test_a_page_too_large_to_look_through_may_hold_a_password(
     monkeypatch.setattr(refs, "_look_through", too_large)
     with pytest.raises(RefError):
         await refs.survey(None, None, None)
-    assert refs.has_password_field
+    assert refs.may_hold_password(acting=True)
+
+
+async def test_an_answer_names_the_dialog_it_answers() -> None:
+    tab = Tab()
+    await tab.open()
+    old = tab.dialogs.id
+    tab.dialogs.closed()
+    await tab.open()
+    assert tab.dialogs.id != old
+    with pytest.raises(DialogError, match=f"that dialog is gone.*{tab.dialogs.id}"):
+        tab.dialogs.take(old, True, None)
+    assert tab.dialogs.open

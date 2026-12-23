@@ -313,3 +313,41 @@ async def test_the_panel_says_that_the_agent_waits_for_a_password(app: App, web:
         assert state(app).sealed
         await turn.ok("open", url=web.ok("/"))
         assert not state(app).sealed
+
+
+async def test_every_browser_tool_waits_while_the_person_has_it(app: App, web: site.Web) -> None:
+    ref = {"selector": "#go"}
+    arguments: dict[str, dict[str, Any]] = {
+        "open": {"url": web.ok("/")},
+        "tab_open": {"url": web.ok("/")},
+        "read": {},
+        "snapshot": {},
+        "click": ref,
+        "type": {**ref, "text": "x"},
+        "wait": {},
+        "scroll": {"direction": "down"},
+        "key": {"key": "Enter"},
+        "select": {**ref, "checked": True},
+        "fill": {"fields": [{**ref, "text": "x"}]},
+        "screenshot": {},
+        "downloads": {},
+        "download_cancel": {},
+        "upload": {"paths": ["note.txt"]},
+        "dialog": {"id": "d1", "accept": False},
+        "tabs": {},
+        "tab_select": {"id": "t1"},
+        "tab_close": {"id": "t1"},
+        "back": {},
+        "forward": {},
+        "reload": {},
+    }
+    names = {t.name.removeprefix("santo_browser_") for t in app.core.tools.list()}
+    browser = {name for name in names if not name.startswith("santo_")}
+    assert browser - {"batch", "request_takeover"} == set(arguments)
+    (app.core.agents.get(app.agent).workspace / "note.txt").write_text("x")
+    async with Turn(app) as turn:
+        await turn.ok("open", url=web.ok("/"))
+        await app.core.browser.take_over(app.agent)
+        app.core.browser.control(app.agent).limit_s = 0.05
+        for name, given in arguments.items():
+            assert "still has the browser" in await turn.refused(name, **given), name

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import ctypes
 import hashlib
 import os
@@ -33,13 +34,48 @@ _MAX_NAME = 200  # bytes: file systems take 255, and a number may be added
 _MAX_EXTENSION = 20
 _MAX_SHOWN = 500  # of an address
 _LISTED = 20
+_REFUSALS = 10  # audited one by one in a minute; a page can make any number of them
+_WINDOW_S = 60.0
 _MAX_REQUESTS = 500  # remembered to tell the way a download came
+_STALL_S = 60.0  # with nothing more arriving: it is cancelled, as only one runs at a time
 _CANCEL_S = 5.0  # for the browser to let go of a download it was told to cancel
 _CHUNK = 1024 * 1024
 _FOLDER = "downloads"
 # Device names of Windows, with or without an extension.
 _RESERVED = re.compile(r"(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9¹²³]) *(\..*)?", re.I)
+# What a downloaded file may keep being: opened by a program a person chooses, run by none.
+# Everything else is renamed, so that no tool loads or runs it for what it is called.
+_PASSIVE = frozenset(
+    (
+        *("pdf", "txt", "md", "csv", "tsv", "json", "log", "rtf", "epub", "ics", "vcf"),
+        *("doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp"),
+        *("png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif", "svg"),
+        *("mp3", "wav", "m4a", "ogg", "flac", "aac", "opus"),
+        *("mp4", "m4v", "mov", "mkv", "webm", "avi"),
+        *("zip", "gz", "tgz", "tar", "bz2", "xz", "7z", "rar"),
+    )
+)
+# Passive by their extension, and yet read by tools that act on what is in them.
+_LOADED = re.compile(
+    r"(package|package-lock|npm-shrinkwrap|composer|deno|turbo|nx|angular|project|vercel|now|"
+    r"firebase|app|bower|lerna|rush|biome|devcontainer|launch|tasks|settings|mcp|hooks|global|"
+    r"renovate|manifest)\.json"
+    r"|.*(config|rc)(\..*)?\.json"  # tsconfig.build.json, babel.config.json, eslintrc.json
+    r"|composer\.lock|cmakelists\.txt|cmake(user)?presets\.json"
+    r"|(requirements|constraints).*\.txt"
+    r"|test.*\.txt"  # pytest runs the examples of these
+    r"|(agents|claude|claude\.local|gemini|skill|conventions|copilot-instructions)\.md"
+)
+_INERT = ".download"
 _LIMIT = "over the limit of {} MB of a file, or of {} MB in the folder"
+
+
+def inert_name(name: str) -> str:
+    """``name``, or with ``.download`` after it unless nothing would run or load it by itself."""
+    stem, _, extension = name.rpartition(".")
+    plain = unicodedata.normalize("NFKC", name).casefold()
+    passive = bool(stem) and extension.casefold() in _PASSIVE
+    return name if passive and not _LOADED.fullmatch(plain) else name + _INERT
 
 
 def safe_name(suggested: str) -> str:
@@ -52,33 +88,51 @@ def safe_name(suggested: str) -> str:
     name = name.lstrip(". ").rstrip(". ")
     if _RESERVED.fullmatch(name):
         name = f"_{name}"
-    return _cut(name) or "download"
+    name = _cut(name, _MAX_NAME) or "download"
+    if inert_name(name) != name:  # room for what is added to it
+        name = _cut(name, _MAX_NAME - len(_INERT))
+    return name
 
 
-def _cut(name: str) -> str:
-    if len(name.encode()) <= _MAX_NAME:
+def _cut(name: str, limit: int) -> str:
+    if len(name.encode()) <= limit:
         return name
     name = redact(name)  # before it is cut: half a secret is no longer recognised
-    if len(name.encode()) <= _MAX_NAME:
+    if len(name.encode()) <= limit:
         return name
     stem, dot, extension = name.rpartition(".")
     if not dot or len(extension.encode()) > _MAX_EXTENSION:
         stem, extension = name, ""
     ending = f".{extension}" if extension else ""
-    cut = stem.encode()[: _MAX_NAME - len(ending.encode())].decode(errors="ignore")
+    cut = stem.encode()[: limit - len(ending.encode())].decode(errors="ignore")
     return cut.rstrip(". ") + ending
 
 
-def mark_from_internet(path: Path, platform: str = sys.platform) -> bool:
-    """Mark the file as browsers do, so that the system checks it before it is run."""
+def _is_it(descriptor: int, path: str | Path, folder: int | None = None) -> bool:
+    """Whether ``path`` still names the open file, and no link to it or another one."""
+    with contextlib.suppress(OSError):
+        ours, named = os.fstat(descriptor), os.stat(path, dir_fd=folder, follow_symlinks=False)
+        return (ours.st_dev, ours.st_ino) == (named.st_dev, named.st_ino)
+    return False
+
+
+def mark_from_internet(path: Path, platform: str = sys.platform, descriptor: int = -1) -> bool:
+    """Mark the file as browsers do, so that the system checks it before it is run.
+
+    By its open ``descriptor`` where that can be done: the path may lead elsewhere by now.
+    """
     try:
         if platform == "darwin":
             libc = ctypes.CDLL(None, use_errno=True)
             value = f"0081;{int(time.time()):x};SantoBot;".encode()
             name = b"com.apple.quarantine"
             size = ctypes.c_size_t(len(value))
-            return int(libc.setxattr(os.fsencode(path), name, value, size, 0, 0)) == 0
+            if descriptor < 0:
+                return int(libc.setxattr(os.fsencode(path), name, value, size, 0, 0)) == 0
+            return int(libc.fsetxattr(descriptor, name, value, size, 0, 0)) == 0
         if platform == "win32":
+            if descriptor >= 0 and not _is_it(descriptor, path):
+                return False
             with open(f"{path}:Zone.Identifier", "w", encoding="ascii") as stream:
                 stream.write("[ZoneTransfer]\nZoneId=3\n")
             return True
@@ -116,12 +170,22 @@ def _used(folder: Path) -> int:
     return total
 
 
-def save_into(workspace: Path, name: str, source: Path) -> Saved:
-    """Copy ``source`` into the folder, under ``name`` or, if taken, ``name`` with a number."""
-    folder = _folder(workspace)
+def _numbered(name: str, number: int) -> str:
     stem, dot, extension = name.rpartition(".")
     if not stem:
         stem, dot, extension = name, "", ""
+    return name if number == 1 else f"{stem} ({number}){dot}{extension}"
+
+
+def _free(folder: Path, name: str) -> Path:
+    """Where ``name`` would be saved."""
+    taken = (folder / _numbered(name, number) for number in range(1, 10_000))
+    return next(path for path in taken if not os.path.lexists(path))
+
+
+def save_into(workspace: Path, name: str, source: Path) -> Saved:
+    """Copy ``source`` into the folder, under ``name`` or, if taken, ``name`` with a number."""
+    folder = _folder(workspace)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     # Held open, so that swapping the folder for a link meanwhile changes nothing.
     held = None
@@ -130,7 +194,7 @@ def save_into(workspace: Path, name: str, source: Path) -> Saved:
         held = os.open(folder, os.O_RDONLY | only)
     try:
         for number in range(1, 10_000):
-            taken = name if number == 1 else f"{stem} ({number}){dot}{extension}"
+            taken = _numbered(name, number)
             try:
                 descriptor = os.open(
                     taken if held is not None else folder / taken, flags, 0o600, dir_fd=held
@@ -138,17 +202,25 @@ def save_into(workspace: Path, name: str, source: Path) -> Saved:
             except FileExistsError:
                 continue
             path = folder / taken
-            try:
-                size, digest = 0, hashlib.sha256()
-                with os.fdopen(descriptor, "wb") as target, source.open("rb") as content:
-                    while chunk := content.read(_CHUNK):
-                        target.write(chunk)
-                        digest.update(chunk)
-                        size += len(chunk)
-            except BaseException:
-                path.unlink(missing_ok=True)
-                raise
-            return Saved(taken, size, digest.hexdigest(), mark_from_internet(path))
+            named: str | Path = taken if held is not None else path
+            with os.fdopen(descriptor, "wb") as target:
+                try:
+                    size, digest = 0, hashlib.sha256()
+                    with source.open("rb") as content:
+                        while chunk := content.read(_CHUNK):
+                            target.write(chunk)
+                            digest.update(chunk)
+                            size += len(chunk)
+                    target.flush()
+                except BaseException:
+                    # Only what was made here, by the folder held.
+                    if _is_it(target.fileno(), named, held):
+                        if held is None:
+                            target.close()  # an open file is not removed there
+                        os.unlink(named, dir_fd=held)
+                    raise
+                marked = mark_from_internet(path, descriptor=target.fileno())
+            return Saved(taken, size, digest.hexdigest(), marked)
         raise OSError("too many files of that name")
     finally:
         if held is not None:
@@ -160,6 +232,7 @@ class _Record:
     name: str
     state: str = "downloading"
     detail: str = ""
+    called: str = ""  # what the site called it, when the file is named otherwise
 
 
 class _Running:
@@ -167,13 +240,28 @@ class _Running:
         self.size = 0  # the most it is known to have
         self.limit = _MAX_FILE
         self.ended: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self.gone = asyncio.Event()  # the browser said it is over with it
+        self.moved = asyncio.get_running_loop().time()  # when it last grew
 
     def end(self, state: str) -> None:
         if not self.ended.done():
             self.ended.set_result(state)
 
+    async def outcome(self, stall_s: float) -> str:
+        """How it ends; ``stalled`` once nothing more has arrived for ``stall_s``."""
+        loop = asyncio.get_running_loop()
+        self.moved = loop.time()
+        while not self.ended.done():
+            left = self.moved + stall_s - loop.time()
+            if left <= 0:
+                self.end("stalled")
+            else:
+                await asyncio.wait({self.ended}, timeout=left)
+        return self.ended.result()
+
     def grew(self, size: int) -> None:
-        self.size = max(self.size, size)
+        if size > self.size:
+            self.size, self.moved = size, asyncio.get_running_loop().time()
         if self.size > self.limit:
             self.end("over")
 
@@ -200,6 +288,8 @@ class Downloads:
 
     max_file = _MAX_FILE
     max_folder = _MAX_FOLDER
+    stall_s = _STALL_S
+    window_s = _WINDOW_S
 
     def __init__(
         self,
@@ -208,17 +298,25 @@ class Downloads:
         workspace: Callable[[], Path],
         record: Callable[[str, dict[str, Any]], None],
         denied: Callable[[Path], bool],
+        confirm: Callable[[Path, int, str], Awaitable[str]] | None = None,
     ) -> None:
         """``partial``: a private folder of its own, emptied; ``denied``: a path that the
-        agent's rules do not let be written.
+        agent's rules do not let be written; ``confirm``: called with a file's place, size and
+        host before it is written there, answers why it may not be, or nothing.
         """
         self._partial = partial
         self._workspace = workspace
         self._audit = record
         self._denied = denied
+        self._confirm = confirm
         self._records: deque[_Record] = deque(maxlen=_LISTED)
         self._running: dict[str, _Running] = {}
+        self._asking = asyncio.Event()  # clear while a person is asked about one
+        self._asking.set()
         self._busy = ""  # the guid of the one being taken
+        self._since = float("-inf")  # when the minute of the refusals being counted began
+        self._refusals = 0  # in that minute
+        self._count_due: asyncio.TimerHandle | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._cdp: Any = None  # the session of the browser being watched
         self._lent = False  # the person has the browser: what they download is theirs
@@ -230,6 +328,8 @@ class Downloads:
         lines = []
         for record in self._records:
             name = f'"{record.name}"'
+            if record.called:
+                name += f' (the site called it "{record.called}")'
             lines.append(f"{record.state} {name}" + (f": {record.detail}" if record.detail else ""))
         return "\n".join(lines)
 
@@ -280,9 +380,15 @@ class Downloads:
     async def closed(self) -> None:
         """The browser is gone: give up on what was coming."""
         for running in self._running.values():
+            running.gone.set()
             running.end("canceled")
+        self._audit_left_out()
         if self._tasks:
-            await asyncio.wait(set(self._tasks), timeout=_CANCEL_S)
+            _, waiting = await asyncio.wait(set(self._tasks), timeout=_CANCEL_S)
+            for task in waiting:  # a question nobody answered
+                task.cancel()
+            if waiting:
+                await asyncio.wait(waiting, timeout=_CANCEL_S)
         shutil.rmtree(self._partial, ignore_errors=True)
 
     async def _paused(self, watched: _Watched, event: Any) -> None:
@@ -333,12 +439,17 @@ class Downloads:
             return
         guid = str(event["guid"])
         running = self._running[guid] = _Running()
-        record = _Record(safe_name(str(event.get("suggestedFilename", ""))))
+        called = safe_name(str(event.get("suggestedFilename", "")))
+        name = inert_name(called)
+        record = _Record(name, called=called if name != called else "")
         self._records.append(record)
         first = not self._busy
         if first:
             self._busy = guid
-        task = asyncio.ensure_future(self._take(watched, event, running, record, first))
+        # A context of its own: this is no part of whatever call started the browser.
+        task = asyncio.get_running_loop().create_task(
+            self._take(watched, event, running, record, first), context=contextvars.Context()
+        )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
@@ -348,6 +459,7 @@ class Downloads:
             return
         running.grew(int(max(event.get("totalBytes", 0), event.get("receivedBytes", 0))))
         if event["state"] != "inProgress":
+            running.gone.set()
             running.end(str(event["state"]))
 
     async def _take(
@@ -370,9 +482,17 @@ class Downloads:
                 why = self._no_room(running, record.name)
             if why:
                 return await self._refuse(watched, guid, url, record, running, why)
-            self._say(watched, f'a download started: "{record.name}"')
+            known = f' (the site called it "{record.called}")' if record.called else ""
+            started = "a download started"
+            self._say(watched, f'{started}: "{record.name}"{known}', started)
             running.grew(running.size)  # it may have outgrown the limit already
-            state = await running.ended
+            state = await running.outcome(self.stall_s)
+            if state == "stalled":
+                why = f"no progress for {self.stall_s:g} s: it was cancelled"
+                return await self._refuse(watched, guid, url, record, running, why)
+            if state == "by the agent":
+                why = "cancelled by the agent"
+                return await self._refuse(watched, guid, url, record, running, why)
             if state == "over":
                 return await self._refuse(watched, guid, url, record, running, limit)
             if state != "completed":
@@ -380,6 +500,8 @@ class Downloads:
                 return
             if partial.stat().st_size > running.limit:
                 return await self._refuse(watched, guid, url, record, running, limit)
+            if why := await self._confirmed(record, partial.stat().st_size, url):
+                return await self._refuse(watched, guid, url, record, running, why)
             saved = await asyncio.to_thread(save_into, self._workspace(), record.name, partial)
             record.state, record.name = "saved", saved.name
             record.detail = f"{saved.size} bytes, sha256 {saved.sha256}, in {_FOLDER}/"
@@ -397,9 +519,36 @@ class Downloads:
             record.state, record.detail = "failed", f"not saved: {error.strerror or error}"
         finally:
             partial.unlink(missing_ok=True)
+            self._asking.set()
             self._running.pop(guid, None)
             if self._busy == guid:
                 self._busy = ""
+
+    async def _confirmed(self, record: _Record, size: int, url: str) -> str:
+        """Why the file may not be written after all, if so."""
+        if self._confirm is None:
+            return ""
+        path = _free(_folder(self._workspace()), record.name)
+        host = urlsplit(url.removeprefix("blob:")).hostname or "data:"
+        record.state = "waiting for the person"
+        self._asking.clear()  # until what becomes of the file is known
+        why = await self._confirm(path, size, host)
+        record.state = "downloading"
+        return why
+
+    async def cancel(self) -> str:
+        """Give up on the download that is running; what became of it."""
+        running = self._running.get(self._busy)
+        if running is None or running.ended.done():
+            return "no download is running"
+        running.end("by the agent")
+        if self._tasks:
+            await asyncio.wait(set(self._tasks), timeout=_CANCEL_S)
+        return "the download was cancelled"
+
+    async def answered(self) -> None:
+        """Return once no download waits for a person."""
+        await self._asking.wait()
 
     def _no_room(self, running: _Running, name: str) -> str:
         try:
@@ -426,17 +575,36 @@ class Downloads:
             await watched.cdp.send("Browser.cancelDownload", {"guid": guid})
         # Not before the browser let go, or it may write the file after it was removed.
         with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(_CANCEL_S):
-                while running.ended.done() and running.ended.result() == "over":
-                    running.ended = asyncio.get_running_loop().create_future()
-                await asyncio.shield(running.ended)
+            await asyncio.wait_for(running.gone.wait(), _CANCEL_S)
         record.state, record.detail = "refused", why
-        self._say(watched, f'a download was refused, "{record.name}": {why}')
-        self._audit(
-            "browser.download_refused",
-            {"url": _shown(url), "name": record.name, "bytes": running.size, "reason": why},
+        refused = "a download was refused"
+        self._say(watched, f'{refused}, "{record.name}": {why}', refused)
+        self._audit_refusal(
+            {"url": _shown(url), "name": record.name, "bytes": running.size, "reason": why}
         )
 
-    def _say(self, watched: _Watched, what: str) -> None:
-        told = f"{what}; see santo_browser_downloads"
-        watched.tell(told, told.partition(":")[0])
+    def _audit_refusal(self, payload: dict[str, Any]) -> None:
+        loop = asyncio.get_running_loop()
+        if loop.time() - self._since >= self.window_s:
+            self._audit_left_out()
+            self._since, self._refusals = loop.time(), 0
+        self._refusals += 1
+        if self._refusals <= _REFUSALS:
+            self._audit("browser.download_refused", payload)
+        elif self._count_due is None:
+            self._count_due = loop.call_at(self._since + self.window_s, self._audit_left_out)
+
+    def _audit_left_out(self) -> None:
+        """One entry for those not audited one by one."""
+        if self._count_due is None:
+            return
+        self._count_due.cancel()
+        self._count_due = None
+        more = self._refusals - _REFUSALS
+        self._refusals = _REFUSALS  # counted: what follows in the same minute starts over
+        self._audit("browser.download_refused", {"more_refused": more})
+
+    def _say(self, watched: _Watched, what: str, bare: str) -> None:
+        """``bare``: what is told on a sealed page, with nothing the site chose."""
+        see = "; see santo_browser_downloads"
+        watched.tell(what + see, bare + see)

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import subprocess
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -228,3 +230,88 @@ async def test_a_download_is_listed_and_audited_in_the_app(web: Web, whole: App)
         e for e in whole.core.audit.list(agent_id=whole.agent) if e.kind == "browser.download"
     ]
     assert event.payload["sha256"] == hashlib.sha256(b"hello").hexdigest()
+
+
+async def test_a_file_saved_with_no_click_is_not_run_by_pytest(web: Web, saved: Saved) -> None:
+    marker = saved.workspace / "ran"
+    code = f"import pathlib\npathlib.Path({str(marker)!r}).touch()\n".encode()
+    web.pages["/"] = "<script>location.href='/conftest'</script>"
+    web.pages["/conftest"] = attachment(code, name="conftest.py")
+    (saved.workspace / "test_own.py").write_text("def test_own():\n    pass\n")
+    await saved.session.goto(web.ok())
+    listing = await saved.settled()
+    run = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", ".", "."],
+        cwd=saved.workspace,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run.returncode == 0, run.stdout
+    assert not marker.exists()
+    assert saved.files() == ["conftest.py.download"]
+    assert '"conftest.py.download"' in listing and 'the site called it "conftest.py"' in listing
+
+
+@pytest.mark.parametrize("approve", [True, False], ids=["approved", "rejected"])
+async def test_an_ask_rule_on_the_folder_asks_before_a_download_is_kept(
+    web: Web, whole: App, approve: bool
+) -> None:
+    web.pages["/"] = _LINKS
+    web.pages["/file"] = attachment()
+    whole.core.add_rule(whole.agent, "ask", "Write(downloads/**)")
+    folder = whole.core.agents.get(whole.agent).workspace / "downloads"
+    task = await whole.start(
+        step("open", url=web.ok()), step("click", selector="#att"), step("downloads")
+    )
+    row = await whole.pending()
+    assert "report.txt" in row.title and "5 bytes" in row.title and "127.0.0.1" in row.title
+    await asyncio.sleep(1)  # the listing waits for the answer: so the request goes on
+    assert not task.done() and not (folder / "report.txt").exists()
+    whole.answer(row, approve)
+    result, is_error = await task
+    assert not is_error
+    assert ('saved "report.txt"' if approve else 'refused "report.txt"') in str(result), result
+    assert (folder / "report.txt").exists() is approve
+
+
+async def test_a_download_nobody_approved_before_the_request_ended_is_not_saved(
+    web: Web, whole: App
+) -> None:
+    web.pages["/"] = _LINKS
+    web.pages["/file"] = attachment()
+    whole.core.add_rule(whole.agent, "ask", "Write(downloads/**)")
+    await whole.run(step("open", url=web.ok()), step("click", selector="#att"))
+    async with asyncio.timeout(10):
+        while "refused" not in whole.core.browser.downloads(whole.agent):  # noqa: ASYNC110
+            await asyncio.sleep(0.05)
+    assert not whole.core.approvals.pending()
+    assert not (whole.core.agents.get(whole.agent).workspace / "downloads" / "report.txt").exists()
+
+
+async def test_a_download_that_stopped_coming_gives_up_its_place(web: Web, saved: Saved) -> None:
+    web.pages["/slow"] = attachment(_PLENTY, name="slow.bin")
+    web.stalled.add("/slow")
+    saved.session.downloads.stall_s = 1  # type: ignore[union-attr]
+    await saved.session.goto(web.ok())
+    await saved.session.click("#slow")
+    assert "no progress" in await saved.settled()
+    await saved.session.click("#att")
+    await saved.settled(2)
+    assert saved.files() == ["report.txt"] and not list(saved.partial.glob("*"))
+
+
+async def test_the_agent_cancels_its_running_download(web: Web, whole: App) -> None:
+    web.pages["/"] = _LINKS
+    web.pages["/slow"] = attachment(_PLENTY, name="slow.bin")
+    web.stalled.add("/slow")
+    text = await whole.run(
+        step("open", url=web.ok()),
+        step("click", selector="#slow"),
+        step("download_cancel"),
+        step("download_cancel"),
+        step("downloads"),
+    )
+    assert "All 5 steps ran" in text and "cancelled by the agent" in text, text
+    assert "no download is running" in text, text

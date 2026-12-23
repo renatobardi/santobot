@@ -22,8 +22,9 @@ import contextlib
 import itertools
 import json
 import re
+import secrets
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
@@ -36,7 +37,7 @@ from santobot.browser.control import Control
 from santobot.browser.dialogs import Dialogs
 from santobot.browser.downloads import Downloads
 from santobot.browser.refs import WAITS, FileInput, References, RefError, frames_of
-from santobot.browser.site_permissions import refuse_site_permissions
+from santobot.browser.site_permissions import LAUNCH_ARGS, refuse_site_permissions
 from santobot.browser.uploads import clear as clear_staged
 from santobot.browser.uploads import stage
 from santobot.paths import ensure_private_dir
@@ -338,6 +339,7 @@ class Tab:
     dialogs: Dialogs
     blocked: str | None = None  # the address this page was stopped from going to
     chooser: tuple[str, int] | None = None  # frame and node of the input it asked files for
+    acting: bool = False  # a tool is at work on it, so the person is not taken to be
     # The addresses of the popups it opened with a gesture, whose windows are not here yet.
     clicked: deque[str] = dataclass_field(default_factory=lambda: deque(maxlen=_RECENT))
 
@@ -396,6 +398,8 @@ class BrowserSession:
         self._notes: list[tuple[str, str]] = []
         self._tab_numbers = itertools.count(1)  # never reused, relaunches included
         self._ref_numbers = itertools.count(1)  # shared, so that no two tabs number alike
+        # Not in order: a dialog can only be answered by who has read of it.
+        self._dialog_numbers = iter(lambda: 100_000 + secrets.randbelow(900_000), 0)
 
     # The selected tab, which the actions act on: it only changes between them.
     @property
@@ -531,24 +535,24 @@ class BrowserSession:
 
         return await self._exclusive(action)
 
-    def dialog_refusal(self, accept: bool, text: str | None = None) -> str:
+    def dialog_refusal(self, dialog: str, accept: bool, text: str | None = None) -> str:
         """Why ``dialog`` would be refused as things are, or nothing. Looks at no page."""
         tab = self._selected
         if tab is None or tab.page.is_closed() or not tab.dialogs.open:
             waiting = [f"tab {t.id}" for t in self._live() if t.dialogs.open]
             there = f": one is open on {', '.join(waiting)}" if waiting else ""
             return _NO_DIALOG + there
-        return tab.dialogs.refusal(accept, text)
+        return tab.dialogs.refusal(dialog, accept, text)
 
-    async def dialog(self, accept: bool, text: str | None = None) -> PageSnapshot:
+    async def dialog(self, dialog: str, accept: bool, text: str | None = None) -> PageSnapshot:
         """Answer the dialog open on the selected tab, then return the page."""
 
         async def action() -> PageSnapshot:
             self._check_site()
-            if why := self.dialog_refusal(accept, text):
+            if why := self.dialog_refusal(dialog, accept, text):
                 raise BrowserError(why)
             assert self._selected is not None
-            send = self._selected.dialogs.take(accept, text)
+            send = self._selected.dialogs.take(dialog, accept, text)
             # As leaving: nothing can be asked of the page before the answer is given.
             return await self._run(lambda page: _bounded(send()), leaving=True)
 
@@ -617,10 +621,11 @@ class BrowserSession:
         self,
         target: UploadTarget,
         files: Sequence[tuple[str, bytes]],
+        sending: Callable[[], None],
         sent: Callable[[], None],
     ) -> PageSnapshot:
-        """Give the named contents to the input, then return the page. ``sent`` is called as soon
-        as the page has them, whatever happens next.
+        """Give the named contents to the input, then return the page. ``sending`` is called once
+        the page may get them, ``sent`` once Chrome says it has.
         """
 
         async def act(page: Any) -> None:
@@ -629,7 +634,7 @@ class BrowserSession:
             if tab.id != target.tab:
                 raise BrowserError("another tab was selected meanwhile: nothing was sent")
             paths = stage(self._staged, files)
-            await _bounded(self._refs.set_files(target.file_input, paths))
+            await _bounded(self._refs.set_files(target.file_input, paths, sending))
             tab.chooser = None
             sent()
 
@@ -885,13 +890,10 @@ class BrowserSession:
         for tab in live:
             tab.dialogs.lend()
             tab.refs.clear()
+            tab.refs.typed = True  # whatever they type, until the page is looked through again
             tab.chooser = None
             tab.clicked.clear()
-            # Not awaited: a page with a dialog open answers only after the dialog is.
-            off = tab.cdp.send("Page.setInterceptFileChooserDialog", {"enabled": False})
-            asyncio.ensure_future(off).add_done_callback(
-                lambda ended: ended.cancelled() or ended.exception()
-            )
+            self._leave_choosers(tab, False)
         for page in self._browser.context.pages:
             self._watch_closing(page)
         if self.downloads is not None:
@@ -899,6 +901,15 @@ class BrowserSession:
         with contextlib.suppress(self._browser.error, TimeoutError):
             await asyncio.wait_for(chosen.page.bring_to_front(), self.tab_s)
         return reloaded
+
+    def _leave_choosers(self, tab: Tab, enabled: bool) -> None:
+        """Send without waiting: a page with a dialog open, or still on its way to a document,
+        answers only later. Commands are taken in the order they were sent.
+        """
+        sent = tab.cdp.send("Page.setInterceptFileChooserDialog", {"enabled": enabled})
+        asyncio.ensure_future(sent).add_done_callback(
+            lambda ended: ended.cancelled() or ended.exception()
+        )
 
     async def _show(self) -> bool:
         """Open a hidden browser again with a window, at the pages it was on."""
@@ -970,6 +981,7 @@ class BrowserSession:
         forget = partial(tab.cdp.send, "Page.resetNavigationHistory")  # no way back to theirs
         if dialog is not None:  # the page waits for an answer and can be asked nothing
             if self._frame_allowed(str(tab.page.url)):
+                self._leave_choosers(tab, True)  # taken once the dialog is answered
                 await _bounded(forget())
                 await tab.dialogs.found(dialog)
                 return True
@@ -978,6 +990,8 @@ class BrowserSession:
                 await _bounded(tab.cdp.send("Page.handleJavaScriptDialog", dismissed))
         # What the person was still loading does not arrive under the agent.
         await _bounded(tab.cdp.send("Page.stopLoading"))
+        # On again, and known to be, before the agent can act.
+        await _bounded(tab.cdp.send("Page.setInterceptFileChooserDialog", {"enabled": True}))
         frame = (await _bounded(tab.cdp.send("Page.getFrameTree")))["frameTree"]["frame"]
         kept = str(frame["url"]).startswith(("http:", "https:")) and tab.refs.in_scope(frame)
         if not kept:
@@ -1156,6 +1170,7 @@ class BrowserSession:
         assert tab is not None
         if tab.dialogs.open:
             raise BrowserError(f"{_HELD}: {tab.dialogs.describe()}")
+        tab.acting = True
         work = asyncio.ensure_future(
             self._act(act, selector, read=read, leaving=leaving, looking=looking)
         )
@@ -1163,6 +1178,7 @@ class BrowserSession:
         try:
             await asyncio.wait({work, held}, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            tab.acting = False
             held.cancel()
             if not work.done():  # it waits on a page that waits for the answer
                 _give_up(work)
@@ -1195,10 +1211,7 @@ class BrowserSession:
                     raise BrowserError(WAITS)
             loading = False
             if act is not None:
-                # Not while leaving: a dialog may be what is answered, and until it is, the
-                # page takes no command.
-                async with contextlib.nullcontext() if leaving else self._choosing():
-                    await act(page)
+                await act(page)
                 loading = not await self._loaded(page)
                 await page.wait_for_timeout(self.settle_ms)  # a script may navigate again
                 loading = loading or not await self._loaded(page)
@@ -1225,23 +1238,6 @@ class BrowserSession:
         except TimeoutError as error:
             raise BrowserError("the page did not answer in time") from error
         return PageSnapshot(redact_url(page.url), title, text)
-
-    @contextlib.asynccontextmanager
-    async def _choosing(self) -> AsyncIterator[None]:
-        """While a tool acts, a file chooser is told to the agent instead of shown. Between
-        actions it is the person's, who may be choosing a file too.
-        """
-        tab = self._selected
-        assert tab is not None
-        await _bounded(tab.cdp.send("Page.setInterceptFileChooserDialog", {"enabled": True}))
-        try:
-            yield
-        finally:
-            # Not awaited: a page with a dialog open answers only after the dialog is.
-            off = tab.cdp.send("Page.setInterceptFileChooserDialog", {"enabled": False})
-            asyncio.ensure_future(off).add_done_callback(
-                lambda ended: ended.cancelled() or ended.exception()
-            )
 
     async def _loaded(self, page: Any) -> bool:
         """Wait for the load event, but not for ever."""
@@ -1409,6 +1405,7 @@ class BrowserSession:
                 service_workers="block",  # they would answer requests behind our back
                 chromium_sandbox=True,  # Playwright turns it off by default
                 ignore_default_args=["--disable-popup-blocking"],  # no popup without a gesture
+                args=list(LAUNCH_ARGS),
             )
         except Error as error:
             await playwright.stop()
@@ -1598,8 +1595,11 @@ class BrowserSession:
         return f"({why}) {_address(str(page.url))}"
 
     def _tell(self, told: str, bare: str = "") -> None:
-        if self._theirs:
-            return
+        if not self._theirs:
+            self._note(told, bare)
+
+    def _note(self, told: str, bare: str = "") -> None:
+        """``_tell`` for what is the agent's even while the person has the browser."""
         note = (told, bare or told)
         if note not in self._notes and len(self._notes) < _MAX_NOTES:
             self._notes.append(note)
@@ -1733,7 +1733,7 @@ class BrowserSession:
                     source=source,
                     allowed=self.is_allowed,
                     forbidden=self.is_forbidden,
-                    tell=self._tell,
+                    tell=self._note,  # it never hears of what the person downloads
                 )
             )
 
@@ -1820,9 +1820,10 @@ class BrowserSession:
             name,
             cdp,
             errors,
+            numbers=self._dialog_numbers,
             answer_s=self.dialog_s,
             in_scope=self._frame_allowed,
-            may_hold_password=lambda: refs.has_password_field,
+            may_hold_password=lambda: refs.may_hold_password(tab.acting),
             tell=self._tell,
         )
         tab = Tab(name, page, cdp, refs, dialogs)
@@ -1848,7 +1849,8 @@ class BrowserSession:
                 tab.chooser = None
 
         def on_chooser(event: Any) -> None:
-            if "backendNodeId" in event:  # not one opened by a script alone
+            # One that no tool asked for is only cancelled: it is not shown while intercepted.
+            if tab.acting and "backendNodeId" in event:
                 tab.chooser = event["frameId"], event["backendNodeId"]
                 self._tell(f"tab {tab.id}: {_CHOOSER}")
 
@@ -1867,6 +1869,8 @@ class BrowserSession:
         cdp.on("Page.javascriptDialogClosed", dialogs.closed)
         page.on("dialog", lambda dialog: None)  # or Playwright dismisses each one by itself
         await cdp.send("Page.enable")
+        # Always: a page may ask for one by a timer, long after the action that let it.
+        await cdp.send("Page.setInterceptFileChooserDialog", {"enabled": True})
         cdp.on("Fetch.requestPaused", on_paused)
         document = {"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}
         await cdp.send("Fetch.enable", {"patterns": [document]})

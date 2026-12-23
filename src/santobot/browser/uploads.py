@@ -16,6 +16,8 @@ from santobot.paths import ensure_private_dir
 MAX_FILES = 5
 _MAX_BYTES = 20 * 1024 * 1024
 _CHANGED = "the file changed while waiting: ask again"
+# Another name, perhaps in SantoBot's own data or where the agent's rules do not let it read.
+_LINKED = "the file has more than one hard link: not uploaded; make a copy of it and send that"
 
 
 class UploadError(Exception):
@@ -43,6 +45,8 @@ def look(path: Path) -> Seen:
         raise UploadError("not a regular file that can be read") from error
     if not stat.S_ISREG(found.st_mode):  # a folder, a link, a pipe, a device
         raise UploadError("not a regular file: folders are not uploaded either")
+    if found.st_nlink > 1:
+        raise UploadError(_LINKED)
     if found.st_size > _MAX_BYTES:
         raise UploadError(f"a file may have at most {_MAX_BYTES // 2**20} MB")
     return Seen(path, found.st_size, _stamp(found))
@@ -55,7 +59,10 @@ def read(seen: Seen) -> bytes:
     flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         with os.fdopen(os.open(seen.path, flags), "rb") as file:
-            if _stamp(os.fstat(file.fileno())) != seen.stamp:
+            opened = os.fstat(file.fileno())
+            if opened.st_nlink > 1:
+                raise UploadError(_LINKED)
+            if _stamp(opened) != seen.stamp:
                 raise UploadError(_CHANGED)
             content = file.read(seen.size + 1)
     except OSError as error:

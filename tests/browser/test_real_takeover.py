@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -91,6 +92,12 @@ async def gives_back(session: BrowserSession) -> bool:
     sealed = await session.hand_back()
     session.control.release()
     return sealed
+
+
+def dialog_id(error: object) -> str:
+    found = re.search(r"dialog (d[0-9]+)", str(error))
+    assert found, error
+    return found[1]
 
 
 async def until(what: Callable[[], object], seconds: float = 10) -> None:
@@ -271,9 +278,9 @@ async def test_a_dialog_is_left_to_the_person_and_found_by_the_agent_after(
     await gives_back(session)
     with pytest.raises(BrowserError, match="dialog is open") as held:
         await session.snapshot()
-    # What the person's own action opened is not told; one the agent's opened is as before.
-    assert ("MARKER" in str(held.value)) is not opened_by_person
-    assert (await session.dialog(False)).title == "Home"
+    # Its text is not told: what the person typed meanwhile could be in it.
+    assert "MARKER" not in str(held.value) and "withheld" in str(held.value)
+    assert (await session.dialog(dialog_id(held.value), False)).title == "Home"
     if pressed:
         await pressed
 
@@ -384,3 +391,49 @@ async def test_slow_pages_do_not_cost_the_person_the_hidden_browser(
     real.control.hold()
     assert await real.take_over() is True
     web.released.set()
+
+
+async def test_file_choosers_are_the_persons_while_they_have_it_and_ours_again_after(
+    session: BrowserSession, web: site.Web
+) -> None:
+    web.pages["/"] = "<title>Home</title><input type=file>"
+    await session.goto(web.ok("/"))
+    page = pages(session)[0]
+    heard: list[object] = []
+    session._tabs["t1"].cdp.on("Page.fileChooserOpened", heard.append)
+    await person_takes(session)
+    await page.click("input")
+    await asyncio.sleep(0.5)
+    assert heard == []  # not intercepted: the browser's own would show
+    await gives_back(session)
+    await page.click("input")
+    await until(lambda: heard)
+
+
+async def test_a_download_of_the_agents_goes_on_as_the_agents_during_a_takeover(
+    tmp_path: Path, web: site.Web
+) -> None:
+    web.pages["/"] = "<title>Home</title><a href=/file>get</a>"
+    web.pages["/file"] = site.attachment(b"MARKER" * 100_000, "ours.txt")
+    web.stalled.add("/file")
+    session, theirs, recorded = downloading(tmp_path)
+    release = asyncio.Event()
+
+    async def approve(path: Path, size: int, host: str) -> str:
+        await release.wait()
+        return ""
+
+    assert session.downloads is not None
+    session.downloads._confirm = approve
+    web.stalled.clear()
+    try:
+        await session.goto(web.ok("/"))
+        await session.click("a")
+        await person_takes(session)
+        release.set()  # answered while the person has the browser
+        await until(lambda: recorded)
+        await gives_back(session)
+        assert (tmp_path / "work" / "downloads" / "ours.txt").exists()
+        assert not list(theirs.iterdir())
+    finally:
+        await session.close()

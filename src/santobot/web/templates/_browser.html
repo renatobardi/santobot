@@ -32,7 +32,7 @@
   {% endif %}
   <div class="actions">
     {% if agent.browser_hidden %}
-    <span class="hint">Escondido: para você assumir, ele reabre com janela e recarrega as páginas abertas.</span>
+    <span class="hint">Escondido: para você assumir, ele reabre com janela: recarrega as páginas e cancela um download em andamento.</span>
     {% endif %}
     {% if browser.reason %}
     <form {{ ui.posts(base ~ "/refuse", "navegador") }}><button>Recusar</button></form>
