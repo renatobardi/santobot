@@ -628,3 +628,55 @@ async def test_cancelled_launch_stops_playwright(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert Driver.stopped
+
+
+# --- selectors that would test a value ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        'input[value^="h"]',
+        "input[ value = x ]",
+        "input[VALUE]",
+        "[*|value$=z]",
+        "[|value]",
+        r"input[\76 alue^=h]",
+        r"input[val\ue^=h]",
+        "input[/**/value^=h]",
+        "form:has([value*=h]) button",
+        "//input[@value]",
+        "//input[starts-with(@ value,'h')]",
+        "xpath=//input[attribute::value='h']",
+        "//input[attribute :: value]",
+        "//input[@*[name()='value']='h']",
+        "//input[attribute::node()='h']",
+        'internal:attr=[value="h"]',
+        r'body >> internal:has="input[\u0076alue^=h]"',
+        "_react=Input[value^='h']",
+        "_vue=input[name='x']",
+    ],
+)
+async def test_a_selector_may_not_test_a_value(session: FakeSession, selector: str) -> None:
+    await session.goto(OK)
+    attempts = (
+        session.snapshot(selector),
+        session.accessibility_tree(selector),
+        session.click(selector),
+        session.type(selector, "x"),
+        session.wait(selector=selector, timeout_s=1),
+    )
+    for attempt in attempts:
+        with pytest.raises(BrowserError, match="may not test an element's value"):
+            await attempt
+
+
+@pytest.mark.parametrize(
+    "selector",
+    ["#value", ".value", "[data-value=x]", "[aria-valuenow]", "text=value", "//a[@href]"],
+)
+async def test_other_selectors_that_mention_value_are_taken(
+    session: FakeSession, selector: str
+) -> None:
+    await session.goto(OK)
+    assert (await session.snapshot(selector)).text == f"inside {selector}"

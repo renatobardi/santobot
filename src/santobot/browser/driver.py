@@ -59,6 +59,18 @@ _NO_FRAMES = (
     "element's reference"
 )
 _MAX_HELD = 500
+# A selector testing a value answers, by matching or not, what a password field holds. Looked for
+# once escapes and comments are undone: CSS ``[value…]``, XPath ``@value`` or any attribute, and
+# the engines that match a component's own properties.
+_TESTS_VALUE = re.compile(
+    r"\[\s*(?:[-\w*]*\|)?\s*value(?![-\w])"
+    r"|(?:@|attribute\s*::)\s*(?:[-\w]+:)?(?:value(?![-\w])|\*|node\s*\()"
+    r"|(?:^|>>)\s*\*?_(?:react|vue)\s*=",
+    re.IGNORECASE,
+)
+_JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})\s?|(.))", re.DOTALL)
+_CSS_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 
 
 class BrowserUnavailable(Exception):
@@ -140,10 +152,25 @@ def _overlap(box: Mapping[str, float] | None, area: Mapping[str, float]) -> dict
     return {"x": x, "y": y, "width": width, "height": height}
 
 
+def _refuse_value_test(selector: str) -> None:
+    def character(escape: re.Match[str]) -> str:
+        code = int(escape[1], 16) if escape[1] else None
+        return escape[2] if code is None else chr(min(code, 0x10FFFF))
+
+    plain = _JSON_ESCAPE.sub(lambda escape: chr(int(escape[1], 16)), selector)
+    plain = _CSS_COMMENT.sub("", _CSS_ESCAPE.sub(character, plain))
+    if _TESTS_VALUE.search(plain):
+        raise BrowserError(
+            "a selector may not test an element's value: read the field with "
+            "santo_browser_snapshot instead"
+        )
+
+
 def _locate(page: Any, selector: str) -> Any:
     """A locator for ``selector``, refused unresolved if it could leave the top document."""
     if any(step in selector for step in _ENTERS_FRAMES):
         raise BrowserError(_NO_FRAMES)
+    _refuse_value_test(selector)
     return page.locator(selector)
 
 
@@ -194,6 +221,8 @@ class BrowserSession:
 
         Its references replace those of any earlier snapshot.
         """
+        if selector is not None:
+            _refuse_value_test(selector)
         return await self._locked(
             read=lambda page: _bounded(
                 self._refs.snapshot(self._browser_context(), page, self._cdp, selector)
