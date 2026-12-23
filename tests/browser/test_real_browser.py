@@ -230,6 +230,10 @@ def site() -> Iterator[Site]:
                 " ? f.contentWindow.focus() : b.focus(), 4)</script>"
             ).replace("display:none", "display:block;top:100px")
             pages["/huge"] = "<title>Huge</title>" + "<b>x</b>" * 100_000
+            pages["/throws"] = (  # a form hands out its inputs by name: ``focus`` is one
+                "<title>Throws</title><form contenteditable aria-label=F style=height:50px>"
+                "<input name=focus type=hidden></form>"
+            )
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
@@ -1982,3 +1986,16 @@ async def test_a_password_filled_while_waiting_ends_the_wait(
     await _person_types(session)
     with pytest.raises(BrowserError, match=_WAITS):
         await waiting
+
+
+# --- a write that fails is not a write ----------------------------------------------------------
+
+
+async def test_a_script_that_throws_is_an_error_not_a_success(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/throws"))
+    with pytest.raises(BrowserError, match="could not be acted on"):
+        await session.type("form", "x")
+    with pytest.raises(BrowserError, match=r"refused: .*could not be acted on"):
+        await session.fill([{"selector": "form", "text": "x"}])

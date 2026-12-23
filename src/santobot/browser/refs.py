@@ -61,6 +61,7 @@ TYPED_BY_PERSON = "password fields are typed by the person, not by the agent"
 OUTSIDE = "a frame outside the approved sites"
 # While the person signs in the agent only watches: whatever it could do or ask with the
 # password on the page is a way to learn it.
+_THREW = "the element could not be acted on: the page does not let it be"
 _DOUBT = (
     "an earlier press may have landed elsewhere than on its element: take a new "
     "santo_browser_snapshot first"
@@ -601,6 +602,8 @@ class References:
                 "returnByValue": True,
             },
         )
+        if "exceptionDetails" in answer:  # a script that threw did not do its work
+            raise RefError(_THREW)
         return answer["result"].get("value")
 
     async def visible(self, ref: str) -> bool:
