@@ -99,11 +99,72 @@ document.addEventListener("focusout", () => {
 });
 
 let title = document.title;
+let counted = null; // what was last shown, so that only a change is announced
 
 function showPendingInTitle() {
   const count = Number(document.getElementById("pendentes")?.dataset.count ?? 0);
   document.title = count ? `(${count}) ${title}` : title;
+  const announced = document.getElementById("anuncio");
+  if (announced && counted !== null && count !== counted) {
+    announced.textContent = count ? `Aprovações pendentes: ${count}` : "Nenhuma aprovação pendente";
+  }
+  counted = count;
 }
+
+// --- notices -----------------------------------------------------------------------------------
+
+// The server words them, and sends none of a kind that is off.
+const tabs = new BroadcastChannel("santobot.notices");
+const lookedAt = new Set(); // ids of events the person is looking at in some tab
+tabs.onmessage = ({ data }) => lookedAt.add(data);
+
+function tell({ id, notice }) {
+  const looking = document.visibilityState === "visible" && document.hasFocus();
+  if (looking && notice.seen_on.includes(location.pathname)) {
+    tabs.postMessage(id);
+    return;
+  }
+  if (window.Notification?.permission !== "granted") return;
+  setTimeout(() => { // time for the tab the person is looking at to say so
+    if (lookedAt.has(id)) return;
+    // Every tab shows it: with the same tag, each takes the place of the other.
+    const shown = new Notification(notice.text, { tag: `santobot-${id}` });
+    shown.onclick = () => {
+      window.focus();
+      if (location.pathname !== notice.url) location.assign(notice.url);
+      shown.close();
+    };
+  }, 300);
+}
+
+const PERMISSION = {
+  default: "Avisos ainda não ativados neste navegador.",
+  granted: "Avisos ativados neste navegador.",
+  denied: "Avisos bloqueados neste navegador.",
+  unsupported: "Este navegador não oferece avisos.",
+};
+
+const HOW_TO_ALLOW =
+  "Para permitir: abra as configurações do site (ícone ao lado do endereço), libere as " +
+  "notificações e recarregue a página. O número no título da aba continua funcionando.";
+
+function showPermission() {
+  const state = document.getElementById("estado-avisos");
+  if (!state) return;
+  const permission = window.Notification?.permission ?? "unsupported";
+  state.textContent = PERMISSION[permission];
+  document.getElementById("ativar-avisos").hidden = ["granted", "unsupported"].includes(permission);
+}
+
+// Permission is only ever asked from here: by a click of the person.
+document.addEventListener("click", async (event) => {
+  if (!event.target.closest("#ativar-avisos")) return;
+  if (Notification.permission === "default") await Notification.requestPermission();
+  showPermission();
+  if (Notification.permission === "denied") {
+    document.getElementById("estado-avisos").textContent = HOW_TO_ALLOW;
+  }
+});
 
 const followers = () => [...document.querySelectorAll("[data-refresh]")];
 
@@ -147,6 +208,7 @@ function followServer() {
     // Also after a reconnection: whatever happened in between is in the pages, not in the stream.
     onOpen: () => followers().forEach((element) => refreshSoon(element.id)),
     onEvent: (event) => {
+      if (event.notice) tell(event);
       for (const element of followers()) {
         const follows = element.dataset.refresh.split(" ").includes(event.kind);
         const agent = element.dataset.agent;
@@ -315,6 +377,7 @@ async function start() {
   if (conversation) followConversation(conversation);
   followServer();
   showPendingInTitle();
+  showPermission();
 }
 
 start().catch((error) => {
