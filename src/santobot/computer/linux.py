@@ -1,0 +1,613 @@
+"""Linux input backend for X11: ``ctypes`` over the system's libX11 and libXtst (XTest).
+
+``X11Native`` is the only code that calls the libraries, so tests inject fake ones and nothing is
+ever sent. Wayland has no equivalent open to any client, so it is refused.
+"""
+
+from __future__ import annotations
+
+import configparser
+import contextlib
+import ctypes
+import os
+import shlex
+import shutil
+import subprocess
+import threading
+import time
+import unicodedata
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from santobot.computer.backend import (
+    APP_ID,
+    SPECIAL_KEYS,
+    AppInfo,
+    ComputerUnavailable,
+    WindowInfo,
+    matches_shortcut,
+    validate_button,
+    validate_direction,
+    validate_key,
+)
+
+WAYLAND_UNSUPPORTED = (
+    "Wayland: não suportado. O controle de tela no Linux exige uma sessão X11 (Xorg)."
+)
+_NO_SESSION = "Sem sessão X11 (DISPLAY vazio): o controle de tela no Linux exige X11."
+_NO_LIBRARIES = (
+    "Bibliotecas libX11.so.6 e libXtst.so.6 não encontradas: instale-as para controlar a tela "
+    "numa sessão X11."
+)
+
+_Window = _Atom = _KeySym = ctypes.c_ulong
+_Display = ctypes.c_void_p
+_int, _uint, _bool, _keycode = ctypes.c_int, ctypes.c_uint, ctypes.c_int, ctypes.c_ubyte
+_ref = ctypes.c_void_p  # anything passed by reference
+_ErrorHandler = ctypes.CFUNCTYPE(_int, ctypes.c_void_p, ctypes.c_void_p)
+
+# name -> (result, arguments)
+_X11: dict[str, tuple[Any, list[Any]]] = {
+    "XOpenDisplay": (_Display, [ctypes.c_char_p]),
+    "XSetErrorHandler": (ctypes.c_void_p, [_ErrorHandler]),
+    "XDefaultRootWindow": (_Window, [_Display]),
+    "XDefaultScreen": (_int, [_Display]),
+    "XDisplayWidth": (_int, [_Display, _int]),
+    "XDisplayHeight": (_int, [_Display, _int]),
+    "XSync": (_int, [_Display, _bool]),
+    "XFree": (_int, [ctypes.c_void_p]),
+    "XInternAtom": (_Atom, [_Display, ctypes.c_char_p, _bool]),
+    "XGetWindowProperty": (
+        _int,
+        [_Display, _Window, _Atom, ctypes.c_long, ctypes.c_long, _bool, _Atom, *[_ref] * 5],
+    ),
+    "XQueryTree": (_int, [_Display, _Window, *[_ref] * 4]),
+    "XTranslateCoordinates": (_bool, [_Display, _Window, _Window, _int, _int, *[_ref] * 3]),
+    "XSendEvent": (_int, [_Display, _Window, _bool, ctypes.c_long, _ref]),
+    "XStringToKeysym": (_KeySym, [ctypes.c_char_p]),
+    "XKeysymToKeycode": (_keycode, [_Display, _KeySym]),
+    "XkbKeycodeToKeysym": (_KeySym, [_Display, _keycode, _int, _int]),
+    "XkbGetState": (_int, [_Display, _uint, _ref]),
+    "XDisplayKeycodes": (_int, [_Display, _ref, _ref]),
+    "XGetKeyboardMapping": (ctypes.c_void_p, [_Display, _keycode, _int, _ref]),
+    "XChangeKeyboardMapping": (_int, [_Display, _int, _int, ctypes.POINTER(_KeySym), _int]),
+}
+_XTST: dict[str, tuple[Any, list[Any]]] = {
+    "XTestQueryExtension": (_bool, [_Display, *[_ref] * 4]),
+    "XTestFakeMotionEvent": (_int, [_Display, _int, _int, _int, ctypes.c_ulong]),
+    "XTestFakeButtonEvent": (_int, [_Display, _uint, _bool, ctypes.c_ulong]),
+    "XTestFakeKeyEvent": (_int, [_Display, _uint, _bool, ctypes.c_ulong]),
+}
+
+_CLIENT_MESSAGE = 33
+_WM_REQUEST_MASK = (1 << 20) | (1 << 19)  # substructure redirect and notify
+_FROM_PAGER = 2  # window managers honour activation requests that say so
+_XKB_CORE_KEYBOARD = 0x100
+_LOCK_MASK = 2
+_MAX_DESCENDANTS = 64
+
+
+class _ClientMessage(ctypes.Structure):
+    _fields_ = (
+        ("type", _int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", _bool),
+        ("display", _Display),
+        ("window", _Window),
+        ("message_type", _Atom),
+        ("format", _int),
+        ("data", ctypes.c_long * 5),
+    )
+
+
+class _Event(ctypes.Union):
+    _fields_ = (("client", _ClientMessage), ("pad", ctypes.c_long * 24))  # sizeof(XEvent)
+
+
+def _declare(library: Any, signatures: dict[str, tuple[Any, list[Any]]]) -> Any:
+    for name, (result, arguments) in signatures.items():
+        function = getattr(library, name)
+        function.restype, function.argtypes = result, arguments
+    return library
+
+
+class X11Native:
+    """The real system calls. One connection, used by one thread at a time."""
+
+    def __init__(
+        self,
+        *,
+        env: Mapping[str, str] = os.environ,
+        load: Callable[[str], Any] = ctypes.CDLL,
+        proc: str = "/proc",
+    ) -> None:
+        # XWayland also sets DISPLAY, and would only reach a few of the windows: check first.
+        if env.get("XDG_SESSION_TYPE", "").lower() == "wayland" or env.get("WAYLAND_DISPLAY"):
+            raise ComputerUnavailable(WAYLAND_UNSUPPORTED)
+        if not env.get("DISPLAY"):
+            raise ComputerUnavailable(_NO_SESSION)
+        try:
+            self._x11 = _declare(load("libX11.so.6"), _X11)
+            self._xtst = _declare(load("libXtst.so.6"), _XTST)
+        except OSError as error:
+            raise ComputerUnavailable(_NO_LIBRARIES) from error
+        self._proc = proc
+        self._lock = threading.RLock()
+        # Xlib's default handler ends the process, and windows vanish between two calls.
+        self._ignore_errors = _ErrorHandler(lambda display, event: 0)
+        self._x11.XSetErrorHandler(self._ignore_errors)
+        self._display = self._x11.XOpenDisplay(env["DISPLAY"].encode())
+        if not self._display:
+            raise ComputerUnavailable("Não foi possível conectar ao servidor X11.")
+        unused = [_int(), _int(), _int(), _int()]
+        if not self._xtst.XTestQueryExtension(self._display, *map(ctypes.byref, unused)):
+            raise ComputerUnavailable("O servidor X11 não tem a extensão XTEST.")
+        self._root = self._x11.XDefaultRootWindow(self._display)
+        self._screen = self._x11.XDefaultScreen(self._display)
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[Any]:
+        with self._lock:
+            # Again each time: the handler is global and screen capture installs its own.
+            self._x11.XSetErrorHandler(self._ignore_errors)
+            yield self._display
+
+    def screen_size(self) -> tuple[int, int]:
+        with self._locked() as display:
+            return (
+                self._x11.XDisplayWidth(display, self._screen),
+                self._x11.XDisplayHeight(display, self._screen),
+            )
+
+    def motion(self, x: int, y: int) -> None:
+        with self._locked() as display:
+            self._xtst.XTestFakeMotionEvent(display, self._screen, x, y, 0)
+            self._x11.XSync(display, False)
+
+    def button(self, number: int, down: bool) -> None:
+        with self._locked() as display:
+            self._xtst.XTestFakeButtonEvent(display, number, down, 0)
+            self._x11.XSync(display, False)
+
+    def key(self, keycode: int, down: bool) -> None:
+        with self._locked() as display:
+            self._xtst.XTestFakeKeyEvent(display, keycode, down, 0)
+            self._x11.XSync(display, False)
+
+    def keysym(self, name: str) -> int:
+        return int(self._x11.XStringToKeysym(name.encode()))
+
+    def keycode(self, keysym: int) -> int:
+        with self._locked() as display:
+            return int(self._x11.XKeysymToKeycode(display, keysym))
+
+    def _state(self, display: Any) -> ctypes.Array[ctypes.c_ubyte]:
+        state = (ctypes.c_ubyte * 32)()  # XkbStateRec: group first, modifiers at byte 6
+        self._x11.XkbGetState(display, _XKB_CORE_KEYBOARD, ctypes.byref(state))
+        return state
+
+    def keysym_at(self, keycode: int, level: int) -> int:
+        """What the key produces in the layout in use, without and with shift."""
+        with self._locked() as display:
+            group = self._state(display)[0]
+            return int(self._x11.XkbKeycodeToKeysym(display, keycode, group, level))
+
+    def caps_lock(self) -> bool:
+        with self._locked() as display:
+            return bool(self._state(display)[6] & _LOCK_MASK)
+
+    def spare_keycode(self) -> int | None:
+        """A key that produces nothing, free to be borrowed for one character."""
+        with self._locked() as display:
+            low, high, per = _int(), _int(), _int()
+            self._x11.XDisplayKeycodes(display, ctypes.byref(low), ctypes.byref(high))
+            count = high.value - low.value + 1
+            data = self._x11.XGetKeyboardMapping(display, low.value, count, ctypes.byref(per))
+            if not data:
+                return None
+            try:
+                symbols = ctypes.cast(data, ctypes.POINTER(_KeySym))[: count * per.value]
+            finally:
+                self._x11.XFree(data)
+            for index in reversed(range(count)):
+                if not any(symbols[index * per.value : (index + 1) * per.value]):
+                    return low.value + index
+            return None
+
+    def remap(self, keycode: int, keysym: int) -> None:
+        with self._locked() as display:
+            symbols = (_KeySym * 2)(keysym, keysym)
+            self._x11.XChangeKeyboardMapping(display, keycode, 2, symbols, 1)
+            self._x11.XSync(display, False)
+
+    def _atom(self, display: Any, name: str) -> int:
+        return int(self._x11.XInternAtom(display, name.encode(), False))
+
+    def _property(self, window: int, name: str) -> list[int] | bytes | None:
+        with self._locked() as display:
+            kind, size, count, after = _Atom(), _int(), ctypes.c_ulong(), ctypes.c_ulong()
+            data = ctypes.c_void_p()
+            status = self._x11.XGetWindowProperty(
+                display,
+                window,
+                self._atom(display, name),
+                0,
+                65536,
+                False,
+                0,  # any type
+                *map(ctypes.byref, (kind, size, count, after, data)),
+            )
+            if status != 0 or not data.value:
+                return None
+            try:
+                if size.value == 32:  # delivered as an array of C longs
+                    return ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))[: count.value]
+                return ctypes.string_at(data.value, count.value) if size.value == 8 else None
+            finally:
+                self._x11.XFree(data)
+
+    def _numbers(self, window: int, name: str) -> list[int]:
+        value = self._property(window, name)
+        return value if isinstance(value, list) else []
+
+    def active_window(self) -> int:
+        return next(iter(self._numbers(self._root, "_NET_ACTIVE_WINDOW")), 0)
+
+    def clients(self) -> list[int]:
+        return self._numbers(self._root, "_NET_CLIENT_LIST")
+
+    def title(self, window: int) -> str:
+        for name in ("_NET_WM_NAME", "WM_NAME"):
+            value = self._property(window, name)
+            if isinstance(value, bytes):
+                return value.decode("utf-8", "replace")
+        return ""
+
+    def window_at(self, x: int, y: int) -> int:
+        """Child of the root window on top at the point; 0 is the desktop itself."""
+        with self._locked() as display:
+            to_x, to_y, child = _int(), _int(), _Window()
+            self._x11.XTranslateCoordinates(
+                display, self._root, self._root, x, y, *map(ctypes.byref, (to_x, to_y, child))
+            )
+            return child.value
+
+    def _children(self, window: int) -> list[int]:
+        with self._locked() as display:
+            root, parent, count = _Window(), _Window(), _uint()
+            data = ctypes.c_void_p()
+            references = map(ctypes.byref, (root, parent, data, count))
+            if not self._x11.XQueryTree(display, window, *references) or not data.value:
+                return []
+            try:
+                return ctypes.cast(data, ctypes.POINTER(_Window))[: count.value]
+            finally:
+                self._x11.XFree(data)
+
+    def pid_of(self, window: int) -> int | None:
+        """Process of the application window in ``window``, past the window manager's frame."""
+        if not window:
+            return None
+        pending, client = [window], window
+        for candidate in pending:  # grows while it is walked: breadth first
+            if self._property(candidate, "WM_STATE") is not None:  # ICCCM: the client window
+                client = candidate
+                break
+            if len(pending) < _MAX_DESCENDANTS:
+                pending += self._children(candidate)
+        return next(iter(self._numbers(client, "_NET_WM_PID")), None)
+
+    def process_name(self, pid: int | None) -> str | None:
+        if pid is None:
+            return None
+        try:
+            executable = os.readlink(f"{self._proc}/{pid}/exe")
+        except OSError:
+            return None
+        return os.path.basename(executable.removesuffix(" (deleted)"))
+
+    def activate(self, window: int) -> None:
+        with self._locked() as display:
+            event = _Event()
+            message = event.client
+            message.type, message.format, message.window = _CLIENT_MESSAGE, 32, window
+            message.message_type = self._atom(display, "_NET_ACTIVE_WINDOW")
+            message.data[0] = _FROM_PAGER
+            self._x11.XSendEvent(display, self._root, False, _WM_REQUEST_MASK, ctypes.byref(event))
+            self._x11.XSync(display, False)
+
+
+# Window switching, launchers, window menu, and everything on Super or Ctrl+Alt.
+_SYSTEM_SHORTCUTS = tuple(
+    (frozenset({modifier}), key)
+    for modifier, keys in (("alt", ("tab", "escape", "space", "f1", "f2")), ("ctrl", ("escape",)))
+    for key in keys
+)
+_KEY_NAMES = {
+    "enter": "Return", "tab": "Tab", "escape": "Escape", "backspace": "BackSpace",
+    "delete": "Delete", "space": "space", "up": "Up", "down": "Down", "left": "Left",
+    "right": "Right", "home": "Home", "end": "End", "pageup": "Prior", "pagedown": "Next",
+}  # fmt: skip
+_MODIFIER_NAMES = {"ctrl": "Control_L", "shift": "Shift_L", "alt": "Alt_L", "cmd": "Super_L"}
+_BUTTONS = {"left": 1, "right": 3}
+_WHEEL = {"up": 4, "down": 5, "left": 6, "right": 7}
+_REMAP_DELAY_S = 0.02  # applications read a new keyboard mapping when they get to it
+
+# Programs that run something else: naming one does not say which application it is.
+_WRAPPERS = frozenset(
+    [
+        "env",
+        "sh",
+        "bash",
+        "dbus-launch",
+        "flatpak",
+        "snap",
+        "gio",
+        "gtk-launch",
+        "xdg-open",
+        "python",
+        "python3",
+        "java",
+        "wine",
+    ]
+)
+
+
+@dataclass(frozen=True)
+class _Entry:
+    path: Path
+    name: str
+    program: str
+
+
+def _keysym(char: str) -> int:
+    code = ord(char)  # Latin-1 keysyms are the code points; the rest have their own range
+    return code if 0x20 <= code <= 0x7E or 0xA0 <= code <= 0xFF else 0x01000000 | code
+
+
+def _run(argv: list[str]) -> int:
+    quiet = subprocess.DEVNULL
+    return subprocess.run(  # noqa: S603 - fixed program and an installed desktop entry
+        argv, stdin=quiet, stdout=quiet, stderr=quiet, timeout=15, check=False
+    ).returncode
+
+
+def _read_entry(path: Path) -> _Entry | None:
+    parser = configparser.RawConfigParser(strict=False, delimiters=("=",))
+    try:
+        parser.read_string(path.read_text(encoding="utf-8", errors="replace"))
+        section = parser["Desktop Entry"]
+        words = shlex.split(section.get("exec", ""))
+    except (OSError, ValueError, KeyError, configparser.Error):
+        return None
+    hidden = section.get("hidden", "").lower() == "true"
+    if section.get("type") != "Application" or hidden or not words:
+        return None
+    return _Entry(path, section.get("name", path.stem)[:80], os.path.basename(words[0]))
+
+
+class LinuxBackend:
+    def __init__(
+        self,
+        native: Any = None,
+        *,
+        env: Mapping[str, str] = os.environ,
+        run: Callable[[list[str]], int] = _run,
+        which: Callable[[str], str | None] = shutil.which,
+    ) -> None:
+        self._native: Any = native if native is not None else X11Native()
+        self._env = env
+        self._run = run
+        self._which = which
+
+    def _name_of(self, window: int) -> str | None:
+        name = self._native.process_name(self._native.pid_of(window))
+        return None if name is None else str(name)
+
+    def frontmost_app(self) -> AppInfo:
+        window = self._native.active_window()
+        name = self._name_of(window) if window else None
+        if name is None:
+            raise ComputerUnavailable("Não foi possível identificar o app em primeiro plano.")
+        return AppInfo(name, None)
+
+    def accessibility_granted(self) -> bool:
+        return True
+
+    def screen_size(self) -> tuple[int, int]:
+        width, height = self._native.screen_size()
+        return width, height
+
+    def window_owner_at(self, x: int, y: int) -> str | None:
+        # Never ``None``: a click on something unidentified is refused too.
+        window = self._native.window_at(x, y)
+        if not window:
+            return "área de trabalho"
+        return self._name_of(window) or "janela não identificada"
+
+    def is_system_shortcut(self, key: str, modifiers: Sequence[str] = ()) -> bool:
+        return (
+            "cmd" in modifiers
+            or {"ctrl", "alt"} <= set(modifiers)  # virtual terminals, terminal, workspaces
+            or matches_shortcut(_SYSTEM_SHORTCUTS, key, modifiers)
+        )
+
+    def click(self, x: int, y: int, *, button: str = "left", double: bool = False) -> None:
+        validate_button(button)
+        self._native.motion(x, y)
+        for _ in range(2 if double else 1):
+            self._tap_button(_BUTTONS[button])
+
+    def move(self, x: int, y: int) -> None:
+        self._native.motion(x, y)
+
+    def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
+        validate_direction(direction)
+        self._native.motion(x, y)
+        for _ in range(amount):
+            self._tap_button(_WHEEL[direction])
+
+    def drag(self, path: Sequence[tuple[int, int]], duration: float) -> None:
+        self._native.motion(*path[0])
+        self._native.button(_BUTTONS["left"], True)
+        try:
+            for point in path[1:]:
+                time.sleep(duration / (len(path) - 1))
+                self._native.motion(*point)
+        finally:
+            self._native.button(_BUTTONS["left"], False)  # never leave the button held
+
+    def _tap_button(self, number: int) -> None:
+        self._native.button(number, True)
+        self._native.button(number, False)
+
+    def _locate(self, keysym: int) -> tuple[int, bool]:
+        """(keycode, needs shift) in the current layout; keycode 0 if it takes more than that."""
+        keycode = self._native.keycode(keysym) if keysym else 0
+        if keycode:
+            for level, shift in ((0, False), (1, True)):
+                if self._native.keysym_at(keycode, level) == keysym:
+                    return keycode, shift
+        return 0, False
+
+    def _tap(self, keycode: int, modifiers: Sequence[int] = ()) -> None:
+        held: list[int] = []
+        try:
+            for code in (*modifiers, keycode):
+                self._native.key(code, True)
+                held.append(code)
+        finally:
+            for code in reversed(held):
+                self._native.key(code, False)
+
+    def _modifier(self, name: str) -> int:
+        keycode = self._native.keycode(self._native.keysym(_MODIFIER_NAMES[name]))
+        if not keycode:
+            raise ValueError(f"o teclado não tem a tecla {name}")
+        return int(keycode)
+
+    def type_text(self, text: str) -> None:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if any(unicodedata.category(c) in ("Cc", "Cs") and c not in "\n\t" for c in text):
+            raise ValueError("o texto tem caracteres de controle que não podem ser digitados")
+        named = {"\n": "Return", "\t": "Tab"}
+        keys = []
+        for char in text:
+            keysym = self._native.keysym(named[char]) if char in named else _keysym(char)
+            keys.append((char, keysym, *self._locate(keysym)))
+        spare = 0
+        if any(not keycode for _, _, keycode, _ in keys):  # checked before anything is typed
+            found = self._native.spare_keycode()
+            if found is None:
+                raise ValueError("sem tecla livre para digitar caracteres fora do layout")
+            spare = int(found)
+        caps = self._native.caps_lock()
+        shift_key = self._modifier("shift") if any(shift or caps for *_, shift in keys) else 0
+        borrowed = False
+        try:
+            for char, keysym, keycode, shift in keys:
+                if keycode:
+                    shifted = shift != (caps and char.isalpha())
+                    self._tap(keycode, [shift_key] if shifted else [])
+                    continue
+                self._native.remap(spare, keysym)
+                borrowed = True
+                time.sleep(_REMAP_DELAY_S)
+                self._tap(spare)
+                time.sleep(_REMAP_DELAY_S)
+        finally:
+            if borrowed:
+                self._native.remap(spare, 0)
+
+    def press_key(self, key: str, modifiers: Sequence[str] = ()) -> None:
+        key, names = validate_key(key, modifiers)
+        if key in SPECIAL_KEYS:
+            keysym = self._native.keysym(_KEY_NAMES.get(key, key.upper()))  # f1 -> F1
+        else:
+            keysym = _keysym(key.lower() if names else key)
+        keycode, shift = self._locate(keysym)
+        if not keycode:
+            if key in SPECIAL_KEYS:
+                raise ValueError(f"o teclado não tem a tecla {key}")
+            if names:
+                raise ValueError(f"key {key!r} cannot be combined with modifiers")
+            self.type_text(key)
+            return
+        if shift and "shift" not in names:
+            names = (*names, "shift")
+        self._tap(keycode, [self._modifier(name) for name in names])
+
+    # --- applications ------------------------------------------------------------------------
+
+    def _entries(self) -> dict[str, _Entry]:
+        """Installed applications by desktop entry id. The system's come first, so that a file
+        written in the user's folder cannot take the place of one."""
+        home = self._env.get("HOME") or os.path.expanduser("~")
+        roots = (self._env.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+        roots.append(self._env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"))
+        entries: dict[str, _Entry] = {}
+        for root in filter(os.path.isabs, roots):
+            for path in sorted(Path(root, "applications").glob("*.desktop")):
+                if path.stem not in entries and (entry := _read_entry(path)):
+                    entries[path.stem] = entry
+        return entries
+
+    def _entry(self, identifier: str) -> _Entry:
+        entries = self._entries()
+        if found := entries.get(identifier):
+            return found
+        named = (
+            []
+            if identifier in _WRAPPERS
+            else [e for e in entries.values() if e.program == identifier]
+        )
+        if len(named) > 1:
+            raise ValueError(f"nome ambíguo: {identifier}; use o id da entrada .desktop")
+        if not named:
+            raise ValueError(f"app não encontrado: {identifier}")
+        return named[0]
+
+    def find_app(self, identifier: str) -> AppInfo:
+        _require_identifier(identifier)
+        return AppInfo(self._entry(identifier).name, identifier)
+
+    def open_app(self, app: AppInfo) -> None:
+        gio = self._which("gio")
+        if gio is None:
+            raise ComputerUnavailable("Programa `gio` não encontrado (pacote libglib2.0-bin).")
+        try:
+            code = self._run([gio, "launch", str(self._entry(app.bundle_id or app.name).path)])
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            raise ComputerUnavailable(f"Não foi possível abrir {app.name}.") from error
+        if code != 0:
+            raise ComputerUnavailable(f"Não foi possível abrir {app.name} (gio: {code}).")
+
+    def _window_of(self, process: str) -> int | None:
+        windows = self._native.clients()
+        return next((int(w) for w in windows if self._name_of(w) == process), None)
+
+    def running_app(self, identifier: str) -> AppInfo:
+        _require_identifier(identifier)
+        if self._window_of(identifier) is None:
+            raise ValueError(f"o app não está aberto: {identifier}")
+        return AppInfo(identifier, None)
+
+    def focus_app(self, app: AppInfo) -> None:
+        window = self._window_of(app.name)
+        if window is None:
+            raise ComputerUnavailable(f"O app {app.name} não está mais aberto.")
+        self._native.activate(window)
+
+    def list_windows(self) -> list[WindowInfo]:
+        found = []
+        for window in self._native.clients():
+            if name := self._name_of(window):
+                found.append(WindowInfo(AppInfo(name, None), str(self._native.title(window))))
+        return found
+
+
+def _require_identifier(identifier: str) -> None:
+    if not APP_ID.fullmatch(identifier):
+        raise ValueError("identificador de app inválido")

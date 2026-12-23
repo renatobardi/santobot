@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from santobot.computer import macos, windows
+from santobot.computer import linux, macos, windows
 from santobot.computer.backend import (
     ComputerUnavailable,
     load_backend,
@@ -62,7 +62,12 @@ def test_button() -> None:
 
 def test_unsupported_platform() -> None:
     with pytest.raises(ComputerUnavailable, match="não é suportado"):
-        load_backend("linux")
+        load_backend("freebsd14")
+
+
+def test_linux_loads_x11_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(linux, "X11Native", object)
+    assert isinstance(load_backend("linux"), linux.LinuxBackend)
 
 
 def test_darwin_loads_mac_backend(monkeypatch: pytest.MonkeyPatch) -> None:

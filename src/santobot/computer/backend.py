@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
@@ -15,6 +16,8 @@ SPECIAL_KEYS = frozenset(
 MODIFIERS = ("cmd", "ctrl", "alt", "shift")
 BUTTONS = ("left", "right")
 DIRECTIONS = ("up", "down", "left", "right")
+# Bundle id, exe name or desktop entry id: no path, URL, argument or shell syntax can match.
+APP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
 MISSING_EXTRA = "Instale o extra de controle do computador: pip install 'santobot[computer]'."
 
 
@@ -121,6 +124,11 @@ def load_backend(platform: str = sys.platform) -> InputBackend:
         from santobot.computer.windows import WindowsBackend
 
         return WindowsBackend()
+    if platform == "linux":
+        from santobot.computer.linux import LinuxBackend
+
+        return LinuxBackend()
     raise ComputerUnavailable(
-        f"O controle do computador não é suportado em {platform!r}; use macOS ou Windows."
+        f"O controle do computador não é suportado em {platform!r}; "
+        "use macOS, Windows ou Linux com X11."
     )

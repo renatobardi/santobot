@@ -107,8 +107,17 @@ def fake_mss(
     return grabbed
 
 
+def test_on_linux_the_image_covers_the_whole_x_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """X11 pointer coordinates span every monitor: a crop would put clicks elsewhere."""
+    grabbed = fake_mss(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "linux")
+    capture_png()
+    assert grabbed == [{"n": 0}]
+
+
 def test_grabs_the_primary_monitor(monkeypatch: pytest.MonkeyPatch) -> None:
     grabbed = fake_mss(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "darwin")
     assert png_size(capture_png()) == (2, 1)
     assert grabbed == [{"n": 2, "is_primary": True}]
 

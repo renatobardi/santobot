@@ -1,9 +1,9 @@
 """The ``santo_screen_*`` tools.
 
 Every call is scoped to the application in front: the gate is asked for ``App(<bundle id>)``
-(the process exe name on Windows, or the app name when there is no bundle id), so permission
-rules should use the bundle id on macOS and the exe name on Windows. Apps outside the agent's
-rules wait for a human. An app that passes the gate stays approved for that agent until the
+(the process exe name on Windows and Linux, or the app name when there is no bundle id), so
+permission rules should use the bundle id on macOS and the exe name elsewhere. Apps outside the
+agent's rules wait for a human. An app that passes the gate stays approved for that agent until the
 process ends or ``forget_agent`` is called, and nothing happens if another app is in front by the
 time the action would run. System-wide shortcuts are refused outright, and so is a click on a
 window that is not the approved app's (Dock, menu bar, another app), whenever the backend can
@@ -25,13 +25,13 @@ import itertools
 import json
 import math
 import os
-import re
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from santobot.audit import Audit
 from santobot.computer.backend import (
+    APP_ID,
     BUTTONS,
     DIRECTIONS,
     MODIFIERS,
@@ -57,17 +57,16 @@ _DRAG_STEPS = 20
 _CORNER = 2  # screen points
 _MAX_WINDOWS = 100
 _MAX_TITLE = 200
-# Bundle id, exe name or desktop entry id: no path, URL, argument or shell syntax can match.
-_APP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
 _APP_NOTE = (
-    " app is a bundle id on macOS, an exe name such as notepad.exe on Windows. Never a path, "
-    "a URL, a document or arguments. Apps without an App(...) permission rule wait for human "
-    "approval."
+    " app is a bundle id on macOS, an exe name such as notepad.exe on Windows, a desktop entry "
+    "id or program name on Linux. Never a path, a URL, a document or arguments. Apps without "
+    "an App(...) permission rule wait for human approval."
 )
 _SCOPE_NOTE = (
     " Acts on the application in front; apps without an App(...) permission rule (bundle id "
-    "on macOS, exe name on Windows) wait for human approval, once per session. If another app "
-    "is in front after approval, ask the user to bring the approved one back and retry."
+    "on macOS, exe name on Windows, program name on Linux) wait for human approval, once per "
+    "session. If another app is in front after approval, ask the user to bring the approved one "
+    "back and retry."
 )
 
 
@@ -213,7 +212,7 @@ class ComputerController:
         return f"Asked the system to bring {app.name} to the front."
 
     def _lookup(self, find: Callable[[str], AppInfo], identifier: str) -> AppInfo:
-        if not _APP_ID.fullmatch(identifier):
+        if not APP_ID.fullmatch(identifier):
             raise ToolError("identificador de app inválido: não use caminho, URL nem argumentos")
         try:
             return find(identifier)
@@ -424,7 +423,8 @@ def register_computer_tools(registry: ToolRegistry, controller: ComputerControll
     tools = (
         (
             "santo_screen_capture",
-            "Take a screenshot of the primary monitor. Returns the path of the PNG file.",
+            "Take a screenshot of the primary monitor (on Linux, of the whole X screen). "
+            "Returns the path of the PNG file.",
             _schema({}),
             controller.capture,
         ),

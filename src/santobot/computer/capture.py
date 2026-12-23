@@ -1,4 +1,4 @@
-"""Screen capture of the primary monitor as PNG."""
+"""Screen capture as PNG: the primary monitor, or the whole X screen on Linux."""
 
 from __future__ import annotations
 
@@ -84,6 +84,9 @@ def _grab_primary() -> tuple[bytes, int, int]:
                     "Não há nenhum monitor ativo (tela desligada ou bloqueada)."
                 )
             primary = next((m for m in monitors if m.get("is_primary")), monitors[0])
+            if sys.platform == "linux":
+                # X11 pointer coordinates span all monitors, so the image has to as well.
+                primary = screen.monitors[0]
             shot = screen.grab(primary)
             return bytes(shot.bgra), shot.width, shot.height
     except mss.ScreenShotError as error:

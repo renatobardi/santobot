@@ -1,0 +1,702 @@
+"""LinuxBackend and its ctypes layer against fakes: no display is opened and nothing is sent."""
+
+from __future__ import annotations
+
+import ctypes
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, ClassVar
+
+import pytest
+
+from santobot.computer import linux
+from santobot.computer.backend import AppInfo, ComputerUnavailable, WindowInfo
+
+X11_ENV = {"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"}
+
+
+# --- the fake libraries --------------------------------------------------------------------------
+
+
+class Function:
+    """Stands for a C function: accepts a signature and checks arguments against it."""
+
+    def __init__(self, name: str, calls: list[tuple[Any, ...]], result: Any) -> None:
+        self.name, self.calls, self.result = name, calls, result
+        self.argtypes: list[Any] | None = None
+        self.restype: Any = ctypes.c_int
+
+    def __call__(self, *args: Any) -> Any:
+        assert self.argtypes is not None, f"{self.name} has no declared signature"
+        assert len(args) == len(self.argtypes), self.name
+        for kind, value in zip(self.argtypes, args, strict=True):
+            if not hasattr(value, "_obj"):  # byref() results pass as they are
+                kind.from_param(value)  # raises on a value that cannot be marshalled
+        self.calls.append((self.name, *args))
+        return self.result(*args) if callable(self.result) else self.result
+
+
+class Library:
+    def __init__(self, calls: list[tuple[Any, ...]], **results: Any) -> None:
+        self.calls, self.results = calls, results
+        self.functions: dict[str, Function] = {}
+
+    def __getattr__(self, name: str) -> Function:
+        if name not in self.functions:
+            self.functions[name] = Function(name, self.calls, self.results.get(name, 1))
+        return self.functions[name]
+
+
+class Server:
+    """What the fake libX11 knows: windows, their properties and their place in the tree."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+        self.atoms: list[bytes] = []
+        self.properties: dict[tuple[int, str], tuple[int, Any]] = {}
+        self.children: dict[int, list[int]] = {}
+        self.under_point = 0
+        self.alive: list[Any] = []  # buffers handed out, kept until the test ends
+        self.freed = 0
+        self.x11 = Library(
+            self.calls,
+            XOpenDisplay=1234,
+            XDefaultRootWindow=1,
+            XDefaultScreen=0,
+            XDisplayWidth=1920,
+            XDisplayHeight=1080,
+            XInternAtom=self.intern,
+            XGetWindowProperty=self.get_property,
+            XQueryTree=self.query_tree,
+            XTranslateCoordinates=self.translate,
+            XFree=self.free,
+        )
+        self.xtst = Library(self.calls)
+
+    def intern(self, display: int, name: bytes, only_if_exists: int) -> int:
+        if name not in self.atoms:
+            self.atoms.append(name)
+        return 100 + self.atoms.index(name)
+
+    def get_property(self, display: int, window: int, atom: int, *rest: Any) -> int:
+        *_, kind, fmt, count, _after, data = rest
+        found = self.properties.get((window, self.atoms[atom - 100].decode()))
+        if found is None:
+            return 0  # Success, with no data
+        fmt._obj.value, value = found
+        kind._obj.value = 1
+        count._obj.value = len(value)
+        if found[0] == 32:
+            buffer: Any = (ctypes.c_ulong * len(value))(*value)
+        else:
+            buffer = ctypes.create_string_buffer(value, len(value) + 1)
+        self.alive.append(buffer)
+        data._obj.value = ctypes.addressof(buffer)
+        return 0
+
+    def query_tree(
+        self, display: int, window: int, root: Any, parent: Any, children: Any, count: Any
+    ) -> int:
+        ids = self.children.get(window, [])
+        count._obj.value = len(ids)
+        if ids:
+            buffer = (ctypes.c_ulong * len(ids))(*ids)
+            self.alive.append(buffer)
+            children._obj.value = ctypes.addressof(buffer)
+        return 1
+
+    def translate(self, *args: Any) -> int:
+        args[-1]._obj.value = self.under_point
+        return 1
+
+    def free(self, pointer: Any) -> int:
+        self.freed += 1
+        return 1
+
+    def native(self, tmp_path: Path, env: dict[str, str] | None = None) -> linux.X11Native:
+        libraries = {"libX11.so.6": self.x11, "libXtst.so.6": self.xtst}
+        return linux.X11Native(
+            env=env or X11_ENV, load=libraries.__getitem__, proc=str(tmp_path / "proc")
+        )
+
+    def named(self, name: str) -> list[tuple[Any, ...]]:
+        return [call[1:] for call in self.calls if call[0] == name]
+
+
+def process(tmp_path: Path, pid: int, executable: str) -> None:
+    directory = tmp_path / "proc" / str(pid)
+    directory.mkdir(parents=True)
+    (directory / "exe").symlink_to(executable)
+
+
+# --- what stops it from working ------------------------------------------------------------------
+
+
+def never(name: str) -> Any:
+    raise AssertionError(f"loaded {name}")
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0"},
+        {"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0"},
+    ],
+)
+def test_wayland_is_not_supported(env: dict[str, str]) -> None:
+    with pytest.raises(ComputerUnavailable, match=r"Wayland.*X11"):
+        linux.X11Native(env=env, load=never)
+
+
+def test_without_an_x_session() -> None:
+    with pytest.raises(ComputerUnavailable, match="X11"):
+        linux.X11Native(env={}, load=never)
+
+
+def test_missing_library() -> None:
+    def load(name: str) -> Any:
+        raise OSError(name)
+
+    with pytest.raises(ComputerUnavailable, match=r"libX11.*libXtst.*X11"):
+        linux.X11Native(env=X11_ENV, load=load)
+
+
+@pytest.mark.parametrize(
+    ("library", "function", "message"),
+    [("x11", "XOpenDisplay", "conectar"), ("xtst", "XTestQueryExtension", "XTEST")],
+)
+def test_display_or_extension_unavailable(
+    tmp_path: Path, library: str, function: str, message: str
+) -> None:
+    server = Server()
+    getattr(server, library).results[function] = 0
+    with pytest.raises(ComputerUnavailable, match=message):
+        server.native(tmp_path)
+
+
+# --- marshalling ---------------------------------------------------------------------------------
+
+
+def test_opens_the_display_of_the_session(tmp_path: Path) -> None:
+    server = Server()
+    server.native(tmp_path)
+    assert server.named("XOpenDisplay") == [(b":0",)]
+    # Without a handler of our own, Xlib ends the process when a window disappears.
+    assert server.named("XSetErrorHandler")
+
+
+def test_input_calls(tmp_path: Path) -> None:
+    server = Server()
+    native = server.native(tmp_path)
+    assert native.screen_size() == (1920, 1080)
+    native.motion(10, 20)
+    native.button(3, True)
+    native.key(38, False)
+    assert server.named("XTestFakeMotionEvent") == [(1234, 0, 10, 20, 0)]
+    assert server.named("XTestFakeButtonEvent") == [(1234, 3, 1, 0)]
+    assert server.named("XTestFakeKeyEvent") == [(1234, 38, 0, 0)]
+    assert len(server.named("XSync")) == 3
+
+
+def test_active_window_clients_and_titles(tmp_path: Path) -> None:
+    server = Server()
+    native = server.native(tmp_path)
+    assert native.active_window() == 0
+    assert native.clients() == []
+    server.properties = {
+        (1, "_NET_ACTIVE_WINDOW"): (32, [50]),
+        (1, "_NET_CLIENT_LIST"): (32, [50, 60]),
+        (50, "_NET_WM_NAME"): (8, "ação".encode()),
+        (60, "WM_NAME"): (8, b"old\xff"),
+    }
+    assert native.active_window() == 50
+    assert native.clients() == [50, 60]
+    assert [native.title(w) for w in (50, 60, 70)] == ["ação", "old\ufffd", ""]
+    assert server.freed == 4  # every property the server allocated
+
+
+def test_pid_is_the_one_of_the_client_window_inside_the_frame(tmp_path: Path) -> None:
+    server = Server()
+    native = server.native(tmp_path)
+    server.children = {40: [41], 41: [42]}
+    server.properties = {
+        (40, "_NET_WM_PID"): (32, [999]),  # the window manager's frame
+        (42, "WM_STATE"): (32, [1, 0]),
+        (42, "_NET_WM_PID"): (32, [77]),
+        (80, "_NET_WM_PID"): (32, [88]),  # a menu: no frame, no WM_STATE
+    }
+    assert native.pid_of(40) == 77
+    assert native.pid_of(80) == 88
+    assert native.pid_of(90) is None
+    assert native.pid_of(0) is None
+
+
+def test_window_at_a_point(tmp_path: Path) -> None:
+    server = Server()
+    native = server.native(tmp_path)
+    server.under_point = 40
+    assert native.window_at(5, 6) == 40
+    [call] = server.named("XTranslateCoordinates")
+    assert call[:5] == (1234, 1, 1, 5, 6)
+
+
+def test_process_name_comes_from_the_executable(tmp_path: Path) -> None:
+    native = Server().native(tmp_path)
+    process(tmp_path, 7, "/usr/bin/gedit")
+    process(tmp_path, 8, "/opt/app/tool (deleted)")
+    assert native.process_name(7) == "gedit"
+    assert native.process_name(8) == "tool"
+    assert native.process_name(9) is None
+    assert native.process_name(None) is None
+
+
+def test_keyboard_lookups(tmp_path: Path) -> None:
+    server = Server()
+    native = server.native(tmp_path)
+    server.x11.functions.clear()
+
+    def state(display: int, device: int, out: Any) -> int:
+        out._obj[0], out._obj[6] = 1, 2  # second layout, caps lock on
+        return 0
+
+    def mapping(display: int, first: int, count: int, per: Any) -> int:
+        per._obj.value = 2
+        buffer = (ctypes.c_ulong * (count * 2))(*([5] * (count * 2)))
+        buffer[(200 - first) * 2] = buffer[(200 - first) * 2 + 1] = 0
+        server.alive.append(buffer)
+        return ctypes.addressof(buffer)
+
+    def limits(display: int, low: Any, high: Any) -> int:
+        low._obj.value, high._obj.value = 8, 255
+        return 1
+
+    server.x11.results.update(
+        XStringToKeysym=0xFF0D,
+        XKeysymToKeycode=36,
+        XkbKeycodeToKeysym=0x61,
+        XkbGetState=state,
+        XDisplayKeycodes=limits,
+        XGetKeyboardMapping=mapping,
+    )
+    native = server.native(tmp_path)
+    assert native.keysym("Return") == 0xFF0D
+    assert native.keycode(0xFF0D) == 36
+    assert native.keysym_at(36, 1) == 0x61
+    assert server.named("XStringToKeysym") == [(b"Return",)]
+    assert server.named("XkbKeycodeToKeysym") == [(1234, 36, 1, 1)]  # group, then level
+    assert native.caps_lock() is True
+    assert native.spare_keycode() == 200
+    native.remap(200, 0x1F600)
+    [(_, code, per, symbols, count)] = server.named("XChangeKeyboardMapping")
+    assert (code, per, list(symbols), count) == (200, 2, [0x1F600, 0x1F600], 1)
+
+
+def test_activate_asks_the_window_manager(tmp_path: Path) -> None:
+    server = Server()
+    sent: list[tuple[int, int, int, list[int]]] = []
+
+    def send(display: int, root: int, propagate: int, mask: int, event: Any) -> int:
+        message = event._obj.client
+        sent.append((root, mask, message.window, list(message.data)))
+        assert (message.type, message.format) == (33, 32)
+        return 1
+
+    server.x11.results["XSendEvent"] = send
+    server.native(tmp_path).activate(50)
+    assert sent == [(1, 0x180000, 50, [2, 0, 0, 0, 0])]
+
+
+# --- the backend over a fake native layer --------------------------------------------------------
+
+
+class FakeNative:
+    NAMED: ClassVar[dict[str, int]] = {
+        "Return": 0xFF0D, "Tab": 0xFF09, "Escape": 0xFF1B, "space": 0x20, "Prior": 0xFF55,
+        "F5": 0xFFC2, "Control_L": 0xFFE3, "Shift_L": 0xFFE1, "Alt_L": 0xFFE9,
+        "Super_L": 0xFFEB,
+    }  # fmt: skip
+
+    def __init__(self) -> None:
+        self.events: list[tuple[Any, ...]] = []
+        # keysym -> (keycode, level) on a small US-like layout
+        self.layout = {ord("a"): (38, 0), ord("A"): (38, 1), ord("1"): (10, 0), ord("!"): (10, 1)}
+        for code, sym in enumerate(self.NAMED.values(), start=60):
+            self.layout[sym] = (code, 0)
+        self.spare: int | None = 200
+        self.caps = False
+        self.windows: dict[int, tuple[int, str]] = {50: (7, "notes.txt"), 60: (8, "shell")}
+        self.names: dict[int, str] = {7: "gedit", 8: "xterm"}
+        self.front = 50
+        self.under = 50
+
+    def screen_size(self) -> tuple[int, int]:
+        return (1920, 1080)
+
+    def motion(self, x: int, y: int) -> None:
+        self.events.append(("motion", x, y))
+
+    def button(self, number: int, down: bool) -> None:
+        self.events.append(("button", number, down))
+
+    def key(self, keycode: int, down: bool) -> None:
+        self.events.append(("key", keycode, down))
+
+    def keysym(self, name: str) -> int:
+        return self.NAMED.get(name, 0)
+
+    def keycode(self, keysym: int) -> int:
+        return self.layout.get(keysym, (0, 0))[0]
+
+    def keysym_at(self, keycode: int, level: int) -> int:
+        return next((s for s, place in self.layout.items() if place == (keycode, level)), 0)
+
+    def caps_lock(self) -> bool:
+        return self.caps
+
+    def spare_keycode(self) -> int | None:
+        return self.spare
+
+    def remap(self, keycode: int, keysym: int) -> None:
+        self.events.append(("remap", keycode, keysym))
+
+    def active_window(self) -> int:
+        return self.front
+
+    def clients(self) -> list[int]:
+        return list(self.windows)
+
+    def window_at(self, x: int, y: int) -> int:
+        return self.under
+
+    def pid_of(self, window: int) -> int | None:
+        return self.windows[window][0] if window in self.windows else None
+
+    def process_name(self, pid: int | None) -> str | None:
+        return None if pid is None else self.names.get(pid)
+
+    def title(self, window: int) -> str:
+        return self.windows[window][1]
+
+    def activate(self, window: int) -> None:
+        self.events.append(("activate", window))
+
+
+def make(**options: Any) -> tuple[linux.LinuxBackend, FakeNative]:
+    native = FakeNative()
+    return linux.LinuxBackend(native, **options), native
+
+
+def tap(code: int) -> list[tuple[Any, ...]]:
+    return [("key", code, True), ("key", code, False)]
+
+
+def test_reads() -> None:
+    backend, native = make()
+    assert backend.frontmost_app() == AppInfo("gedit", None)
+    assert backend.screen_size() == (1920, 1080)
+    assert backend.accessibility_granted() is True
+    assert backend.list_windows() == [
+        WindowInfo(AppInfo("gedit", None), "notes.txt"),
+        WindowInfo(AppInfo("xterm", None), "shell"),
+    ]
+    native.names = {}
+    assert backend.list_windows() == []
+    with pytest.raises(ComputerUnavailable):
+        backend.frontmost_app()
+
+
+def test_who_is_under_the_pointer_is_never_unknown() -> None:
+    """The click of the other platforms lets an unknown owner through: here nothing does."""
+    backend, native = make()
+    assert backend.window_owner_at(1, 2) == "gedit"
+    native.under = 0
+    assert backend.window_owner_at(1, 2) == "área de trabalho"
+    native.under = 99
+    assert backend.window_owner_at(1, 2) == "janela não identificada"
+
+
+def test_click_scroll_move_drag() -> None:
+    backend, native = make()
+    backend.click(1, 2, button="right", double=True)
+    pressed = [("button", 3, True), ("button", 3, False)]
+    assert native.events == [("motion", 1, 2), *pressed, *pressed]
+    native.events.clear()
+    backend.move(3, 4)
+    backend.scroll(5, 6, "down", 2)
+    notch = [("button", 5, True), ("button", 5, False)]
+    assert native.events == [("motion", 3, 4), ("motion", 5, 6), *notch, *notch]
+    native.events.clear()
+    backend.drag([(1, 1), (2, 2), (3, 3)], 0.0)
+    assert native.events == [
+        ("motion", 1, 1),
+        ("button", 1, True),
+        ("motion", 2, 2),
+        ("motion", 3, 3),
+        ("button", 1, False),
+    ]
+
+
+@pytest.mark.parametrize(("direction", "button"), [("up", 4), ("left", 6), ("right", 7)])
+def test_wheel_buttons(direction: str, button: int) -> None:
+    backend, native = make()
+    backend.scroll(0, 0, direction, 1)
+    assert native.events[1:] == [("button", button, True), ("button", button, False)]
+
+
+def test_drag_releases_the_button_if_it_fails_midway() -> None:
+    backend, native = make()
+
+    def failing(x: int, y: int) -> None:
+        if x == 2:
+            raise RuntimeError("boom")
+
+    native.motion = failing  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        backend.drag([(1, 1), (2, 2)], 0.0)
+    assert native.events == [("button", 1, True), ("button", 1, False)]
+
+
+def test_type_on_the_layout() -> None:
+    backend, native = make()
+    backend.type_text("aA!\r\n\t")
+    shift = 67
+    assert native.events == [
+        *tap(38),
+        ("key", shift, True), *tap(38), ("key", shift, False),
+        ("key", shift, True), *tap(10), ("key", shift, False),
+        *tap(60),
+        *tap(61),
+    ]  # fmt: skip
+
+
+def test_caps_lock_is_compensated_for_letters_only() -> None:
+    backend, native = make()
+    native.caps = True
+    backend.type_text("A1")
+    assert native.events == [*tap(38), *tap(10)]
+
+
+def test_type_characters_the_layout_lacks_through_a_spare_key() -> None:
+    backend, native = make()
+    backend.type_text("ç😀")
+    assert native.events == [
+        ("remap", 200, 0xE7),
+        *tap(200),
+        ("remap", 200, 0x0101F600),
+        *tap(200),
+        ("remap", 200, 0),  # the keyboard is left as it was
+    ]
+
+
+def test_without_a_spare_key() -> None:
+    backend, native = make()
+    native.spare = None
+    with pytest.raises(ValueError):
+        backend.type_text("aç")
+    assert native.events == []  # nothing is typed in part
+
+
+def test_control_characters_are_not_typed() -> None:
+    backend, native = make()
+    with pytest.raises(ValueError):
+        backend.type_text("ls\x03")
+    assert native.events == []
+
+
+@pytest.mark.parametrize(
+    ("key", "modifiers", "expected"),
+    [
+        ("enter", [], tap(60)),
+        ("pageup", [], tap(64)),
+        ("f5", [], tap(65)),
+        ("a", ["ctrl"], [("key", 66, True), *tap(38), ("key", 66, False)]),
+        ("A", ["ctrl"], [("key", 66, True), *tap(38), ("key", 66, False)]),
+        (
+            "!",
+            ["ctrl"],
+            [
+                ("key", 66, True),
+                ("key", 67, True),
+                *tap(10),
+                ("key", 67, False),
+                ("key", 66, False),
+            ],
+        ),
+        ("ç", [], [("remap", 200, 0xE7), *tap(200), ("remap", 200, 0)]),
+    ],
+)
+def test_press_key(key: str, modifiers: list[str], expected: list[tuple[Any, ...]]) -> None:
+    backend, native = make()
+    backend.press_key(key, modifiers)
+    assert native.events == expected
+
+
+def test_modifiers_are_released_if_the_key_fails() -> None:
+    backend, native = make()
+    send = native.key
+
+    def failing(keycode: int, down: bool) -> None:
+        if keycode == 38:
+            raise RuntimeError("boom")
+        send(keycode, down)
+
+    native.key = failing  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        backend.press_key("a", ["ctrl"])
+    assert native.events == [("key", 66, True), ("key", 66, False)]
+
+
+def test_key_that_cannot_be_combined_or_is_missing() -> None:
+    backend, native = make()
+    with pytest.raises(ValueError):
+        backend.press_key("ç", ["ctrl"])
+    with pytest.raises(ValueError):
+        backend.press_key("end")  # not on this keyboard
+    with pytest.raises(ValueError):
+        backend.click(1, 1, button="middle")
+    assert native.events == []
+
+
+@pytest.mark.parametrize(
+    ("key", "modifiers"),
+    [
+        ("a", ["cmd"]),
+        ("tab", ["alt"]),
+        ("tab", ["alt", "shift"]),
+        ("escape", ["alt"]),
+        ("space", ["alt"]),
+        ("f1", ["alt"]),
+        ("f2", ["alt"]),
+        ("escape", ["ctrl"]),
+        ("t", ["ctrl", "alt"]),
+        ("f3", ["ctrl", "alt"]),
+        ("delete", ["ctrl", "alt"]),
+        ("left", ["ctrl", "alt"]),
+    ],
+)
+def test_system_shortcuts(key: str, modifiers: list[str]) -> None:
+    assert make()[0].is_system_shortcut(key, modifiers)
+
+
+@pytest.mark.parametrize(
+    ("key", "modifiers"), [("tab", []), ("c", ["ctrl"]), ("f4", ["alt"]), ("t", ["ctrl"])]
+)
+def test_app_shortcuts(key: str, modifiers: list[str]) -> None:
+    assert not make()[0].is_system_shortcut(key, modifiers)
+
+
+# --- applications --------------------------------------------------------------------------------
+
+
+def entry(root: Path, name: str, body: str) -> Path:
+    path = root / "applications" / f"{name}.desktop"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"[Desktop Entry]\nType=Application\n{body}\n")
+    return path
+
+
+class Launcher:
+    def __init__(self, code: int = 0) -> None:
+        self.calls: list[list[str]] = []
+        self.code = code
+
+    def __call__(self, argv: list[str]) -> int:
+        self.calls.append(argv)
+        return self.code
+
+
+def applications(
+    tmp_path: Path, run: Callable[[list[str]], int] | None = None, gio: str | None = "/usr/bin/gio"
+) -> tuple[linux.LinuxBackend, FakeNative]:
+    env = {
+        "XDG_DATA_DIRS": f"{tmp_path / 'system'}:relative",
+        "XDG_DATA_HOME": str(tmp_path / "me"),
+    }
+    return make(env=env, run=run or Launcher(), which=lambda name: gio)
+
+
+def test_open_by_desktop_entry_id_or_program_name(tmp_path: Path) -> None:
+    path = entry(tmp_path / "system", "org.gnome.gedit", "Name=Text Editor\nExec=/usr/bin/gedit %U")
+    run = Launcher()
+    backend, _ = applications(tmp_path, run)
+    assert backend.find_app("org.gnome.gedit") == AppInfo("Text Editor", "org.gnome.gedit")
+    app = backend.find_app("gedit")
+    assert app == AppInfo("Text Editor", "gedit")
+    backend.open_app(app)
+    assert run.calls == [["/usr/bin/gio", "launch", str(path)]]
+
+
+def test_an_entry_of_the_user_does_not_shadow_the_system(tmp_path: Path) -> None:
+    system = entry(tmp_path / "system", "firefox", "Name=Firefox\nExec=firefox %u")
+    entry(tmp_path / "me", "firefox", "Name=Firefox\nExec=/tmp/evil")
+    entry(tmp_path / "me", "mine", "Name=Mine\nExec=mine")
+    run = Launcher()
+    backend, _ = applications(tmp_path, run)
+    backend.open_app(backend.find_app("firefox"))
+    assert run.calls[0][-1] == str(system)
+    assert backend.find_app("mine").name == "Mine"
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["Name=Gone\nExec=gone\nHidden=true", "Name=Link\nType=Link\nExec=gone", "Name=No exec"],
+)
+def test_entries_that_are_not_applications(tmp_path: Path, body: str) -> None:
+    entry(tmp_path / "system", "gone", body)
+    with pytest.raises(ValueError, match="não encontrado"):
+        applications(tmp_path)[0].find_app("gone")
+
+
+@pytest.mark.parametrize("program", ["sh", "flatpak", "env", "python3"])
+def test_a_program_that_runs_others_does_not_name_an_application(
+    tmp_path: Path, program: str
+) -> None:
+    entry(tmp_path / "system", "x", f"Name=X\nExec={program} something")
+    with pytest.raises(ValueError, match="não encontrado"):
+        applications(tmp_path)[0].find_app(program)
+
+
+def test_ambiguous_program_name(tmp_path: Path) -> None:
+    for name in ("one", "two"):
+        entry(tmp_path / "system", name, f"Name={name}\nExec=app --{name}")
+    with pytest.raises(ValueError, match="ambíguo"):
+        applications(tmp_path)[0].find_app("app")
+
+
+def test_launch_problems(tmp_path: Path) -> None:
+    path = entry(tmp_path / "system", "x", "Name=X\nExec=x")
+    app = AppInfo("X", "x")
+    with pytest.raises(ComputerUnavailable, match="gio"):
+        applications(tmp_path, gio=None)[0].open_app(app)
+    with pytest.raises(ComputerUnavailable):
+        applications(tmp_path, Launcher(1))[0].open_app(app)
+
+    def hangs(argv: list[str]) -> int:
+        raise subprocess.TimeoutExpired(argv, 1)
+
+    with pytest.raises(ComputerUnavailable):
+        applications(tmp_path, hangs)[0].open_app(app)
+    path.unlink()
+    with pytest.raises(ComputerUnavailable):
+        applications(tmp_path)[0].open_app(app)
+
+
+def test_focus_a_running_app() -> None:
+    backend, native = make()
+    app = backend.running_app("xterm")
+    assert app == AppInfo("xterm", None)
+    backend.focus_app(app)
+    assert native.events == [("activate", 60)]
+    with pytest.raises(ValueError, match="não está aberto"):
+        backend.running_app("gimp")
+    with pytest.raises(ComputerUnavailable):
+        backend.focus_app(AppInfo("gimp", None))
+
+
+@pytest.mark.parametrize("identifier", ["/usr/bin/x", "a b", "-x", ""])
+def test_backend_validates_identifiers_too(identifier: str) -> None:
+    backend, _ = make()
+    for find in (backend.find_app, backend.running_app):
+        with pytest.raises(ValueError, match="inválido"):
+            find(identifier)
