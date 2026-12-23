@@ -120,6 +120,8 @@ class FakeCdp(Emitter):
 
     async def send(self, method: str, params: Any = None) -> Any:
         self.sent.append((method, params))
+        if method.startswith("Browser."):
+            return {}
         if method == "Runtime.evaluate":  # only ``location.href = "..."`` is asked here
             assert self.page is not None and set(params) == {"expression"}  # and no gesture
             await self.page._navigate(json.loads(params["expression"].partition(" = ")[2]))
@@ -257,9 +259,18 @@ class Element:
         return self.page.text if self.selector == "body" else f"inside {self.selector}"
 
 
+class FakeBrowser:
+    def __init__(self) -> None:
+        self.cdp = FakeCdp()
+
+    async def new_browser_cdp_session(self) -> FakeCdp:
+        return self.cdp
+
+
 class FakeContext(Emitter):
     def __init__(self) -> None:
         super().__init__()
+        self.browser = FakeBrowser()
         self.redirects: dict[str, str] = {}  # as a page's, for those not yet made
         self.windows: list[asyncio.Future[None]] = []  # page events being dealt with
         self.slow: dict[str, asyncio.Event] = {}  # URL -> when its server answers
@@ -603,6 +614,28 @@ async def test_launch_failure_is_explained(tmp_path: Path, monkeypatch: pytest.M
         "chromium_sandbox": True,
         "ignore_default_args": ["--disable-popup-blocking"],  # no popup without a gesture
     }
+
+
+# --- what a site may not have -----------------------------------------------------------
+
+_NEVER = (
+    "geolocation",
+    "camera",
+    "microphone",
+    "notifications",
+    "clipboard-read",
+    "clipboard-write",
+)
+
+
+async def test_every_site_permission_is_refused_at_launch(session: FakeSession) -> None:
+    await session.goto(OK)
+    refused = {
+        params["permission"]["name"]
+        for method, params in session.context.browser.cdp.sent
+        if method == "Browser.setPermission" and params["setting"] == "denied"
+    }
+    assert set(_NEVER) <= refused
 
 
 # --- forbidden URLs and cancellation ----------------------------------------------------

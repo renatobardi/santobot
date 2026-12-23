@@ -2686,3 +2686,39 @@ async def test_the_session_says_whether_its_window_is_still_there(
     for page in _pages(session):
         await page.close()  # as the person does
     assert not session.alive
+
+
+# --- what a site may not have -----------------------------------------------------------
+
+
+# What asking answers once refused. Camera and microphone have no answer of their own here: on a
+# machine where the system holds back the devices, the request never settles at all.
+def _media(constraints: str) -> str:
+    return (
+        f"Promise.race([navigator.mediaDevices.getUserMedia({constraints})"
+        ".then(() => 'granted', error => 'refused'),"
+        " new Promise(done => setTimeout(() => done('refused'), 3000))])"
+    )
+
+
+_ASKS = {
+    "geolocation": "new Promise(done => navigator.geolocation.getCurrentPosition("
+    "() => done('granted'), error => done(error.code == 1 ? 'refused' : 'other'), "
+    "{timeout: 3000}))",
+    "camera": _media("{video: true}"),
+    "microphone": _media("{audio: true}"),
+    "notifications": "Notification.requestPermission().then(answer => "
+    "answer == 'denied' ? 'refused' : answer)",
+    "clipboard-read": "navigator.clipboard.readText()"
+    ".then(() => 'granted', error => error.name == 'NotAllowedError' ? 'refused' : error.name)",
+    "clipboard-write": "navigator.clipboard.writeText('x')"
+    ".then(() => 'granted', error => error.name == 'NotAllowedError' ? 'refused' : error.name)",
+}
+
+
+@pytest.mark.parametrize("name", _ASKS)
+async def test_a_site_permission_is_refused(site: Site, session: BrowserSession, name: str) -> None:
+    await session.goto(site.ok("/"))
+    state = f"navigator.permissions.query({{name: '{name}'}}).then(found => found.state)"
+    assert await session._page.evaluate(state) == "denied"
+    assert await session._page.evaluate(_ASKS[name]) == "refused"

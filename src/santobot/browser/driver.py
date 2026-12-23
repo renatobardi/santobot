@@ -32,6 +32,7 @@ from typing import Any, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
 from santobot.browser.refs import WAITS, References, RefError
+from santobot.browser.site_permissions import refuse_site_permissions
 from santobot.paths import ensure_private_dir
 from santobot.redact import redact_url
 
@@ -903,6 +904,7 @@ class BrowserSession:
         try:
             context = browser.context
             page = context.pages[0] if context.pages else await context.new_page()
+            await self._guard_browser(context, browser.error)
             await self._guard_context(context)
             tab = await self._guard_page(context, page)
             self._selected = self._tabs[tab.id] = tab  # only a guarded one is used
@@ -1217,6 +1219,11 @@ class BrowserSession:
         if fresh:
             self._awaited |= fresh
             await asyncio.wait(fresh, timeout=self.popup_s)
+
+    async def _guard_browser(self, context: Any, error: type[Exception]) -> None:
+        """What holds for the browser as a whole, told over a session of its own."""
+        cdp = await _bounded(context.browser.new_browser_cdp_session())
+        await _bounded(refuse_site_permissions(cdp, error))
 
     async def _guard_context(self, context: Any) -> None:
         """Install what holds for every page: popups are inert, whatever they are asked to show."""
