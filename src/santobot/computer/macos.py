@@ -5,6 +5,7 @@ Every system call goes through ``PyObjCNative``, so tests inject a fake and noth
 
 from __future__ import annotations
 
+import math
 import os
 import posixpath
 import re
@@ -244,7 +245,9 @@ class PyObjCNative:
                     "alpha": float(info.get(quartz.kCGWindowAlpha, 1.0)),
                     # Absent without the Screen Recording permission.
                     "title": str(info.get(quartz.kCGWindowName) or ""),
-                    "bounds": tuple(int(bounds.get(k, 0)) for k in ("X", "Y", "Width", "Height")),
+                    # In points, with fractions: rounded out to hide, in to reveal.
+                    "bounds": _rounded(bounds, math.floor, math.ceil),
+                    "inner": _rounded(bounds, math.ceil, math.floor),
                     "placed": bool(bounds),
                 }
             )
@@ -290,6 +293,15 @@ class PyObjCNative:
 
     def post(self, event: Any) -> None:
         self._quartz.CGEventPost(self._quartz.kCGHIDEventTap, event)
+
+
+def _rounded(
+    bounds: Any, near: Callable[[float], int], far: Callable[[float], int]
+) -> tuple[int, int, int, int]:
+    """(left, top, width, height) in whole points, each edge rounded its own way."""
+    x, y, width, height = (float(bounds.get(k, 0)) for k in ("X", "Y", "Width", "Height"))
+    left, top = near(x), near(y)
+    return left, top, max(far(x + width) - left, 0), max(far(y + height) - top, 0)
 
 
 def _contains(bounds: tuple[int, int, int, int], x: int, y: int) -> bool:
@@ -371,7 +383,10 @@ class MacBackend:
             if unseen or bounds[2] <= 0 or bounds[3] <= 0:
                 continue
             # A translucent window shows what is behind it, so it never counts as the app's.
-            found.append(ScreenWindow(owner if window["alpha"] >= 1 else None, bounds))
+            inner = window.get("inner", bounds)
+            shows = None if inner == bounds else (inner,)
+            owner = owner if window["alpha"] >= 1 else None
+            found.append(ScreenWindow(owner, bounds, shows=shows))
         return found
 
     def list_windows(self) -> list[WindowInfo]:

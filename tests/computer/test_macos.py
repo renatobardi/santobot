@@ -439,6 +439,7 @@ def test_native_reads_the_window_list_and_screen() -> None:
             "layer": 0,
             "alpha": 1.0,
             "bounds": (1, 2, 3, 4),
+            "inner": (1, 2, 3, 4),
             "title": "",
             "placed": True,
         }
@@ -844,3 +845,33 @@ def test_native_names_inside_a_bundle() -> None:
     native._appkit = SimpleNamespace(NSBundle=SimpleNamespace(bundleWithURL_=bundles.get))
     assert native.bundle_names("code") == ("Code", "Electron", "Código")
     assert native.bundle_names("bare") == () == native.bundle_names("nothing")
+
+
+def test_fractions_of_a_point_are_hidden_and_never_revealed() -> None:
+    quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        kCGWindowBounds="bounds",
+        kCGWindowOwnerPID="pid",
+        kCGWindowOwnerName="name",
+        kCGWindowLayer="layer",
+        kCGWindowAlpha="alpha",
+        kCGWindowName="title",
+        CGWindowListCopyWindowInfo=lambda option, relative: [
+            {"pid": 1, "layer": 0, "bounds": {"X": 10.5, "Y": 20.25, "Width": 100, "Height": 50.5}}
+        ],
+    )
+    native = object.__new__(macos.PyObjCNative)
+    native._quartz = quartz
+    [window] = native.windows()
+    assert window["bounds"] == (10, 20, 101, 51)  # outwards: what it may cover
+    assert window["inner"] == (11, 21, 99, 49)  # inwards: what is surely its own
+
+
+def test_screen_windows_reveal_only_the_inner_rectangle() -> None:
+    backend, native = make()
+    native.apps = {1: "com.apple.TextEdit"}
+    native.window_list = [{**window(1, (10, 20, 101, 51)), "inner": (11, 21, 99, 49)}]
+    assert backend.screen_windows() == [
+        ScreenWindow("com.apple.TextEdit", (10, 20, 101, 51), shows=((11, 21, 99, 49),))
+    ]
