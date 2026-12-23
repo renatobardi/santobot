@@ -599,7 +599,8 @@ async function start() {
   const conversation = document.getElementById("historico");
   if (conversation) followConversation(conversation);
   followServer();
-  document.querySelector("[data-autofocus]")?.focus();
+  // Shown, never focused: a Space or Enter still being typed must not capture the screen.
+  document.querySelector("[data-highlight]")?.scrollIntoView({ block: "center" });
   showPendingInTitle();
   showPermission();
 }

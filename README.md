@@ -121,7 +121,8 @@ Antes de mandar a credencial, o comando exige que o servidor prove que a conhece
 
 `santobot ask-screen <agente>` serve para um atalho do sistema que você configure (o SantoBot não
 registra atalho global): abre o agente no navegador padrão, com o botão **Perguntar sobre a tela**
-em foco. O comando não captura nada — quem captura é você, no botão. O endereço não leva chave: só
+em destaque (sem o foco, para que um Enter que você
+estivesse digitando não capture). O comando não captura nada — quem captura é você, no botão. O endereço não leva chave: só
 funciona no navegador que já entrou pelo link do `serve`.
 
 O pedido entra como seu (origem `cli` na auditoria). A linha de comando não aprova, não muda

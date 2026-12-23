@@ -475,6 +475,34 @@ async def test_the_capture_leaves_the_page_when_the_server_drops_it(
     assert errors == []
 
 
+async def test_the_command_line_view_shows_the_button_and_leaves_the_keys_alone(
+    site: Site, context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grabs: list[None] = []
+
+    def grab() -> tuple[bytes, int, int]:
+        grabs.append(None)
+        return screens.grab()
+
+    site.core.create_agent("Ana")
+    monkeypatch.setattr(site.core.screen, "grab", grab)
+    page, errors = await launch(site, context)
+    await page.set_viewport_size({"width": 390, "height": 500})
+    await page.goto(f"{site.origin}/agents/ana?view=screen")
+    button = page.locator("button:text('Perguntar sobre a tela')")
+    await button.wait_for()
+    box = await button.bounding_box()
+    assert box["y"] >= 0 and box["y"] + box["height"] <= 500  # brought into view
+    assert await button.evaluate("e => getComputedStyle(e).boxShadow") != "none"
+    # Whatever the person was typing when the page came up must not press it.
+    await page.keyboard.press("Space")
+    await page.keyboard.press("Enter")
+    await asyncio.sleep(0.3)
+    assert grabs == []
+    assert await page.evaluate("document.activeElement === document.body")
+    assert errors == []
+
+
 # --- notices ---------------------------------------------------------------------------------
 
 # Headless Chrome has no real notifications, and every page of it has the focus. This stands in

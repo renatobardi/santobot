@@ -421,6 +421,8 @@ details[open] > summary { margin-bottom: 0.5rem; }
 .screen > * { min-width: 0; }
 .screen form.inline { align-items: center; }
 .choices { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+/* Where "santobot ask-screen" lands: the ring of a focused control, without the focus. */
+button[data-highlight] { border-color: var(--ring); box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 50%, transparent); }
 /* While an area is being marked, the conversation gives it room. */
 .chat:has(#captura) .scroll { height: 12rem; }
 .screen > #recorte:empty { display: none; }

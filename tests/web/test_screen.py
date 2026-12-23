@@ -318,8 +318,9 @@ async def test_the_command_line_lands_on_the_button_without_capturing(
     site: Site, fake: Screen
 ) -> None:
     page = await site.get("/agents/ana?view=screen")
-    assert "data-autofocus" in page.text and "Nada é capturado" in page.text
-    assert "data-autofocus" not in (await site.get("/agents/ana")).text
+    assert "data-highlight" in page.text and "Nada é capturado" in page.text
+    assert "autofocus" not in page.text
+    assert "data-highlight" not in (await site.get("/agents/ana")).text
     assert fake.grabs == 0
 
 

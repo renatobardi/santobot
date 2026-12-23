@@ -4,7 +4,7 @@
   {% set ask = "/agents/" ~ agent.id ~ "/screen" %}
   <div class="choices">
     <form id="capturar" {{ ui.posts(ask, "tela") }}>
-      <button class="sm"{% if stage == "ready" %} data-autofocus{% endif %}>Perguntar sobre a tela</button>
+      <button class="sm"{% if stage == "ready" %} data-highlight{% endif %}>Perguntar sobre a tela</button>
     </form>
     <form method="post" action="{{ ask }}/countdown" hx-post="{{ ask }}/countdown" hx-swap="none" data-countdown="5">
       <button class="sm">Capturar em 5 segundos</button>
