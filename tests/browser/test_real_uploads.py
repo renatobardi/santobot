@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,8 @@ import pytest
 
 from browser.test_batch import App, step
 from browser.web import REAL, Web
-from santobot.browser.driver import BrowserSession
+from santobot.browser.channels import detect_channel
+from santobot.browser.driver import BrowserSession, url_host
 from santobot.tools import ToolResult
 
 pytestmark = REAL
@@ -328,3 +330,26 @@ async def test_a_chooser_no_tool_asked_for_is_not_shown(web: Web, real: BrowserS
     await asyncio.sleep(3)
     assert heard  # intercepted, so no native one was shown
     assert tab.chooser is None
+
+
+async def test_a_chooser_of_a_frame_of_another_site_is_not_shown_either(
+    web: Web, tmp_path: Path
+) -> None:
+    web.pages["/"] = "<title>Host</title><iframe src='{other}/pick'></iframe>"
+    web.pages["/pick"] = "<input type=file id=f hidden><button onclick=f.click()>Pick</button>"
+    session = BrowserSession(
+        tmp_path / "profile",
+        channel=detect_channel() or "",
+        headless=True,
+        is_allowed=lambda url: url_host(url) in ("127.0.0.1", "localhost"),  # both approved
+    )
+    try:
+        await session.goto(web.ok())
+        ref = re.search(r'button "Pick" \[(e\d+)\]', (await session.accessibility_tree()).text)
+        assert ref
+        clicked = await session.click_ref(ref[1])
+        assert "file chooser" in "\n".join(clicked.notes), clicked
+        target, _ = await session.upload_target()
+        assert url_host(target.file_input.url) == "localhost"
+    finally:
+        await session.close()

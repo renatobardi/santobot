@@ -325,7 +325,8 @@ class Tab:
     refs: References
     dialogs: Dialogs
     blocked: str | None = None  # the address this page was stopped from going to
-    chooser: tuple[str, int] | None = None  # frame and node of the input it asked files for
+    # The input it asked files for: the session of its process, its frame and its node.
+    chooser: tuple[Any, str, int] | None = None
     acting: bool = False  # a tool is at work on it
     # A click, key, fill or selection of the agent's is under way, begun right after a look.
     pressing: bool = False
@@ -584,7 +585,7 @@ class BrowserSession:
                 element = await self._element(page, selector)
                 file_input = await _bounded(self._refs.file_input_of(self._cdp, element))
             elif tab.chooser is not None:
-                file_input = await _bounded(self._refs.file_input_at(self._cdp, *tab.chooser))
+                file_input = await _bounded(self._refs.file_input_at(*tab.chooser))
             else:
                 raise BrowserError(_NO_CHOOSER)
             found = UploadTarget(tab.id, file_input)
@@ -1611,17 +1612,35 @@ class BrowserSession:
             with contextlib.suppress(errors):
                 await cdp.send(method, answer)
 
+        others: dict[Any, Any] = {}  # frame -> the session of its own process
+        guarding: set[asyncio.Task[None]] = set()
+
+        async def guard_frame(frame: Any) -> None:
+            """Intercept the file choosers of a frame that lives in a process of its own."""
+            with contextlib.suppress(errors):  # same process as its parent, or gone
+                session = await context.new_cdp_session(frame)
+                if old := others.pop(frame, None):
+                    with contextlib.suppress(errors):
+                        await old.detach()
+                others[frame] = session
+                session.on("Page.fileChooserOpened", partial(on_chooser, session))
+                await session.send("Page.enable")
+                await session.send("Page.setInterceptFileChooserDialog", {"enabled": True})
+
         def on_navigated(frame: Any) -> None:
             if frame is not page.main_frame:  # those of other processes are heard of only here
                 tab.refs.new_document()
+                task = asyncio.ensure_future(guard_frame(frame))
+                guarding.add(task)
+                task.add_done_callback(guarding.discard)
             else:
                 tab.refs.clear()  # also same-document navigations (history, hash)
                 tab.chooser = None
 
-        def on_chooser(event: Any) -> None:
+        def on_chooser(session: Any, event: Any) -> None:
             # One that no tool asked for is only cancelled: it is not shown while intercepted.
             if tab.acting and "backendNodeId" in event:
-                tab.chooser = event["frameId"], event["backendNodeId"]
+                tab.chooser = session, event["frameId"], event["backendNodeId"]
                 self._tell(f"tab {tab.id}: {_CHOOSER}")
 
         def on_window(event: Any) -> None:
@@ -1634,7 +1653,7 @@ class BrowserSession:
         cdp.on("Page.windowOpen", on_window)
         # New documents only, unlike Playwright's word, and in order with the dialogs'.
         cdp.on("Page.frameNavigated", lambda event: tab.refs.new_document())
-        cdp.on("Page.fileChooserOpened", on_chooser)
+        cdp.on("Page.fileChooserOpened", partial(on_chooser, cdp))
         cdp.on("Page.javascriptDialogOpening", dialogs.opened)
         cdp.on("Page.javascriptDialogClosed", dialogs.closed)
         page.on("dialog", lambda dialog: None)  # or Playwright dismisses each one by itself

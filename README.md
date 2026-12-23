@@ -139,7 +139,8 @@ nunca dados do SantoBot. Enviar é saída de dados: pede sua aprovação em todo
 (perigoso)", mesmo com o site liberado, sem "Aprovar sempre"; o pedido mostra caminho, tamanho e
 site. Se o arquivo ou a página mudar enquanto você decide, nada é enviado. Depois de entregue, os
 scripts da página podem lê-lo e mandá-lo para onde quiserem, não só para aquele site. O seletor de
-arquivos nativo nunca abre na janela do agente: o que nenhuma ação dele pediu é cancelado.
+arquivos nativo nunca abre na janela do agente: o que nenhuma ação dele pediu é cancelado. Vale
+também para quadros de outro site, a partir do momento em que carregam.
 
 Pedidos de localização, câmera, microfone, notificações, área de transferência e afins são sempre
 recusados. WebUSB, WebHID, Web Serial, Web Bluetooth e os seletores de arquivo/pasta do File System
