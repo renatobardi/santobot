@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import stat
 import subprocess
 import sys
@@ -9,7 +10,16 @@ from pathlib import Path
 
 import pytest
 
-from santobot.browser.downloads import inert_name, mark_from_internet, safe_name, save_into
+from santobot.browser.downloads import (
+    Downloads,
+    _Record,
+    _Running,
+    _Watched,
+    inert_name,
+    mark_from_internet,
+    safe_name,
+    save_into,
+)
 
 
 @pytest.mark.parametrize(
@@ -210,3 +220,54 @@ def test_a_folder_swapped_while_saving_leads_nowhere_else(tmp_path: Path, fail: 
     if sys.platform == "darwin":
         assert not _quarantined(outside / "a.txt")
         assert fail or _quarantined(workspace / "moved" / "a.txt")
+
+
+async def _refused(downloads: Downloads, told: list[tuple[str, str]], name: str) -> None:
+    class Cdp:
+        async def send(self, method: str, params: object = None) -> None:
+            pass
+
+    async def source(frame: str) -> bool:
+        return False
+
+    watched = _Watched(
+        Cdp(),
+        RuntimeError,
+        source,
+        lambda url: False,
+        lambda url: False,
+        lambda what, bare: told.append((what, bare)),
+    )
+    running = _Running()
+    running.gone.set()
+    await downloads._refuse(watched, "g", "https://x.example/f", _Record(name), running, "no")
+
+
+def _downloads(tmp_path: Path, audit: list[dict[str, object]]) -> Downloads:
+    return Downloads(
+        tmp_path / "partial",
+        workspace=lambda: tmp_path,
+        record=lambda kind, payload: audit.append(payload),
+        denied=lambda path: False,
+    )
+
+
+async def test_a_flood_of_refusals_is_counted_rather_than_audited_one_by_one(
+    tmp_path: Path,
+) -> None:
+    audit: list[dict[str, object]] = []
+    downloads = _downloads(tmp_path, audit)
+    for _ in range(50):
+        await _refused(downloads, [], "a.txt")
+    await downloads.closed()
+    assert len(audit) == 11 and audit[-1] == {"more_refused": 40}
+
+
+async def test_the_count_is_audited_once_the_minute_is_over(tmp_path: Path) -> None:
+    audit: list[dict[str, object]] = []
+    downloads = _downloads(tmp_path, audit)
+    downloads.window_s = 0.05
+    for _ in range(12):
+        await _refused(downloads, [], "a.txt")
+    await asyncio.sleep(0.2)
+    assert audit[-1] == {"more_refused": 2}

@@ -34,6 +34,8 @@ _MAX_NAME = 200  # bytes: file systems take 255, and a number may be added
 _MAX_EXTENSION = 20
 _MAX_SHOWN = 500  # of an address
 _LISTED = 20
+_REFUSALS = 10  # audited one by one in a minute; a page can make any number of them
+_WINDOW_S = 60.0
 _MAX_REQUESTS = 500  # remembered to tell the way a download came
 _STALL_S = 60.0  # with nothing more arriving: it is cancelled, as only one runs at a time
 _CANCEL_S = 5.0  # for the browser to let go of a download it was told to cancel
@@ -287,6 +289,7 @@ class Downloads:
     max_file = _MAX_FILE
     max_folder = _MAX_FOLDER
     stall_s = _STALL_S
+    window_s = _WINDOW_S
 
     def __init__(
         self,
@@ -311,6 +314,9 @@ class Downloads:
         self._asking = asyncio.Event()  # clear while a person is asked about one
         self._asking.set()
         self._busy = ""  # the guid of the one being taken
+        self._since = float("-inf")  # when the minute of the refusals being counted began
+        self._refusals = 0  # in that minute
+        self._count_due: asyncio.TimerHandle | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         # request id -> address and the request it was redirected from
         self._requests: OrderedDict[str, tuple[str, str]] = OrderedDict()
@@ -357,6 +363,7 @@ class Downloads:
         for running in self._running.values():
             running.gone.set()
             running.end("canceled")
+        self._audit_left_out()
         if self._tasks:
             _, waiting = await asyncio.wait(set(self._tasks), timeout=_CANCEL_S)
             for task in waiting:  # a question nobody answered
@@ -548,10 +555,30 @@ class Downloads:
             await asyncio.wait_for(running.gone.wait(), _CANCEL_S)
         record.state, record.detail = "refused", why
         self._say(watched, f'a download was refused, "{record.name}": {why}')
-        self._audit(
-            "browser.download_refused",
-            {"url": _shown(url), "name": record.name, "bytes": running.size, "reason": why},
+        self._audit_refusal(
+            {"url": _shown(url), "name": record.name, "bytes": running.size, "reason": why}
         )
+
+    def _audit_refusal(self, payload: dict[str, Any]) -> None:
+        loop = asyncio.get_running_loop()
+        if loop.time() - self._since >= self.window_s:
+            self._audit_left_out()
+            self._since, self._refusals = loop.time(), 0
+        self._refusals += 1
+        if self._refusals <= _REFUSALS:
+            self._audit("browser.download_refused", payload)
+        elif self._count_due is None:
+            self._count_due = loop.call_at(self._since + self.window_s, self._audit_left_out)
+
+    def _audit_left_out(self) -> None:
+        """One entry for those not audited one by one."""
+        if self._count_due is None:
+            return
+        self._count_due.cancel()
+        self._count_due = None
+        more = self._refusals - _REFUSALS
+        self._refusals = _REFUSALS  # counted: what follows in the same minute starts over
+        self._audit("browser.download_refused", {"more_refused": more})
 
     def _say(self, watched: _Watched, what: str) -> None:
         told = f"{what}; see santo_browser_downloads"
