@@ -99,6 +99,9 @@ _CHECKED = """function () {
   const state = this.getAttribute('aria-checked');
   return state === null ? null : state === 'true';
 }"""
+_IS_RADIO = """function () {
+  return this.type === 'radio' || this.getAttribute('role') === 'radio';
+}"""
 _SELECT = """function (wanted, byLabel) {
   if (!(this instanceof HTMLSelectElement)) return 'the element is not a list of options';
   if (this.matches(':disabled')) return 'the element is disabled';
@@ -626,7 +629,7 @@ class References:
 
     async def is_secret(self, cdp: Any, element: Any) -> bool:
         """Whether the Playwright element is a field whose value only the person may see."""
-        target, found = await self._adopt(cdp, element)
+        target, found, _ = await self._adopt(cdp, element)
         if (target.loader, target.node) in self._secrets:
             return True
         return await self._call(target, found, _IS_SECRET) is True
@@ -678,7 +681,7 @@ class References:
             element = answer["result"].get("objectId")
         return node
 
-    async def _adopt(self, cdp: Any, element: Any) -> tuple[_Target, str]:
+    async def _adopt(self, cdp: Any, element: Any) -> tuple[_Target, str, int]:
         """The node behind a Playwright element of the top document, in a world of our own.
 
         The element is made to fire an event that only it and we know the name of. A page that
@@ -698,20 +701,24 @@ class References:
         if found is None:
             raise RefError("the element could not be checked: use a snapshot reference")
         node = (await cdp.send("DOM.describeNode", {"objectId": found}))["node"]
-        return _Target(cdp, frame, info["loaderId"], node["backendNodeId"], "", ""), found
+        return _Target(cdp, frame, info["loaderId"], node["backendNodeId"], "", ""), found, world
 
     async def type_element(
         self, cdp: Any, element: Any, text: str
     ) -> Callable[[], Awaitable[str | None]]:
         """Type by a Playwright element, as ``type`` does by reference."""
-        target, found = await self._adopt(cdp, element)
-        answer = await cdp.send(
-            "Runtime.callFunctionOn", {"objectId": found, "functionDeclaration": _FIELD}
-        )
-        field = str(answer["result"]["objectId"])
+        target, found, _ = await self._adopt(cdp, element)
+        field = await self._field(target, found)
         node = (await cdp.send("DOM.describeNode", {"objectId": field}))["node"]
         target = replace(target, node=node["backendNodeId"])
         return await self._write(target, field, text, "the element")
+
+    async def _field(self, target: _Target, element: str) -> str:
+        """The field a label stands for, or else the element itself."""
+        answer = await target.cdp.send(
+            "Runtime.callFunctionOn", {"objectId": element, "functionDeclaration": _FIELD}
+        )
+        return str(answer["result"]["objectId"])
 
     def _reader(self, target: _Target, element: str) -> Callable[[], Awaitable[str | None]]:
         async def held() -> str | None:
@@ -727,28 +734,54 @@ class References:
         target, element, world, node = await self._resolve(ref)
         if _properties(node).get("disabled"):
             raise RefError(f"element {ref} is disabled")
+        await self._press(target, element, world, f"element {ref}")
+
+    async def click_element(self, cdp: Any, element: Any) -> None:
+        """Click a Playwright element of the top document, as ``click`` does by reference."""
+        target, found, world = await self._adopt(cdp, element)
+        await self._press(target, found, world, "the element")
+
+    async def _press(self, target: _Target, element: str, world: int, name: str) -> None:
+        """Press the mouse on the middle of the element, only if it is what is there.
+
+        Never on a frame, or an element owning one: the press would go to the frame's document.
+        """
         cdp = target.cdp
+        node = {"backendNodeId": target.node}
+        if await self._is_frame(target, target.node):
+            raise RefError(f"{name} holds a frame: it cannot be clicked")
         try:
-            await cdp.send("DOM.scrollIntoViewIfNeeded", {"backendNodeId": target.node})
-            quad = (await cdp.send("DOM.getContentQuads", {"backendNodeId": target.node}))["quads"]
+            await cdp.send("DOM.scrollIntoViewIfNeeded", node)
+            quad = (await cdp.send("DOM.getContentQuads", node))["quads"]
             x, y = sum(quad[0][0::2]) / 4, sum(quad[0][1::2]) / 4
             view = (await cdp.send("Page.getLayoutMetrics"))["cssVisualViewport"]
             hit = await cdp.send(
                 "DOM.getNodeForLocation",
                 {"x": int(x + view["pageX"]), "y": int(y + view["pageY"])},
             )
-            covered = hit["frameId"] != target.frame or not await self._call(
-                target, element, _CONTAINS, await self._object(target, hit["backendNodeId"], world)
+            covered = (
+                hit["frameId"] != target.frame
+                or await self._is_frame(target, hit["backendNodeId"])
+                or not await self._call(
+                    target,
+                    element,
+                    _CONTAINS,
+                    await self._object(target, hit["backendNodeId"], world),
+                )
             )
         except Exception as error:
-            raise RefError(f"element {ref} is not visible on the page") from error
+            raise RefError(f"{name} is not visible on the page") from error
         if covered:
-            raise RefError(f"element {ref} is covered by another element")
+            raise RefError(f"{name} is covered by another element")
         for kind in ("mousePressed", "mouseReleased"):
             await cdp.send(
                 "Input.dispatchMouseEvent",
                 {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1},
             )
+
+    async def _is_frame(self, target: _Target, node: int) -> bool:
+        described = await target.cdp.send("DOM.describeNode", {"backendNodeId": node})
+        return _holds_frame(described["node"], target.frame)
 
     async def select(self, ref: str, wanted: str, *, by_label: bool) -> None:
         target, element, _, _ = await self._resolve(ref)
@@ -757,17 +790,28 @@ class References:
             raise RefError(f"cannot select in {ref}: {problem}")
 
     async def set_checked(self, ref: str, checked: bool) -> None:
-        target, element, _, _ = await self._resolve(ref)
-        state = await self._call(target, element, _CHECKED)
+        target, element, world, _ = await self._resolve(ref)
+        await self._check_box(target, element, element, world, checked, f"element {ref}")
+
+    async def check_element(self, cdp: Any, element: Any, checked: bool) -> None:
+        """``set_checked`` by a Playwright element, which may be the box's label."""
+        target, found, world = await self._adopt(cdp, element)
+        box = await self._field(target, found)
+        await self._check_box(target, found, box, world, checked, "the element")
+
+    async def _check_box(
+        self, target: _Target, pressed: str, box: str, world: int, checked: bool, name: str
+    ) -> None:
+        state = await self._call(target, box, _CHECKED)
         if state is None:
-            raise RefError(f"element {ref} is not a checkbox or radio button")
+            raise RefError(f"{name} is not a checkbox or radio button")
         if state is checked:
             return
-        if target.role == "radio" and not checked:
-            raise RefError(f"element {ref} is a radio button: check another one instead")
-        await self.click(ref)
-        if await self._call(target, element, _CHECKED) is not checked:
-            raise RefError(f"clicking {ref} did not change it")
+        if not checked and await self._call(target, box, _IS_RADIO):
+            raise RefError(f"{name} is a radio button: check another one instead")
+        await self._press(target, pressed, world, name)
+        if await self._call(target, box, _CHECKED) is not checked:
+            raise RefError(f"clicking {name} did not change it")
 
     async def type(self, ref: str, text: str) -> Callable[[], Awaitable[str | None]]:
         """Replace the content of a text field or editable element.

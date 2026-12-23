@@ -238,6 +238,26 @@ def site() -> Iterator[Site]:
                 f"<iframe style='{style}' src='{state.other('/inner?away')}'></iframe>"
                 for style in ("position:absolute;left:-5000px",)
             )
+            pages["/pressme"] = (
+                "<style>button{position:fixed;inset:0;width:100%}</style>"
+                "<button onclick=\"this.textContent='pressed'\">Press</button>"
+            )
+            frame = f"<iframe src='{state.other('/pressme')}' style='border:0;"
+            frame += "width:300px;height:100px"
+            pages["/overframe"] = (
+                "<title>Over</title><body style=margin:0>"
+                "<div id=wrap role=button tabindex=0 aria-label=Wrap style=width:300px>"
+                f"{frame}'></iframe></div>"
+                "<div style=position:relative;height:100px>"
+                "<input id=box type=checkbox aria-label=Box"
+                " style=position:absolute;left:140px;top:40px>"
+                "<div id=under style=width:300px;height:100px>under</div>"
+                f"{frame};position:absolute;left:0;top:0'></iframe></div>"
+                "<iframe src=/pressme style=width:300px;height:100px></iframe>"
+                "<label for=news>News</label> <input id=news type=checkbox>"
+                "<div style=position:relative><button id=plain>Plain</button>"
+                "<div style=position:absolute;inset:0></div></div>"
+            )
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
                 f"<iframe src='{state.other('/inner?away')}'></iframe>"
@@ -1298,3 +1318,58 @@ async def test_a_frame_under_another_name_is_still_a_frame(
     assert await away.locator("button").inner_text() == "Press"
     with pytest.raises(BrowserError, match="frame outside the approved sites"):
         await session.screenshot()
+
+
+# --- nothing is pressed but what was asked for ----------------------------------------------
+
+
+async def _frame_buttons(session: BrowserSession) -> list[str]:
+    assert session._page is not None
+    return [await f.locator("button").inner_text() for f in session._page.frames[1:]]
+
+
+@pytest.mark.parametrize(
+    "selector",
+    ["iframe >> nth=0", "iframe >> nth=1", "iframe >> nth=2", "#wrap", "#under", "#box", "#plain"],
+)
+async def test_a_selector_click_lands_on_the_element_or_not_at_all(
+    site: Site, session: BrowserSession, selector: str
+) -> None:
+    await session.goto(site.ok("/overframe"))
+    with pytest.raises(BrowserError, match=r"covered|holds a frame"):
+        await session.click(selector)
+    assert await _frame_buttons(session) == ["Press", "Press", "Press"]
+
+
+@pytest.mark.parametrize("by", ["selector", "ref"])
+async def test_a_box_under_a_frame_is_not_checked(
+    site: Site, session: BrowserSession, by: str
+) -> None:
+    await session.goto(site.ok("/overframe"))
+    tree = (await session.accessibility_tree()).text
+    where = {"selector": "#box"} if by == "selector" else {"ref": _ref(tree, "checkbox", "Box")}
+    with pytest.raises(BrowserError, match="covered"):
+        await session.select(**where, checked=True)
+    assert await _frame_buttons(session) == ["Press", "Press", "Press"]
+
+
+async def test_a_click_by_reference_does_not_fall_into_a_frame(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/overframe"))
+    tree = (await session.accessibility_tree()).text
+    with pytest.raises(BrowserError, match=r"covered|holds a frame"):
+        await session.click_ref(_ref(tree, "button", "Wrap"))
+    assert await _frame_buttons(session) == ["Press", "Press", "Press"]
+
+
+async def test_labels_and_boxes_are_still_clickable(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/overframe"))
+    assert session._page is not None
+    checked = "document.querySelector('#news').checked"
+    await session.click("text=News")
+    assert await session._page.evaluate(checked)
+    await session.select(selector="label:has-text('News')", checked=False)
+    assert not await session._page.evaluate(checked)
+    await session.select(selector="#news", checked=True)
+    assert await session._page.evaluate(checked)

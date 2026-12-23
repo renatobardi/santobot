@@ -204,6 +204,9 @@ class Element:
     async def owner_frame(self) -> Frame:
         return self.page.main_frame
 
+    async def wait_for_element_state(self, state: str) -> None:
+        pass
+
     async def click(self) -> None:
         page = self.page
         if page.fail:
@@ -272,6 +275,10 @@ class FakeSession(BrowserSession):
         self._refs.type_element = self._type_element  # type: ignore[method-assign]
         self._refs.survey = self._nothing_to_note  # type: ignore[method-assign]
         self._refs.is_secret = self._is_secret  # type: ignore[method-assign]
+        self._refs.click_element = self._click_element  # type: ignore[method-assign]
+
+    async def _click_element(self, cdp: object, element: Element) -> None:
+        await element.click()
 
     async def _nothing_to_note(self, *args: object) -> bool:
         return False

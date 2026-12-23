@@ -207,7 +207,7 @@ class BrowserSession:
         return await self._locked(lambda page: _bounded(self._refs.type(ref, text)))
 
     async def click(self, selector: str) -> PageSnapshot:
-        return await self._locked(lambda page: self._on_element(page, selector, "click"))
+        return await self._locked(lambda page: self._click(page, selector))
 
     async def type(self, selector: str, text: str) -> PageSnapshot:
         return await self._locked(lambda page: self._fill(page, selector, text))
@@ -296,7 +296,8 @@ class BrowserSession:
                 assert wanted is not None
                 await _bounded(self._refs.select(ref, wanted, by_label=value is None))
             elif checked is not None:
-                await (await self._element(page, selector)).set_checked(checked)
+                element = await self._pressable(page, selector)
+                await _bounded(self._refs.check_element(self._cdp, element, checked))
             else:
                 option = {"label": label} if value is None else {"value": value}
                 await (await self._element(page, selector)).select_option(**option)
@@ -537,6 +538,17 @@ class BrowserSession:
     ) -> Callable[[], Awaitable[str | None]]:
         element = await self._element(page, selector)
         return await _bounded(self._refs.type_element(self._cdp, element, text))
+
+    async def _click(self, page: Any, selector: str) -> None:
+        element = await self._pressable(page, selector)
+        await _bounded(self._refs.click_element(self._cdp, element))
+
+    async def _pressable(self, page: Any, selector: str) -> Any:
+        """The element of ``selector``, once it is ready to be pressed."""
+        element = await self._element(page, selector)
+        for state in ("visible", "enabled", "stable"):
+            await element.wait_for_element_state(state)
+        return element
 
     async def _survey(self) -> None:
         context = self._browser_context()
