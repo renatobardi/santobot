@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from santobot.computer import tools
 from santobot.computer.backend import (
     AppInfo,
     ComputerUnavailable,
@@ -1529,3 +1530,34 @@ async def test_a_see_through_window_alone_shows_nothing(rig: Rig) -> None:
     ]
     with pytest.raises(ToolError, match="Nenhuma janela"):
         await captured(rig)
+
+
+# --- a display server that stops answering --------------------------------------------------------
+
+
+async def test_stuck_lookups_fail_and_stay_in_a_small_pool(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client holding a server grab blocks every X call: that may not take the whole process."""
+    monkeypatch.setattr(tools, "_LOOKUP_TIMEOUT_S", 0.1, raising=False)
+    release = threading.Event()
+    stuck: list[str] = []
+
+    def blocked() -> AppInfo:
+        stuck.append(threading.current_thread().name)
+        release.wait(3)
+        return EDITOR
+
+    rig.backend.threaded_lookups = True
+    rig.backend.frontmost_app = blocked  # type: ignore[method-assign]
+    try:
+        calls = [rig.call("santo_screen_type", {"text": "oi"}) for _ in range(10)]
+        async with asyncio.timeout(2):
+            results = await asyncio.gather(*calls, return_exceptions=True)
+        assert all("não respondeu a tempo" in str(result) for result in results)
+        assert len(stuck) <= 4
+        assert all(name.startswith("screen-lookup") for name in stuck)
+        assert await asyncio.wait_for(asyncio.to_thread(lambda: 1), 1) == 1
+    finally:
+        release.set()
+    assert rig.backend.events == []

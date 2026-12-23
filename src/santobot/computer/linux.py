@@ -97,6 +97,7 @@ _FROM_PAGER = 2  # window managers honour activation requests that say so
 _XKB_CORE_KEYBOARD = 0x100
 _LOCK_MASK = 2
 _MAX_DESCENDANTS = 64
+_LOCK_TIMEOUT_S = 3.0
 _MENU_KEYSYMS = ("Alt_L", "Alt_R", "Meta_L", "Meta_R", "Super_L", "Super_R", "Hyper_L", "Hyper_R")
 _MAX_TOPLEVEL = 2048
 _INPUT_OUTPUT, _IS_VIEWABLE = 1, 2
@@ -233,12 +234,17 @@ class X11Native:
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[Any]:
-        with self._lock:
+        # A call may be stuck in the server (another client holds a grab): do not queue behind it.
+        if not self._lock.acquire(timeout=_LOCK_TIMEOUT_S):
+            raise ComputerUnavailable("O servidor X11 não respondeu a tempo.")
+        try:
             # Again each time: the handler is global and screen capture installs its own.
             self._check_alive()
             self._x11.XSetErrorHandler(_on_error)
             yield self._display
             self._check_alive()
+        finally:
+            self._lock.release()
 
     def _check_alive(self) -> None:
         if self._display is None or self._display in _lost:

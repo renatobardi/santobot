@@ -30,6 +30,7 @@ import math
 import os
 import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TypeVar
 
@@ -61,6 +62,8 @@ _MAX_TEXT = 2000
 # Characters typed between two looks at which application is in front: at most about 1.3 s,
 # on the slowest path there is (Linux, characters the keyboard layout lacks).
 _TYPE_PIECE = 32
+_LOOKUP_THREADS = 4
+_LOOKUP_TIMEOUT_S = 3.0
 _PREVIEW = 200
 _KEEP_SHOTS = 20
 _MAX_SCROLL = 20  # wheel notches
@@ -184,6 +187,9 @@ class ComputerController:
         self._frames: dict[str, tuple[float, float, float]] = {}
         self._approved: dict[str, set[str]] = {}  # agent_id -> app targets, never persisted
         self._sequence = itertools.count()
+        # Lookups of a backend that may hang have their own threads: they cannot take the shared
+        # ones, which the rest of the server needs.
+        self._lookups = ThreadPoolExecutor(_LOOKUP_THREADS, thread_name_prefix="screen-lookup")
         self._input_lock = asyncio.Lock()  # input runs in threads: never interleave two
         self._last_input: float | None = None
         self._sending = 0  # inputs still being posted
@@ -226,7 +232,7 @@ class ComputerController:
 
     async def click(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
-        x, y = self._point(agent_id, backend, arguments["x"], arguments["y"])
+        x, y = await self._point(agent_id, backend, arguments["x"], arguments["y"])
         button = arguments.get("button", "left")
         double = arguments.get("double", False)
         detail = {"x": x, "y": y, "button": button, "double": double}
@@ -242,7 +248,7 @@ class ComputerController:
 
     async def move(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
-        x, y = self._point(agent_id, backend, arguments["x"], arguments["y"])
+        x, y = await self._point(agent_id, backend, arguments["x"], arguments["y"])
         await self._pointer_action(
             agent_id,
             backend,
@@ -255,7 +261,7 @@ class ComputerController:
 
     async def scroll(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
-        x, y = self._point(agent_id, backend, arguments["x"], arguments["y"])
+        x, y = await self._point(agent_id, backend, arguments["x"], arguments["y"])
         direction, amount = arguments["direction"], arguments.get("amount", 3)
         await self._pointer_action(
             agent_id,
@@ -269,8 +275,8 @@ class ComputerController:
 
     async def drag(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
-        x, y = self._point(agent_id, backend, arguments["x"], arguments["y"])
-        to_x, to_y = self._point(agent_id, backend, arguments["to_x"], arguments["to_y"])
+        x, y = await self._point(agent_id, backend, arguments["x"], arguments["y"])
+        to_x, to_y = await self._point(agent_id, backend, arguments["to_x"], arguments["to_y"])
         if math.dist((x, y), (to_x, to_y)) > _MAX_DRAG:
             raise ToolError(f"arrasto longo demais: o máximo é {_MAX_DRAG} pontos")
         path = [
@@ -289,7 +295,7 @@ class ComputerController:
         def check(point: tuple[int, int]) -> None:
             """Called by the thread that drags: the screen may have changed since the start."""
             verified = self._verify(backend, app, point)
-            asyncio.run_coroutine_threadsafe(verified, loop).result(timeout=5)
+            asyncio.run_coroutine_threadsafe(verified, loop).result(timeout=4 * _LOOKUP_TIMEOUT_S)
 
         try:
             await self._send(
@@ -566,7 +572,11 @@ class ComputerController:
     async def _ask_backend(self, backend: InputBackend, call: Callable[[], _T]) -> _T:
         """A lookup, in a thread where the backend says it may take long."""
         if backend.threaded_lookups:
-            return await asyncio.to_thread(call)
+            found = asyncio.get_running_loop().run_in_executor(self._lookups, call)
+            try:
+                return await asyncio.wait_for(found, _LOOKUP_TIMEOUT_S)
+            except TimeoutError as error:
+                raise ToolError("o servidor gráfico não respondeu a tempo") from error
         return call()  # macOS: AppKit is only kept up to date on the loop's thread
 
     async def _require_front(self, backend: InputBackend, app: AppInfo) -> None:
@@ -583,19 +593,21 @@ class ComputerController:
         except ComputerUnavailable as error:
             raise ToolError(str(error)) from error
 
-    def _on_screen(self, agent_id: str, backend: InputBackend, x: int, y: int) -> tuple[int, int]:
+    async def _on_screen(
+        self, agent_id: str, backend: InputBackend, x: int, y: int
+    ) -> tuple[int, int]:
         """Screen position of a point of the agent's last screenshot."""
         scale, left, top = self._frames.get(agent_id, (1.0, 0.0, 0.0))
         x, y = to_screen(x, y, scale)
         x, y = x + round(left), y + round(top)
-        width, height = backend.screen_size()
+        width, height = await self._ask_backend(backend, backend.screen_size)
         if not (0 <= x < width and 0 <= y < height):
             raise ToolError(f"coordenadas fora da tela: ({x}, {y}) em {width}x{height}")
         return x, y
 
-    def _point(self, agent_id: str, backend: InputBackend, x: int, y: int) -> tuple[int, int]:
-        x, y = self._on_screen(agent_id, backend, x, y)
-        width, height = backend.screen_size()
+    async def _point(self, agent_id: str, backend: InputBackend, x: int, y: int) -> tuple[int, int]:
+        x, y = await self._on_screen(agent_id, backend, x, y)
+        width, height = await self._ask_backend(backend, backend.screen_size)
         if min(x, width - 1 - x) < _CORNER and min(y, height - 1 - y) < _CORNER:
             raise ToolError("canto da tela: atalho de sistema não permitido")
         return x, y

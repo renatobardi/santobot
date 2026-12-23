@@ -1287,3 +1287,37 @@ def test_without_a_spare_key_control_is_what_goes_in_between(tmp_path: Path) -> 
 
 def test_shift_and_control_need_nothing_in_between(tmp_path: Path) -> None:
     assert release_with(tmp_path, 50, 37) == [(37, 0), (50, 0)]
+
+
+def test_a_call_stuck_in_the_server_does_not_queue_the_others_forever(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(linux, "_LOCK_TIMEOUT_S", 0.05, raising=False)
+    server = Server()
+    native = server.native(tmp_path)
+    inside, release = threading.Event(), threading.Event()
+
+    def hang(display: int, discard: int) -> int:
+        inside.set()
+        release.wait(3)
+        return 1
+
+    server.x11.functions["XSync"].result = hang
+    first = threading.Thread(target=native.motion, args=(1, 1), daemon=True)
+    first.start()
+    assert inside.wait(1)
+    done: list[BaseException | None] = []
+
+    def second() -> None:
+        try:
+            native.screen_size()
+            done.append(None)
+        except ComputerUnavailable as error:
+            done.append(error)
+
+    waiting = threading.Thread(target=second, daemon=True)
+    waiting.start()
+    waiting.join(1)
+    release.set()
+    first.join(1)
+    assert done and "não respondeu" in str(done[0])
