@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import itertools
 import os
 import socket
 import time
@@ -258,9 +259,13 @@ def _shown(page: PageSnapshot) -> str:
     return f"Title: {page.title}\nURL: {page.url}\n\n{page.text}"
 
 
+_sequence = itertools.count()  # two pictures can fall in one tick of the clock
+
+
 def _save_screenshot(folder: Path, png: bytes) -> Path:
     ensure_private_dir(folder)
-    path = folder / f"page-{time.time_ns():020d}.png"  # fixed width: name order is age order
+    # Fixed-width fields, so that name order is age order.
+    path = folder / f"page-{time.time_ns():020d}-{next(_sequence):06d}.png"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(path, flags, 0o600), "wb") as file:
         file.write(png)

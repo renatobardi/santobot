@@ -560,6 +560,17 @@ async def test_a_picture_that_would_show_a_password_is_not_taken(
     assert not (agents.agent_dir("alpha") / "screenshots").exists()
 
 
+def test_two_screenshots_in_one_tick_of_the_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The clock of Windows moves in steps of milliseconds."""
+    monkeypatch.setattr(browser_tools.time, "time_ns", lambda: 7)
+    first = browser_tools._save_screenshot(tmp_path / "shots", b"1")
+    second = browser_tools._save_screenshot(tmp_path / "shots", b"2")
+    assert (first.read_bytes(), second.read_bytes()) == (b"1", b"2")
+    assert first.name < second.name  # name order is age order
+
+
 async def test_only_the_latest_screenshots_are_kept(
     registry: ToolRegistry, world: World, agents: AgentStore
 ) -> None:
