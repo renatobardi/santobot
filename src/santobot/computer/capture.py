@@ -53,9 +53,17 @@ class WindowView:
     wherever one of them is not what is seen.
     """
 
-    def __init__(self, layers: Sequence[tuple[Bounds, bool]], *, screen_width: int) -> None:
+    def __init__(
+        self,
+        layers: Sequence[tuple[Bounds, bool]],
+        *,
+        screen_width: int,
+        grab_size: tuple[int, int] | None = None,
+    ) -> None:
+        """``grab_size``: what the grab must measure, where it is not scaled."""
         self._layers = layers
         self._screen_width = screen_width
+        self._grab_size = grab_size
         self.origin = (0.0, 0.0)  # of the picture, on the screen
         self._scale = 1.0  # points per pixel of the grab
         self._width = 0
@@ -65,6 +73,8 @@ class WindowView:
         return self._scale * self._width / image_width
 
     def __call__(self, bgra: bytes, width: int, height: int) -> tuple[bytes, int, int]:
+        if self._grab_size not in (None, (width, height)):
+            raise ComputerUnavailable("O tamanho da tela não confere com a captura; tente de novo.")
         self._scale = screen_scale(self._screen_width, width)
         boxes = [self._box(bounds, own, width, height) for bounds, own in self._layers]
         mine = [box for box in boxes if box[4] and box[0] < box[2] and box[1] < box[3]]

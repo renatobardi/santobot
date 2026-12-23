@@ -6,12 +6,12 @@ ever sent. Wayland has no equivalent open to any client, so it is refused.
 
 from __future__ import annotations
 
-import configparser
 import contextlib
 import ctypes
 import functools
 import os
 import posixpath
+import re
 import shlex
 import shutil
 import stat
@@ -35,6 +35,7 @@ from santobot.computer.backend import (
     launch_environment,
     matches_shortcut,
     perform_drag,
+    screen_window,
     validate_button,
     validate_direction,
     validate_key,
@@ -63,8 +64,6 @@ _X11: dict[str, tuple[Any, list[Any]]] = {
     "XCloseDisplay": (_int, [_Display]),
     "XDefaultRootWindow": (_Window, [_Display]),
     "XDefaultScreen": (_int, [_Display]),
-    "XDisplayWidth": (_int, [_Display, _int]),
-    "XDisplayHeight": (_int, [_Display, _int]),
     "XSync": (_int, [_Display, _bool]),
     "XFree": (_int, [ctypes.c_void_p]),
     "XInternAtom": (_Atom, [_Display, ctypes.c_char_p, _bool]),
@@ -98,6 +97,8 @@ _FROM_PAGER = 2  # window managers honour activation requests that say so
 _XKB_CORE_KEYBOARD = 0x100
 _LOCK_MASK = 2
 _MAX_DESCENDANTS = 64
+_LOCK_TIMEOUT_S = 3.0
+_MENU_KEYSYMS = ("Alt_L", "Alt_R", "Meta_L", "Meta_R", "Super_L", "Super_R", "Hyper_L", "Hyper_R")
 _MAX_TOPLEVEL = 2048
 _INPUT_OUTPUT, _IS_VIEWABLE = 1, 2
 LAUNCH_ENVIRONMENT = (
@@ -168,6 +169,22 @@ class _Event(ctypes.Union):
     _fields_ = (("client", _ClientMessage), ("pad", ctypes.c_long * 24))  # sizeof(XEvent)
 
 
+@dataclass(frozen=True)
+class Stacked:
+    window: int  # child of the root: the window manager's frame, where there is one
+    bounds: tuple[int, int, int, int] | None
+    inner: tuple[int, int, int, int] | None = None  # without client side shadows
+    see_through: bool = False  # it has an alpha channel
+    opaque: tuple[tuple[int, int, int, int], ...] = ()  # where the application says it has none
+
+
+def _cut(part: tuple[int, ...], area: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    left, top = max(part[0], area[0]), max(part[1], area[1])
+    right = min(part[0] + part[2], area[0] + area[2])
+    bottom = min(part[1] + part[3], area[1] + area[3])
+    return left, top, max(right - left, 0), max(bottom - top, 0)
+
+
 def _declare(library: Any, signatures: dict[str, tuple[Any, list[Any]]]) -> Any:
     for name, (result, arguments) in signatures.items():
         function = getattr(library, name)
@@ -217,12 +234,17 @@ class X11Native:
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[Any]:
-        with self._lock:
+        # A call may be stuck in the server (another client holds a grab): do not queue behind it.
+        if not self._lock.acquire(timeout=_LOCK_TIMEOUT_S):
+            raise ComputerUnavailable("O servidor X11 não respondeu a tempo.")
+        try:
             # Again each time: the handler is global and screen capture installs its own.
             self._check_alive()
             self._x11.XSetErrorHandler(_on_error)
             yield self._display
             self._check_alive()
+        finally:
+            self._lock.release()
 
     def _check_alive(self) -> None:
         if self._display is None or self._display in _lost:
@@ -236,46 +258,86 @@ class X11Native:
             self._display = None
 
     def release_modifiers(self) -> None:
-        """Let go of every modifier the person holds: ours are pressed one by one."""
+        """Let go of every modifier the person holds: ours are pressed one by one.
+
+        Super or Alt released with nothing in between opens the overview or a menu, so a key
+        that does nothing is tapped first, while it is still down.
+        """
         with self._locked() as display:
             keys = (ctypes.c_ubyte * 32)()  # one bit per keycode
             self._x11.XQueryKeymap(display, ctypes.byref(keys))
             codes = {
-                self._x11.XKeysymToKeycode(display, self._x11.XStringToKeysym(name.encode()))
+                name: self._x11.XKeysymToKeycode(display, self._x11.XStringToKeysym(name.encode()))
                 for name in _HELD_KEYSYMS
             }
-            for code in sorted(codes - {0}):
-                if keys[code // 8] & (1 << code % 8):
-                    self._xtst.XTestFakeKeyEvent(display, code, False, 0)
+            held = sorted(
+                {code for code in codes.values() if code and keys[code // 8] & (1 << code % 8)}
+            )
+            if any(codes[name] in held for name in _MENU_KEYSYMS):
+                mask = self.spare_keycode() or codes["Control_L"]
+                if mask:
+                    self._xtst.XTestFakeKeyEvent(display, mask, True, 0)
+                    self._xtst.XTestFakeKeyEvent(display, mask, False, 0)
+            for code in held:
+                self._xtst.XTestFakeKeyEvent(display, code, False, 0)
             self._x11.XSync(display, False)
 
-    def stacked(self) -> list[tuple[int, tuple[int, int, int, int] | None]]:
+    def stacked(self) -> list[Stacked]:
         """Windows that show, front to back, with their bounds on the screen."""
         with self._locked() as display:
             children = self._tree(self._root)
             if len(children) > _MAX_TOPLEVEL:
                 raise ComputerUnavailable("Há janelas demais para saber o que está na tela.")
-            found: list[tuple[int, tuple[int, int, int, int] | None]] = []
+            found: list[Stacked] = []
             for window in reversed(children):  # listed bottom to top
-                attributes = _WindowAttributes()
-                reference = ctypes.byref(attributes)
-                if not self._x11.XGetWindowAttributes(display, window, reference):
-                    found.append((window, None))
+                attributes = self._attributes(display, window)
+                if attributes is None:
+                    found.append(Stacked(window, None))
                 elif (
                     attributes.map_state == _IS_VIEWABLE
                     and attributes.window_class == _INPUT_OUTPUT
                 ):
-                    border = 2 * attributes.border_width
-                    width, height = attributes.width + border, attributes.height + border
-                    found.append((window, (attributes.x, attributes.y, width, height)))
+                    found.append(self._surface(display, window, attributes))
             return found
 
+    def _attributes(self, display: Any, window: int) -> _WindowAttributes | None:
+        attributes = _WindowAttributes()
+        read = self._x11.XGetWindowAttributes(display, window, ctypes.byref(attributes))
+        return attributes if read else None
+
+    def _surface(self, display: Any, window: int, frame: _WindowAttributes) -> Stacked:
+        border = 2 * frame.border_width
+        bounds = (frame.x, frame.y, frame.width + border, frame.height + border)
+        client = self._client(window)
+        attributes = frame if client == window else self._attributes(display, client)
+        if attributes is None:
+            return Stacked(window, None)
+        see_through = 32 in (frame.depth, attributes.depth)
+        extents = self._numbers(client, "_GTK_FRAME_EXTENTS")
+        region = self._numbers(client, "_NET_WM_OPAQUE_REGION")
+        if not extents and not region:
+            return Stacked(window, bounds, see_through=see_through)
+        x, y, child = _int(), _int(), _Window()  # where the client is on the screen
+        references = map(ctypes.byref, (x, y, child))
+        self._x11.XTranslateCoordinates(display, client, self._root, 0, 0, *references)
+        inner = None
+        if len(extents) == 4:
+            left, right, top, bottom = extents
+            width, height = attributes.width - left - right, attributes.height - top - bottom
+            inner = (x.value + left, y.value + top, max(width, 0), max(height, 0))
+        opaque = tuple(
+            _cut((x.value + dx, y.value + dy, width, height), inner or bounds)
+            for dx, dy, width, height in zip(*[iter(region)] * 4, strict=False)
+        )
+        return Stacked(window, bounds, inner, see_through, opaque)
+
     def screen_size(self) -> tuple[int, int]:
+        """Asked of the server each time: Xlib's own figures are those of the start."""
         with self._locked() as display:
-            return (
-                self._x11.XDisplayWidth(display, self._screen),
-                self._x11.XDisplayHeight(display, self._screen),
-            )
+            attributes = _WindowAttributes()
+            if not self._x11.XGetWindowAttributes(display, self._root, ctypes.byref(attributes)):
+                raise ComputerUnavailable("Não foi possível ler o tamanho da tela.")
+            return attributes.width, attributes.height
 
     def motion(self, x: int, y: int) -> None:
         with self._locked() as display:
@@ -406,18 +468,21 @@ class X11Native:
             finally:
                 self._x11.XFree(data)
 
-    def pid_of(self, window: int) -> int | None:
-        """Process of the application window in ``window``, past the window manager's frame."""
-        if not window:
-            return None
-        pending, client = [window], window
+    def _client(self, window: int) -> int:
+        """The application window in ``window``, past the window manager's frame."""
+        pending = [window]
         for candidate in pending:  # grows while it is walked: breadth first
             if self._property(candidate, "WM_STATE") is not None:  # ICCCM: the client window
-                client = candidate
-                break
+                return candidate
             if len(pending) < _MAX_DESCENDANTS:
                 pending += self._children(candidate)[: _MAX_DESCENDANTS - len(pending)]
-        return next(iter(self._numbers(client, "_NET_WM_PID")), None)
+        return window
+
+    def pid_of(self, window: int) -> int | None:
+        """Process of the application window in ``window``."""
+        if not window:
+            return None
+        return next(iter(self._numbers(self._client(window), "_NET_WM_PID")), None)
 
     def process_name(self, pid: int | None) -> str | None:
         if pid is None:
@@ -526,6 +591,30 @@ _ALWAYS_ASK = frozenset(
         "1password",
         "bitwarden",
         # session
+        # file managers, which run what is opened in them, and the desktop shell
+        # (no name from here down was confirmed on a Linux machine)
+        "nautilus",
+        "org.gnome.nautilus",
+        "dolphin",
+        "org.kde.dolphin",
+        "thunar",
+        "nemo",
+        "pcmanfm",
+        "pcmanfm-qt",
+        "plasmashell",
+        # more terminals, interpreters and remote or virtual machines
+        "lxterminal",
+        "mate-terminal",
+        "foot",
+        "guake",
+        "yakuake",
+        "ksh",
+        "node",
+        "nodejs",
+        "ruby",
+        "remmina",
+        "org.remmina.remmina",
+        "virt-manager",
         "gnome-session-quit",
         "loginctl",
         "systemctl",
@@ -546,6 +635,8 @@ class _Entry:
     executable: str  # ``program`` as written: a name or a path
     exec_line: str
     text: str  # the whole file, as it was read
+    in_terminal: bool
+    over_dbus: bool  # started by whatever D-Bus service answers to the id
 
     def names(self, entry_id: str) -> tuple[str, ...]:
         last = entry_id.rsplit(".", 1)[-1]  # org.mozilla.firefox -> firefox
@@ -577,9 +668,52 @@ def user_writable(path: Path, home: str) -> bool:
     """Whether the user, and so an agent with a shell, can put something else at ``path``."""
     mine = Path(home).resolve()
     return any(
-        place.is_relative_to(mine) or os.access(place, os.W_OK) or os.access(place.parent, os.W_OK)
+        place.is_relative_to(mine)
+        # Every folder above counts: renaming one puts another tree at the same path.
+        or any(os.access(folder, os.W_OK) for folder in (place, *place.parents))
         for place in (path, path.resolve())
     )
+
+
+_TRUE = ("true", "1")
+_ESCAPES = {"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
+
+
+def _unescape(value: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        if match[1] not in _ESCAPES:
+            raise ValueError("invalid escape")
+        return _ESCAPES[match[1]]
+
+    return re.sub(r"\\(.?)", replace, value)
+
+
+def _desktop_entry(text: str) -> dict[str, str]:
+    """The ``[Desktop Entry]`` group, read the way GLib's key files are: that is what launches.
+
+    Keys are case sensitive, an indented line is a line like any other, and only a newline ends
+    one. Anything that two readers could take differently raises ``ValueError``.
+    """
+    groups: dict[str, dict[str, str]] = {}
+    group: dict[str, str] | None = None
+    if "\x00" in text:
+        raise ValueError("NUL in entry")
+    for line in text.split("\n"):
+        line = line.removesuffix("\r").lstrip(" \t")
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            name = line.rstrip(" \t")
+            if not name.endswith("]") or name in groups:
+                raise ValueError("bad or repeated group")
+            group = groups[name] = {}
+            continue
+        key, separator, value = line.partition("=")
+        key = key.rstrip(" \t")
+        if group is None or not separator or not key or key in group:
+            raise ValueError("bad or repeated key")
+        group[key] = value.lstrip(" \t")
+    return groups.get("[Desktop Entry]", {})
 
 
 def _read_text(path: Path) -> str:
@@ -591,37 +725,39 @@ def _read_text(path: Path) -> str:
         data = file.read(_MAX_ENTRY_BYTES + 1)
     if len(data) > _MAX_ENTRY_BYTES:
         raise ValueError("file too large")
-    return data.decode("utf-8", "replace")
+    return data.decode("utf-8")
 
 
 def _read_entry(path: Path) -> _Entry | None:
-    parser = configparser.RawConfigParser(strict=False, delimiters=("=",))
     try:
         text = _read_text(path)
-        parser.read_string(text)
-        section = parser["Desktop Entry"]
-        words = shlex.split(section.get("exec", ""))
-    except (OSError, ValueError, KeyError, configparser.Error):
+        section = _desktop_entry(text)
+        exec_line = _unescape(section.get("Exec", ""))
+        words = shlex.split(exec_line)
+    except (OSError, ValueError):
         return None
-    hidden = section.get("hidden", "").lower() == "true"
-    if section.get("type") != "Application" or hidden or not words:
+    hidden = section.get("Hidden") == "true"
+    if section.get("Type") != "Application" or hidden or not words:
         return None
     command = next((w.partition("=")[2] for w in words if w.startswith("--command=")), "")
     if os.path.basename(words[0]) == "env":
         words = [w for w in words[1:] if "=" not in w and not w.startswith("-")] or words
     return _Entry(
         path,
-        section.get("name", path.stem)[:80],
+        section.get("Name", path.stem)[:80],
         os.path.basename(words[0]),
-        section.get("startupwmclass", ""),
+        section.get("StartupWMClass", ""),
         os.path.basename(command),
         words[0],
-        section.get("exec", ""),
+        exec_line,
         text,
+        section.get("Terminal") in _TRUE,
+        section.get("DBusActivatable") in _TRUE,
     )
 
 
 class LinuxBackend:
+    exact_capture = True  # X11 points are pixels
     threaded_lookups = True  # X11 round trips and every desktop entry
     always_ask = _ALWAYS_ASK
 
@@ -848,6 +984,11 @@ class LinuxBackend:
         _require_identifier(identifier)
         entry = self._entry(identifier)
         entry_id = entry.path.stem
+        if entry.over_dbus:
+            raise ValueError(
+                "a entrada é ativada por D-Bus (DBusActivatable): o que abriria pode não ser o "
+                "Exec mostrado, por isso o SantoBot não a abre"
+            )
         program = entry.executable
         if not posixpath.isabs(program):
             program = self._which(program) or ""
@@ -862,6 +1003,7 @@ class LinuxBackend:
             ask_reason=reason,
             command=entry.exec_line,
             files=_files_of(entry, program),
+            runs_commands=entry.in_terminal,
         )
 
     def launch_app(self, resolved: Resolved) -> None:
@@ -901,8 +1043,18 @@ class LinuxBackend:
         self._native.activate(window)
 
     def screen_windows(self) -> list[ScreenWindow]:
+        stacked = self._native.stacked()
+        owners = [self._name_of(entry.window) for entry in stacked]
+        below = [(owner, entry.bounds) for owner, entry in zip(owners, stacked, strict=True)]
         return [
-            ScreenWindow(self._name_of(window), bounds) for window, bounds in self._native.stacked()
+            screen_window(
+                owner,
+                entry.bounds,
+                below=below[place + 1 :],
+                inner=entry.inner,
+                opaque=entry.opaque if entry.see_through else None,
+            )
+            for place, (owner, entry) in enumerate(zip(owners, stacked, strict=True))
         ]
 
     def list_windows(self) -> list[WindowInfo]:

@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, cast
 
 from santobot.computer.backend import (
@@ -19,9 +19,11 @@ from santobot.computer.backend import (
     Resolved,
     ScreenWindow,
     WindowInfo,
+    file_identity,
     launch_environment,
     matches_shortcut,
     perform_drag,
+    screen_window,
     validate_button,
     validate_direction,
     validate_key,
@@ -30,6 +32,9 @@ from santobot.computer.backend import (
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _GA_ROOT = 2
 _SW_RESTORE = 9
+_GWL_EXSTYLE, _WS_EX_LAYERED = -20, 0x80000
+_FRAME_HOST = "applicationframehost.exe"
+_CORE_WINDOW = "Windows.UI.Core.CoreWindow"
 _DWMWA_EXTENDED_FRAME_BOUNDS, _DWMWA_CLOAKED = 9, 14
 LAUNCH_ENVIRONMENT = (
     "SystemRoot", "SystemDrive", "windir", "ComSpec", "PATH", "PATHEXT", "TEMP", "TMP",
@@ -86,6 +91,33 @@ def send_keys_sequence(key: str, modifiers: Sequence[str] = ()) -> str:
 
 
 def _process_name(window: int | None) -> str | None:
+    """Exe name of the application ``window`` shows, past the Store apps' frame host."""
+    return hosted_process(_own_process(window), lambda: _inner_windows(window))
+
+
+def _inner_windows(window: int | None) -> list[tuple[str, str | None]]:
+    """(class, process) of the windows inside ``window``."""
+    if sys.platform != "win32" or not window:
+        return []
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")
+    visitor = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, visitor, wintypes.LPARAM]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    found: list[tuple[str, str | None]] = []
+
+    def visit(child: int, _: int) -> bool:
+        kind = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(child, kind, len(kind))
+        found.append((kind.value, _own_process(child)))
+        return True
+
+    user32.EnumChildWindows(window, visitor(visit), 0)
+    return found
+
+
+def _own_process(window: int | None) -> str | None:
     """Exe name of the process that owns ``window``."""
     if sys.platform != "win32" or not window:
         return None
@@ -155,6 +187,25 @@ _ALWAYS_ASK = frozenset(
         "bitwarden.exe",
         "keepass.exe",
         "keepassxc.exe",
+        # interpreters, other terminals and remote machines
+        "py.exe",
+        "python.exe",
+        "pythonw.exe",
+        "node.exe",
+        "ftp.exe",
+        "mstsc.exe",
+        "putty.exe",
+        "alacritty.exe",
+        "wezterm-gui.exe",
+        # system configuration
+        "msconfig.exe",
+        "systempropertiesadvanced.exe",
+        "systempropertiescomputername.exe",
+        "systempropertiesdataexecutionprevention.exe",
+        "systempropertieshardware.exe",
+        "systempropertiesperformance.exe",
+        "systempropertiesprotection.exe",
+        "systempropertiesremote.exe",
         # end the session with no argument
         "logoff.exe",
         "shutdown.exe",
@@ -168,11 +219,15 @@ def resolve_executable(
     registered: Callable[[str], str | None],
     directories: Sequence[str],
     isfile: Callable[[str], bool],
+    *,
+    trusted: Sequence[str],
+    realpath: Callable[[str], str],
 ) -> tuple[str, bool] | None:
     """Full path of the program ``name`` and whether only an administrator could put it there.
 
     Never the current directory or ``PATH``, where a file dropped by anyone would be found.
-    ``registered`` reads the "App Paths" entry of a registry hive.
+    ``registered`` reads the "App Paths" entry of a registry hive. Whoever registered it, a
+    program is trusted only if the file, links and junctions followed, is inside ``trusted``.
     """
 
     def app_path(hive: str) -> str | None:
@@ -181,13 +236,42 @@ def resolve_executable(
         same = ntpath.basename(path).casefold() == name.casefold()
         return path if local and same and isfile(path) else None
 
+    def protected(path: str) -> bool:
+        real = ntpath.normcase(ntpath.normpath(realpath(path)))
+        folders = (ntpath.normcase(ntpath.normpath(realpath(folder))) for folder in trusted)
+        return any(real.startswith(folder + "\\") for folder in folders)
+
     if found := app_path("HKLM"):
-        return found, True
+        return found, protected(found)
     for directory in directories:
         if isfile(path := ntpath.join(directory, name)):
-            return path, True
+            return path, protected(path)
     mine = app_path("HKCU")
     return None if mine is None else (mine, False)
+
+
+UNIDENTIFIED = "janela não identificada"
+
+
+def hosted_process(
+    process: str | None, children: Callable[[], Iterable[tuple[str, str | None]]]
+) -> str | None:
+    """The application a window shows, given the process of the window itself.
+
+    Calculator, Settings and other Store apps all live in the frame of one host process: the
+    application is the process of the ``CoreWindow`` inside it. ``None`` if that cannot be told.
+    ``children`` lists (class, process) of the windows inside.
+    """
+    if process is None or process.casefold() != _FRAME_HOST:
+        return process
+    inside = {name for kind, name in children() if kind == _CORE_WINDOW and name}
+    hosted = [name for name in inside if name.casefold() != _FRAME_HOST]
+    return hosted[0] if len(hosted) == 1 else None
+
+
+def owner_of(window: int, process: str | None) -> str | None:
+    """Who is under the pointer: a window of an unknown owner is somebody, never ``None``."""
+    return None if not window else process or UNIDENTIFIED
 
 
 def modifier_releases(held: Callable[[int], bool]) -> list[tuple[int, bool]]:
@@ -292,7 +376,8 @@ class WindowsNative:
         user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
         user32.GetAncestor.restype = wintypes.HWND
         window = user32.WindowFromPoint(wintypes.POINT(x, y))
-        return _process_name(user32.GetAncestor(window, _GA_ROOT) if window else None)
+        root = user32.GetAncestor(window, _GA_ROOT) if window else None
+        return owner_of(root or 0, _process_name(root))
 
     def executable(self, name: str) -> tuple[str, bool] | None:
         if sys.platform != "win32":
@@ -309,7 +394,22 @@ class WindowsNative:
 
         root = os.environ.get("SYSTEMROOT", r"C:\Windows")
         directories = [ntpath.join(root, "System32"), root]
-        return resolve_executable(name, registered, directories, os.path.isfile)
+        programs = ("PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432")
+        protected = [root, *(os.environ[key] for key in programs if os.environ.get(key))]
+        return resolve_executable(
+            name,
+            registered,
+            directories,
+            os.path.isfile,
+            trusted=protected,
+            realpath=self.real_path,
+        )
+
+    def real_path(self, path: str) -> str:
+        return os.path.realpath(path)
+
+    def identity(self, path: str) -> tuple[int, ...]:
+        return file_identity(path)
 
     def start(self, path: str, environment: dict[str, str]) -> None:
         if sys.platform != "win32":
@@ -342,8 +442,8 @@ class WindowsNative:
         user32.EnumWindows(visitor(visit), 0)
         return found
 
-    def stacked(self) -> list[tuple[str | None, tuple[int, int, int, int] | None]]:
-        """Every window that shows, front to back: (exe name, bounds in physical pixels)."""
+    def stacked(self) -> list[tuple[str | None, tuple[int, int, int, int] | None, bool]]:
+        """Every window that shows, front to back: (exe name, bounds in pixels, layered)."""
         if sys.platform != "win32":
             raise ComputerUnavailable(MISSING_EXTRA)
         from ctypes import wintypes
@@ -360,7 +460,8 @@ class WindowsNative:
             ctypes.c_void_p,
             wintypes.DWORD,
         ]
-        found: list[tuple[str | None, tuple[int, int, int, int] | None]] = []
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        found: list[tuple[str | None, tuple[int, int, int, int] | None, bool]] = []
 
         def visit(window: int, _: int) -> bool:
             if not user32.IsWindowVisible(window) or user32.IsIconic(window):
@@ -376,10 +477,12 @@ class WindowsNative:
                 window, _DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), size
             )
             width, height = rect.right - rect.left, rect.bottom - rect.top
+            layered = bool(user32.GetWindowLongW(window, _GWL_EXSTYLE) & _WS_EX_LAYERED)
             if failed:
-                found.append((_process_name(window), None))
+                found.append((_process_name(window), None, layered))
             elif width > 0 and height > 0:
-                found.append((_process_name(window), (rect.left, rect.top, width, height)))
+                bounds = (rect.left, rect.top, width, height)
+                found.append((_process_name(window), bounds, layered))
             return True
 
         if not user32.EnumWindows(visitor(visit), 0):
@@ -416,6 +519,7 @@ def _require_exe_name(identifier: str) -> None:
 
 
 class WindowsBackend:
+    exact_capture = False
     threaded_lookups = False
     always_ask = _ALWAYS_ASK
 
@@ -440,7 +544,13 @@ class WindowsBackend:
         return None if name is None else str(name)
 
     def screen_windows(self) -> list[ScreenWindow]:
-        return [ScreenWindow(owner, bounds) for owner, bounds in self._native.stacked()]
+        stacked = self._native.stacked()
+        below = [(owner, bounds) for owner, bounds, _ in stacked]
+        return [
+            # A layered window has no opaque part that can be told.
+            screen_window(owner, bounds, below=below[place + 1 :], opaque=() if layered else None)
+            for place, (owner, bounds, layered) in enumerate(stacked)
+        ]
 
     def list_windows(self) -> list[WindowInfo]:
         return [
@@ -464,11 +574,26 @@ class WindowsBackend:
         path, trusted = found
         reason = None
         if not trusted:
-            reason = "Só o registro do seu usuário aponta este programa: confira o caminho."
+            reason = "O programa está fora das pastas protegidas do Windows: confira o caminho."
         app = _app(ntpath.basename(path))
-        return Resolved(app, path=path, ask_reason=reason, files=(path,))
+        try:
+            identity = self._identity(path)
+        except OSError as error:
+            raise ValueError(f"não foi possível ler o programa: {identifier}") from error
+        files = tuple(dict.fromkeys((path, identity[0])))
+        return Resolved(app, path=path, handle=identity, ask_reason=reason, files=files)
+
+    def _identity(self, path: str) -> tuple[str, tuple[int, ...]]:
+        real = self._native.real_path(path)
+        return str(real), self._native.identity(real)
 
     def launch_app(self, resolved: Resolved) -> None:
+        try:
+            unchanged = self._identity(resolved.path) == resolved.handle
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            raise ComputerUnavailable(f"O programa {resolved.app.name} mudou depois da aprovação.")
         try:
             environment = launch_environment(os.environ, LAUNCH_ENVIRONMENT)
             self._native.start(resolved.path, environment)

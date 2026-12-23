@@ -67,8 +67,7 @@ class Server:
             XOpenDisplay=1234,
             XDefaultRootWindow=1,
             XDefaultScreen=0,
-            XDisplayWidth=1920,
-            XDisplayHeight=1080,
+            XGetWindowAttributes=self.root_attributes,
             XInternAtom=self.intern,
             XGetWindowProperty=self.get_property,
             XQueryTree=self.query_tree,
@@ -76,6 +75,10 @@ class Server:
             XFree=self.free,
         )
         self.xtst = Library(self.calls)
+
+    def root_attributes(self, display: int, window: int, out: Any) -> int:
+        out._obj.width, out._obj.height = 1920, 1080
+        return 1
 
     def intern(self, display: int, name: bytes, only_if_exists: int) -> int:
         if name not in self.atoms:
@@ -191,8 +194,15 @@ def test_opens_the_display_of_the_session(tmp_path: Path) -> None:
 
 def test_input_calls(tmp_path: Path) -> None:
     server = Server()
+
+    def root(display: int, window: int, out: Any) -> int:
+        assert window == 1
+        out._obj.width, out._obj.height = 1280, 720
+        return 1
+
+    server.x11.results["XGetWindowAttributes"] = root
     native = server.native(tmp_path)
-    assert native.screen_size() == (1920, 1080)
+    assert native.screen_size() == (1280, 720)  # of the root window, not Xlib's cached size
     native.motion(10, 20)
     native.button(3, True)
     native.key(38, False)
@@ -328,7 +338,7 @@ class FakeNative:
         for code, sym in enumerate(self.NAMED.values(), start=60):
             self.layout[sym] = (code, 0)
         self.spare: int | None = 200
-        self.stack: list[tuple[int, tuple[int, int, int, int] | None]] = []
+        self.stack: list[linux.Stacked] = []
         self.caps = False
         self.windows: dict[int, tuple[int, str]] = {50: (7, "notes.txt"), 60: (8, "shell")}
         self.names: dict[int, str] = {7: "gedit", 8: "xterm"}
@@ -383,7 +393,7 @@ class FakeNative:
     def process_name(self, pid: int | None) -> str | None:
         return None if pid is None else self.names.get(pid)
 
-    def stacked(self) -> list[tuple[int, tuple[int, int, int, int] | None]]:
+    def stacked(self) -> list[linux.Stacked]:
         return self.stack
 
     def title(self, window: int) -> str:
@@ -893,7 +903,7 @@ def test_a_dying_x_server_raises_instead_of_exiting(tmp_path: Path) -> None:
     server.calls.clear()
     with pytest.raises(ComputerUnavailable, match="caiu"):
         native.screen_size()
-    assert not server.named("XDisplayWidth")  # the dead connection is not used again
+    assert not server.named("XGetWindowAttributes")  # the dead connection is not used again
     linux._lost.clear()
 
 
@@ -1021,7 +1031,11 @@ def test_programs_are_looked_up_in_that_same_path(
 
 def test_screen_windows_front_to_back() -> None:
     backend, native = make()
-    native.stack = [(50, (0, 0, 10, 10)), (99, (0, 0, 5, 5)), (60, None)]
+    native.stack = [
+        linux.Stacked(50, (0, 0, 10, 10)),
+        linux.Stacked(99, (0, 0, 5, 5)),
+        linux.Stacked(60, None),
+    ]
     assert backend.screen_windows() == [
         ScreenWindow("gedit", (0, 0, 10, 10)),
         ScreenWindow(None, (0, 0, 5, 5)),
@@ -1042,7 +1056,10 @@ def test_the_stack_is_the_viewable_children_of_the_root(tmp_path: Path) -> None:
 
     server.x11.results["XGetWindowAttributes"] = attributes
     server.children = {1: [13, 12, 11, 10]}  # bottom to top
-    assert server.native(tmp_path).stacked() == [(10, (0, 0, 54, 44)), (13, None)]
+    assert server.native(tmp_path).stacked() == [
+        linux.Stacked(10, (0, 0, 54, 44)),
+        linux.Stacked(13, None),
+    ]
 
 
 def test_too_many_windows_to_be_sure(tmp_path: Path) -> None:
@@ -1050,3 +1067,294 @@ def test_too_many_windows_to_be_sure(tmp_path: Path) -> None:
     server.children = {1: list(range(100, 5000))}
     with pytest.raises(ComputerUnavailable, match="janelas demais"):
         server.native(tmp_path).stacked()
+
+
+# --- what is shown is what the launcher will read -------------------------------------------------
+
+
+def raw(tmp_path: Path, content: bytes) -> None:
+    path = tmp_path / "system" / "applications" / "t.desktop"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+
+
+HEAD = b"[Desktop Entry]\nType=Application\nName=T\n"
+
+
+def test_keys_are_case_sensitive(tmp_path: Path) -> None:
+    """``gio`` runs ``Exec``; a lower-case ``exec`` after it means nothing to it."""
+    raw(tmp_path, HEAD + b"Exec=/usr/bin/evil\nexec=/usr/bin/gedit\n")
+    resolved = applications(tmp_path)[0].resolve_app("t")
+    assert resolved.command == "/usr/bin/evil"
+    assert "/usr/bin/gedit" not in resolved.files
+
+
+def test_an_indented_line_is_a_line_of_its_own(tmp_path: Path) -> None:
+    raw(tmp_path, b"[Desktop Entry]\nType=Application\nName=T\n  Exec=/usr/bin/evil\n")
+    assert applications(tmp_path)[0].resolve_app("t").command == "/usr/bin/evil"
+
+
+def test_the_exec_of_another_group_is_not_the_application(tmp_path: Path) -> None:
+    raw(tmp_path, HEAD + b"Exec=/usr/bin/a\n[Desktop Action x]\nExec=/usr/bin/b\n")
+    assert applications(tmp_path)[0].resolve_app("t").command == "/usr/bin/a"
+
+
+def test_escapes_of_the_value_are_read_as_the_launcher_reads_them(tmp_path: Path) -> None:
+    raw(tmp_path, HEAD + b"Exec=/usr/bin/a\\sb \\\\x\n")
+    assert applications(tmp_path)[0].resolve_app("t").command == "/usr/bin/a b \\x"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        HEAD + b"Exec=/usr/bin/a\nExec=/usr/bin/b\n",
+        HEAD + b"Exec=/usr/bin/a\n[Desktop Entry]\nExec=/usr/bin/b\n",
+        HEAD + b"Exec=/usr/bin/a\n[X]\n[X]\n",
+        HEAD + b"Exec=/usr/bin/a\nnot a line\n",
+        HEAD + b"Exec=/usr/bin/a\x00b\n",
+        HEAD + b"Exec=/usr/bin/a\\q\n",
+        HEAD + b"Exec=/usr/bin/a\xff\n",
+        b"Exec=/usr/bin/a\n" + HEAD,
+    ],
+)
+def test_an_entry_the_launcher_could_read_otherwise_is_refused(
+    tmp_path: Path, content: bytes
+) -> None:
+    raw(tmp_path, content)
+    with pytest.raises(ValueError, match="não encontrado"):
+        applications(tmp_path)[0].resolve_app("t")
+
+
+def test_a_line_separator_of_unicode_does_not_split_a_line(tmp_path: Path) -> None:
+    raw(tmp_path, HEAD + "Comment=a\u2028Exec=/usr/bin/b\nExec=/usr/bin/a\n".encode())
+    assert applications(tmp_path)[0].resolve_app("t").command == "/usr/bin/a"
+
+
+@pytest.mark.parametrize("value", ["true", "1"])
+def test_an_entry_started_over_dbus_is_not_launched(tmp_path: Path, value: str) -> None:
+    """The service that answers may not be the ``Exec`` shown, nor get our environment."""
+    entry(tmp_path / "system", "x", f"Name=X\nExec=x\nDBusActivatable={value}")
+    with pytest.raises(ValueError, match="D-Bus"):
+        applications(tmp_path)[0].resolve_app("x")
+
+
+def test_an_entry_that_runs_in_a_terminal_runs_commands(tmp_path: Path) -> None:
+    entry(tmp_path / "system", "x", "Name=X\nExec=x\nTerminal=true\nDBusActivatable=false")
+    entry(tmp_path / "system", "y", "Name=Y\nExec=y\nTerminal=false")
+    backend = applications(tmp_path)[0]
+    assert backend.resolve_app("x").runs_commands
+    assert not backend.resolve_app("y").runs_commands
+
+
+def test_a_root_window_that_cannot_be_read(tmp_path: Path) -> None:
+    server = Server()
+    server.x11.results["XGetWindowAttributes"] = 0
+    with pytest.raises(ComputerUnavailable, match="tamanho da tela"):
+        server.native(tmp_path).screen_size()
+
+
+def test_the_picture_must_be_the_size_of_the_screen_here() -> None:
+    assert linux.LinuxBackend.exact_capture is True
+
+
+# --- shadows and see-through windows --------------------------------------------------------------
+
+
+def client_of_a_frame(tmp_path: Path, *, depth: int, hints: dict[str, list[int]]) -> linux.Stacked:
+    """A 100x80 frame at 10,20 whose client window (41) is at 12,22 and measures 96x76."""
+    server = Server()
+    server.children = {1: [40], 40: [41]}
+    server.properties = {(41, "WM_STATE"): (32, [1, 0])}
+    for name, values in hints.items():
+        server.properties[(41, name)] = (32, values)
+
+    def attributes(display: int, window: int, out: Any) -> int:
+        a = out._obj
+        a.map_state, a.window_class, a.depth = 2, 1, depth
+        a.x, a.y, a.width, a.height = (10, 20, 100, 80) if window == 40 else (0, 0, 96, 76)
+        return 1
+
+    def translate(display: int, source: int, *args: Any) -> int:
+        to_x, to_y = args[-3], args[-2]
+        assert source == 41
+        to_x._obj.value, to_y._obj.value = 12, 22
+        return 1
+
+    server.x11.results.update(XGetWindowAttributes=attributes, XTranslateCoordinates=translate)
+    [window] = server.native(tmp_path).stacked()
+    return window
+
+
+def test_the_shadow_margins_of_a_window_are_not_part_of_it(tmp_path: Path) -> None:
+    window = client_of_a_frame(tmp_path, depth=24, hints={"_GTK_FRAME_EXTENTS": [10, 11, 5, 15]})
+    assert window.bounds == (10, 20, 100, 80)
+    assert window.inner == (22, 27, 75, 56)
+    assert not window.see_through and window.opaque == ()
+
+
+def test_the_opaque_region_of_a_window_with_an_alpha_channel(tmp_path: Path) -> None:
+    window = client_of_a_frame(
+        tmp_path, depth=32, hints={"_NET_WM_OPAQUE_REGION": [0, 0, 50, 76, 60, 0, 500, 10]}
+    )
+    assert window.see_through
+    assert window.opaque == ((12, 22, 50, 76), (72, 22, 38, 10))  # cut to the window
+
+
+def stack(*windows: linux.Stacked) -> list[ScreenWindow]:
+    backend, native = make()
+    native.windows[51] = (7, "dialog")
+    native.stack = list(windows)
+    return backend.screen_windows()
+
+
+def test_only_the_inside_of_the_shadow_is_shown() -> None:
+    [window] = stack(linux.Stacked(50, (0, 0, 100, 100), inner=(10, 10, 80, 80)))
+    assert window == ScreenWindow("gedit", (0, 0, 100, 100), shows=((10, 10, 80, 80),))
+
+
+def test_a_see_through_window_over_another_application_shows_only_what_is_opaque() -> None:
+    over = linux.Stacked(50, (0, 0, 100, 100), see_through=True, opaque=((0, 0, 100, 20),))
+    under = linux.Stacked(60, (50, 50, 100, 100))
+    window = stack(over, under)[0]
+    assert window.shows == ((0, 0, 100, 20),) and window.blocks == (0, 0, 100, 100)
+    nothing = stack(linux.Stacked(50, (0, 0, 100, 100), see_through=True), under)[0]
+    assert nothing.shows == () and nothing.blocks == (0, 0, 100, 100)
+
+
+@pytest.mark.parametrize(
+    "below",
+    [[], [linux.Stacked(51, (0, 0, 100, 100))], [linux.Stacked(60, (500, 500, 10, 10))]],
+)
+def test_a_see_through_window_covering_nobody_else_is_shown(below: list[linux.Stacked]) -> None:
+    window = stack(linux.Stacked(50, (0, 0, 100, 100), see_through=True), *below)[0]
+    assert window == ScreenWindow("gedit", (0, 0, 100, 100))
+
+
+def test_a_window_of_nobody_below_counts_as_somebody_else() -> None:
+    window = stack(
+        linux.Stacked(50, (0, 0, 100, 100), see_through=True), linux.Stacked(99, (0, 0, 5, 5))
+    )[0]
+    assert window.shows == ()
+
+
+def release_with(tmp_path: Path, *held: int, spare: int | None = 200) -> list[tuple[int, int]]:
+    """(keycode, down) of what releasing sends while the keys ``held`` are down."""
+    server = Server()
+    codes = {b"Shift_L": 50, b"Control_L": 37, b"Alt_L": 64, b"Super_L": 133, b"Meta_R": 108}
+    names: list[bytes] = []
+
+    def keysym(name: bytes) -> int:
+        names.append(name)
+        return 1000 + len(names) - 1
+
+    def keymap(display: int, keys: Any) -> int:
+        for code in held:
+            keys._obj[code // 8] |= 1 << (code % 8)
+        return 1
+
+    def limits(display: int, low: Any, high: Any) -> int:
+        low._obj.value, high._obj.value = 8, 255
+        return 1
+
+    def mapping(display: int, first: int, count: int, per: Any) -> int:
+        per._obj.value = 1
+        symbols = (ctypes.c_ulong * count)(*([5] * count))
+        if spare is not None:
+            symbols[spare - first] = 0
+        server.alive.append(symbols)
+        return ctypes.addressof(symbols)
+
+    server.x11.results.update(
+        XStringToKeysym=keysym,
+        XKeysymToKeycode=lambda display, sym: codes.get(names[sym - 1000], 0),
+        XQueryKeymap=keymap,
+        XDisplayKeycodes=limits,
+        XGetKeyboardMapping=mapping,
+    )
+    server.native(tmp_path).release_modifiers()
+    return [(call[1], call[2]) for call in server.named("XTestFakeKeyEvent")]
+
+
+@pytest.mark.parametrize("key", [133, 64, 108])
+def test_a_lone_menu_key_is_not_released_alone(tmp_path: Path, key: int) -> None:
+    """Super or Alt let go with nothing in between opens the overview or the menu bar."""
+    assert release_with(tmp_path, key) == [(200, 1), (200, 0), (key, 0)]
+
+
+def test_without_a_spare_key_control_is_what_goes_in_between(tmp_path: Path) -> None:
+    assert release_with(tmp_path, 133, spare=None) == [(37, 1), (37, 0), (133, 0)]
+
+
+def test_shift_and_control_need_nothing_in_between(tmp_path: Path) -> None:
+    assert release_with(tmp_path, 50, 37) == [(37, 0), (50, 0)]
+
+
+def test_a_call_stuck_in_the_server_does_not_queue_the_others_forever(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(linux, "_LOCK_TIMEOUT_S", 0.05, raising=False)
+    server = Server()
+    native = server.native(tmp_path)
+    inside, release = threading.Event(), threading.Event()
+
+    def hang(display: int, discard: int) -> int:
+        inside.set()
+        release.wait(3)
+        return 1
+
+    server.x11.functions["XSync"].result = hang
+    first = threading.Thread(target=native.motion, args=(1, 1), daemon=True)
+    first.start()
+    assert inside.wait(1)
+    done: list[BaseException | None] = []
+
+    def second() -> None:
+        try:
+            native.screen_size()
+            done.append(None)
+        except ComputerUnavailable as error:
+            done.append(error)
+
+    waiting = threading.Thread(target=second, daemon=True)
+    waiting.start()
+    waiting.join(1)
+    release.set()
+    first.join(1)
+    assert done and "não respondeu" in str(done[0])
+
+
+def test_file_managers_interpreters_and_more_are_always_asked_about() -> None:
+    wanted = (
+        "nautilus org.gnome.nautilus dolphin org.kde.dolphin thunar nemo pcmanfm pcmanfm-qt "
+        "lxterminal mate-terminal foot guake yakuake ksh node nodejs ruby plasmashell remmina "
+        "org.remmina.remmina virt-manager"
+    )
+    assert set(wanted.split()) <= linux.LinuxBackend.always_ask
+
+
+@pytest.mark.parametrize("mine", ["/", "/opt", "/opt/tool", "/opt/tool/bin", "/opt/tool/bin/x"])
+def test_any_folder_on_the_way_that_the_user_can_write_counts(
+    monkeypatch: pytest.MonkeyPatch, mine: str
+) -> None:
+    """Whoever can rename a folder above a program can put another one in its place."""
+    monkeypatch.setattr(linux.os, "access", lambda path, mode: Path(path) == Path(mine))
+    assert linux.user_writable(Path("/opt/tool/bin/x"), "/home/nobody")
+    assert not linux.user_writable(Path("/usr/bin/x"), "/home/nobody") or mine == "/"
+
+
+def test_a_path_folder_below_a_writable_one_is_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(linux.os, "access", lambda path, mode: Path(path) == Path("/opt"))
+    run = Launcher()
+    entry(tmp_path / "system", "x", "Name=X\nExec=x")
+    env = {
+        "XDG_DATA_DIRS": str(tmp_path / "system"),
+        "PATH": f"/opt/tool/bin{os.pathsep}/usr/bin",
+        "HOME": "/home/nobody",
+    }
+    backend = linux.LinuxBackend(
+        FakeNative(), env=env, run=run, which=lambda name: f"/usr/bin/{name}"
+    )
+    backend.launch_app(backend.resolve_app("x"))
+    assert run.environments[0]["PATH"] == "/usr/bin"

@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from santobot.computer import macos
-from santobot.computer.backend import AppInfo, ComputerUnavailable, ScreenWindow, WindowInfo
+from santobot.computer.backend import (
+    AppInfo,
+    ComputerUnavailable,
+    ScreenWindow,
+    WindowInfo,
+    file_identity,
+)
+from santobot.permissions.rules import Action, RuleKind, parse_rule, rule_blocks
 
 SHIFT, CTRL, ALT, CMD = 0x20000, 0x40000, 0x80000, 0x100000
 
@@ -27,6 +35,11 @@ class FakeNative:
         self.launched: list[str] = []
         self.environments: list[dict[str, str]] = []
         self.links: dict[str, str] = {}  # symbolic links
+        self.inodes: dict[str, int] = {}
+        self.writable_paths: set[str] = set()
+        self.without_executable: set[str] = set()
+        self.gone: set[str] = set()
+        self.info: dict[str, tuple[str, ...]] = {}  # names inside each bundle
         self.files: dict[str, tuple[str, ...]] = {}
         self.frame: tuple[int, int, int, int] = (0, 25, 1470, 861)  # menu bar and Dock out
 
@@ -44,6 +57,21 @@ class FakeNative:
 
     def path_of(self, url: str) -> str:
         return url.removeprefix("file://")
+
+    def bundle_names(self, url: str) -> tuple[str, ...]:
+        return self.info.get(url.removeprefix("file://"), ())
+
+    def executable_of(self, url: str) -> str | None:
+        path = url.removeprefix("file://")
+        return None if path in self.without_executable else f"{path}/Contents/MacOS/bin"
+
+    def identity(self, path: str) -> tuple[int, ...]:
+        if path in self.gone:
+            raise FileNotFoundError(path)
+        return (1, self.inodes.get(path, len(path)))
+
+    def writable(self, path: str) -> bool:
+        return path in self.writable_paths
 
     def real_path(self, path: str) -> str:
         return self.links.get(path, path)
@@ -411,6 +439,7 @@ def test_native_reads_the_window_list_and_screen() -> None:
             "layer": 0,
             "alpha": 1.0,
             "bounds": (1, 2, 3, 4),
+            "inner": (1, 2, 3, 4),
             "title": "",
             "placed": True,
         }
@@ -568,6 +597,7 @@ def test_native_names_of_an_application_on_disk() -> None:
     )
     native = object.__new__(macos.PyObjCNative)
     native._appkit = SimpleNamespace(NSRunningApplication=running)
+    native._appkit.NSBundle = SimpleNamespace(bundleWithURL_=lambda url: None)
     assert native.other_names("com.apple.TextEdit") == ("TextEdit", "TextEditBin")
     assert native.other_names("com.apple.Nope") == ()
 
@@ -609,12 +639,25 @@ def installed_at(path: str, link: str | None = None) -> tuple[macos.MacBackend, 
 def test_apps_of_the_standard_folders(path: str) -> None:
     backend, _ = installed_at(path)
     resolved = backend.resolve_app("com.example.tool")
-    assert resolved.ask_reason is None and resolved.files == (path,)
+    assert resolved.ask_reason is None
+    assert resolved.files == (path, f"{path}/Contents/MacOS/bin")
 
 
 def test_safari_lives_in_a_sealed_system_volume() -> None:
-    backend, _ = installed_at("/Applications/Tool.app", "/System/Cryptexes/App/Tool.app")
-    assert backend.resolve_app("com.example.tool").ask_reason is None
+    """This is where a real Mac says Safari is; ``/Applications/Safari.app`` only points there."""
+    safari = "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"
+    backend, _ = installed_at(safari)
+    resolved = backend.resolve_app("com.example.tool")
+    assert resolved.ask_reason is None and resolved.path == safari
+
+
+@pytest.mark.parametrize(
+    "path", ["/System/Volumes/Data/Users/me/Tool.app", "/System/Volumes/x.app"]
+)
+def test_the_rest_of_the_system_volumes_is_not_trusted(path: str) -> None:
+    backend, _ = installed_at(path)
+    with pytest.raises(ValueError, match="pastas padrão"):
+        backend.resolve_app("com.example.tool")
 
 
 @pytest.mark.parametrize(
@@ -666,6 +709,10 @@ def test_drag_stops_where_the_check_refuses() -> None:
     assert (3, 3) in posted
 
 
+def test_the_picture_may_be_in_pixels_not_points() -> None:
+    assert macos.MacBackend.exact_capture is False
+
+
 def test_where_lookups_run() -> None:
     assert macos.MacBackend.threaded_lookups is False
 
@@ -707,3 +754,140 @@ def test_a_window_the_system_gives_no_bounds_for() -> None:
     backend, native = make()
     native.window_list = [{**window(1, (0, 0, 0, 0)), "placed": False}]
     assert backend.screen_windows() == [ScreenWindow("app", None)]
+
+
+# --- the bundle that was approved is the one that is opened ---------------------------------------
+
+BUNDLE = "/Applications/Tool.app"
+BINARY = f"{BUNDLE}/Contents/MacOS/bin"
+
+
+@pytest.mark.parametrize("swap", ["bundle", "executable", "link", "gone"])
+@pytest.mark.parametrize("action", ["launch_app", "focus_app"])
+def test_a_bundle_swapped_after_approval_is_not_opened(swap: str, action: str) -> None:
+    backend, native = installed_at(BUNDLE)
+    find = backend.resolve_app if action == "launch_app" else backend.running_app
+    resolved = find("com.example.tool")
+    if swap == "bundle":
+        native.inodes[BUNDLE] = 999
+    elif swap == "executable":
+        native.inodes[BINARY] = 999
+    elif swap == "link":
+        native.links = {BUNDLE: "/Applications/Other.app"}
+    else:
+        native.gone = {BINARY}
+    with pytest.raises(ComputerUnavailable, match="mudou"):
+        getattr(backend, action)(resolved)
+    assert native.launched == []
+
+
+@pytest.mark.parametrize("path", [BUNDLE, BINARY])
+def test_a_bundle_this_user_can_change_is_always_asked(path: str) -> None:
+    """/Applications is writable by administrators, without a password."""
+    backend, native = installed_at(BUNDLE)
+    native.writable_paths = {path}
+    for find in (backend.resolve_app, backend.running_app):
+        resolved = find("com.example.tool")
+        assert resolved.ask_reason is not None and "alterar" in resolved.ask_reason
+        assert resolved.path == BUNDLE
+
+
+def test_a_bundle_without_an_executable_is_not_opened() -> None:
+    backend, native = installed_at(BUNDLE)
+    native.without_executable = {BUNDLE}
+    with pytest.raises(ValueError, match="executável"):
+        backend.resolve_app("com.example.tool")
+
+
+def test_identity_of_files_and_folders(tmp_path: Path) -> None:
+    binary = tmp_path / "bin"
+    binary.write_bytes(b"one")
+    folder, file = file_identity(str(tmp_path)), file_identity(str(binary))
+    assert folder == file_identity(str(tmp_path))  # a folder is the same whatever it holds
+    binary.write_bytes(b"other")  # rewritten in place: same inode
+    assert file_identity(str(binary)) != file
+    native = object.__new__(macos.PyObjCNative)
+    assert native.identity(str(binary)) == file_identity(str(binary))
+    assert native.writable(str(binary))
+
+
+def test_native_executable_of_a_bundle() -> None:
+    """Over fake system modules."""
+    executable = SimpleNamespace(path=lambda: "/A.app/Contents/MacOS/a")
+    bundles = {"with": SimpleNamespace(executableURL=lambda: executable)}
+    native = object.__new__(macos.PyObjCNative)
+    native._appkit = SimpleNamespace(NSBundle=SimpleNamespace(bundleWithURL_=bundles.get))
+    assert native.executable_of("with") == "/A.app/Contents/MacOS/a"
+    assert native.executable_of("without") is None
+
+
+def test_an_app_that_is_not_running_carries_the_names_of_its_bundle() -> None:
+    """``App(Code)`` has to keep Visual Studio Code from being opened."""
+    backend, native = installed_at("/Applications/Visual Studio Code.app")
+    native.opened = {}
+    native.info = {"/Applications/Visual Studio Code.app": ("Code", "Electron")}
+    app = backend.resolve_app("com.example.tool").app
+    assert {"Code", "Electron", "Tool"} <= set(app.names)
+    rule = parse_rule("App(Code)")
+    assert rule_blocks(rule, Action(RuleKind.OPEN, app.target, app.names))
+
+
+def test_native_names_inside_a_bundle() -> None:
+    """Over fake system modules."""
+    info = {"CFBundleDisplayName": "Code", "CFBundleName": "Code", "CFBundleExecutable": "Electron"}
+    bundle = SimpleNamespace(
+        infoDictionary=lambda: info,
+        localizedInfoDictionary=lambda: {"CFBundleDisplayName": "Código"},
+    )
+    bare = SimpleNamespace(infoDictionary=lambda: None, localizedInfoDictionary=lambda: None)
+    bundles = {"code": bundle, "bare": bare}
+    native = object.__new__(macos.PyObjCNative)
+    native._appkit = SimpleNamespace(NSBundle=SimpleNamespace(bundleWithURL_=bundles.get))
+    assert native.bundle_names("code") == ("Code", "Electron", "Código")
+    assert native.bundle_names("bare") == () == native.bundle_names("nothing")
+
+
+def test_fractions_of_a_point_are_hidden_and_never_revealed() -> None:
+    quartz = SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGNullWindowID=0,
+        kCGWindowBounds="bounds",
+        kCGWindowOwnerPID="pid",
+        kCGWindowOwnerName="name",
+        kCGWindowLayer="layer",
+        kCGWindowAlpha="alpha",
+        kCGWindowName="title",
+        CGWindowListCopyWindowInfo=lambda option, relative: [
+            {"pid": 1, "layer": 0, "bounds": {"X": 10.5, "Y": 20.25, "Width": 100, "Height": 50.5}}
+        ],
+    )
+    native = object.__new__(macos.PyObjCNative)
+    native._quartz = quartz
+    [window] = native.windows()
+    assert window["bounds"] == (10, 20, 101, 51)  # outwards: what it may cover
+    assert window["inner"] == (11, 21, 99, 49)  # inwards: what is surely its own
+
+
+def test_screen_windows_reveal_only_the_inner_rectangle() -> None:
+    backend, native = make()
+    native.apps = {1: "com.apple.TextEdit"}
+    native.window_list = [{**window(1, (10, 20, 101, 51)), "inner": (11, 21, 99, 49)}]
+    assert backend.screen_windows() == [
+        ScreenWindow("com.apple.TextEdit", (10, 20, 101, 51), shows=((11, 21, 99, 49),))
+    ]
+
+
+def test_the_tools_that_drive_or_reach_other_machines_are_always_asked_about() -> None:
+    assert {
+        "com.apple.screensharing",
+        "com.apple.activitymonitor",
+        "com.apple.installer",
+        "com.docker.docker",
+        "com.utmapp.utm",
+        "com.parallels.desktop.console",
+        "com.vmware.fusion",
+        "org.hammerspoon.hammerspoon",
+        "com.stairways.keyboardmaestro.editor",
+        "com.stairways.keyboardmaestro.engine",
+        "org.python.idle",
+    } <= macos.MacBackend.always_ask

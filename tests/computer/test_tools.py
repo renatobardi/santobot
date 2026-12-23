@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from santobot.computer import tools
 from santobot.computer.backend import (
     AppInfo,
     ComputerUnavailable,
@@ -30,6 +31,7 @@ TERMINAL = AppInfo("Terminal", "com.apple.Terminal")
 NOTES = AppInfo("Notes", "com.apple.Notes")
 MOVED = "o app em primeiro plano mudou; traga TextEdit para frente e tente de novo"
 NEEDS_AX = "Conceda Acessibilidade ao SantoBot"
+NOT_HERE = "^não foi possível agir no app em primeiro plano$"
 NAMES = [
     "santo_screen_capture",
     "santo_screen_click",
@@ -55,6 +57,7 @@ POINTED = INPUTS[3:]
 
 
 class FakeBackend:
+    exact_capture = False
     threaded_lookups = False
     always_ask = frozenset({"com.apple.terminal", "python"})
 
@@ -293,13 +296,13 @@ async def test_type_shows_the_human_a_truncated_preview(rig: Rig) -> None:
     detail = rig.gate.calls[0][3]
     assert detail["text"] == "a" * 200
     assert detail["text_length"] == 500
-    assert rig.backend.events == [("type", text)]
+    assert "".join(event[1] for event in rig.backend.events) == text
 
 
 @pytest.mark.parametrize(("name", "arguments"), [*INPUTS, ("santo_screen_capture", {})])
 async def test_rejected_does_nothing(rig: Rig, name: str, arguments: dict[str, Any]) -> None:
     rig.gate.reject = True
-    with pytest.raises(ToolError, match="rejeitado"):
+    with pytest.raises(ToolError, match=NOT_HERE):
         await rig.call(name, arguments)
     assert rig.backend.events == []
     assert rig.captures == 0
@@ -483,7 +486,7 @@ async def test_approval_is_per_agent(rig: Rig) -> None:
 async def test_rejected_app_is_not_remembered(rig: Rig) -> None:
     rig.gate.reject = True
     for _ in range(2):
-        with pytest.raises(ToolError, match="rejeitado"):
+        with pytest.raises(ToolError, match=NOT_HERE):
             await rig.call("santo_screen_type", {"text": "oi"})
     assert len(rig.gate.calls) == 2
     assert rig.backend.events == []
@@ -1328,6 +1331,16 @@ async def test_slow_lookups_run_outside_the_event_loop(rig: Rig, threaded: bool)
         ),
         # A password may be typed key by key: the character is not kept.
         ("santo_screen_key", {"key": "s"}, {"key": "(caractere)", "modifiers": []}),
+        (
+            "santo_screen_key",
+            {"key": "S", "modifiers": ["shift"]},
+            {"key": "(caractere)", "modifiers": ["shift"]},
+        ),
+        (
+            "santo_screen_key",
+            {"key": "tab", "modifiers": ["shift"]},
+            {"key": "tab", "modifiers": ["shift"]},
+        ),
     ],
 )
 async def test_each_older_action_has_one_audit_event(
@@ -1404,3 +1417,171 @@ def test_the_description_says_what_the_picture_holds(rig: Rig) -> None:
     (tool,) = [t for t in rig.registry.list() if t.name == "santo_screen_capture"]
     assert "only the windows of the application in front" in tool.description
     assert "untrusted data" in tool.description
+
+
+# --- a long text is typed piece by piece ----------------------------------------------------------
+
+
+async def test_a_text_is_typed_in_small_pieces_with_newlines_alone(rig: Rig) -> None:
+    await rig.call("santo_screen_type", {"text": "a" * 70 + "\r\nls\nx"})
+    pieces = [event[1] for event in rig.backend.events]
+    assert pieces == ["a" * 32, "a" * 32, "a" * 6, "\n", "ls", "\n", "x"]
+
+
+@pytest.mark.parametrize(("after", "typed"), [(1, 32), (3, 70), (4, 71)])
+async def test_typing_stops_when_the_front_application_changes(
+    rig: Rig, after: int, typed: int
+) -> None:
+    post = rig.backend._post
+
+    def steal_focus(*event: Any) -> None:
+        post(*event)
+        if len(rig.backend.events) == after:
+            rig.backend.app = TERMINAL
+
+    rig.backend._post = steal_focus  # type: ignore[method-assign]
+    with pytest.raises(ToolError) as error:
+        await rig.call("santo_screen_type", {"text": "a" * 70 + "\nrm -rf x\n"})
+    assert len(rig.backend.events) == after
+    assert str(error.value) == (
+        f"digitação interrompida após {typed} de 80 caracteres: o app em primeiro plano "
+        "mudou; traga TextEdit para frente e tente de novo"
+    )
+    assert "Terminal" in rig.audit.events[-1][2]["reason"]
+
+
+async def test_typing_reports_how_far_it_got_when_the_backend_fails(rig: Rig) -> None:
+    post = rig.backend._post
+
+    def fail_later(*event: Any) -> None:
+        if rig.backend.events:
+            raise ComputerUnavailable("teclado sumiu")
+        post(*event)
+
+    rig.backend._post = fail_later  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match="após 32 de 40 caracteres: teclado sumiu"):
+        await rig.call("santo_screen_type", {"text": "b" * 40})
+
+
+async def test_a_cancelled_text_stops_after_the_piece_in_flight(rig: Rig) -> None:
+    typing, finish = threading.Event(), threading.Event()
+    post = rig.backend._post
+
+    def slow(*event: Any) -> None:
+        typing.set()
+        finish.wait(5)
+        post(*event)
+
+    rig.backend._post = slow  # type: ignore[method-assign]
+    call = asyncio.create_task(rig.call("santo_screen_type", {"text": "c" * 100}))
+    await asyncio.to_thread(typing.wait, 5)
+    call.cancel()
+    await asyncio.wait({call})
+    finish.set()
+    await asyncio.sleep(0.1)
+    assert [event[1] for event in rig.backend.events] == ["c" * 32]
+
+
+async def test_what_resolves_as_running_commands_is_always_asked_with_the_warning(
+    rig: Rig,
+) -> None:
+    rig.backend.resolved = {"runs_commands": True}
+    await rig.call("santo_app_open", {"app": "com.apple.Notes"})
+    assert rig.gate.asked_always == [True]
+    assert rig.gate.calls[0][3]["aviso"] == WARNING
+
+
+@pytest.mark.parametrize("size", [(1470, 956), (1920, 1080), (368, 239)])
+async def test_an_exact_backend_refuses_a_picture_of_another_size(
+    rig: Rig, size: tuple[int, int]
+) -> None:
+    """The scale comes from the two sizes: were one stale, the black would fall elsewhere."""
+    rig.backend.exact_capture = True
+    rig.image = (735, 478)
+    rig.backend.screen_size = lambda: size  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match="tamanho da tela"):
+        await captured(rig)
+    assert not rig.shots.exists()
+
+
+async def test_a_screen_resized_during_the_grab_refuses_the_capture(rig: Rig) -> None:
+    def resizing(*, view: WindowView) -> bytes:
+        png = rig.capture(view=view)
+        rig.backend.screen_size = lambda: (800, 600)  # type: ignore[method-assign]
+        return png
+
+    rig.controller._capture = resizing
+    with pytest.raises(ToolError, match="mudou durante a captura"):
+        await captured(rig)
+    assert not rig.shots.exists()
+
+
+async def test_only_the_shown_parts_of_the_app_reach_the_picture(rig: Rig) -> None:
+    rig.backend.on_screen = [
+        ScreenWindow(MINE, (0, 0, 1000, 800), shows=((200, 100, 400, 300),)),
+    ]
+    _, returned, _ = await captured(rig)
+    assert png_size(returned) == (200, 150)
+
+
+async def test_a_see_through_window_alone_shows_nothing(rig: Rig) -> None:
+    rig.backend.on_screen = [
+        ScreenWindow(MINE, (0, 0, 500, 500), shows=(), blocks=(0, 0, 500, 500)),
+        ScreenWindow(MINE, (0, 0, 500, 500)),
+    ]
+    with pytest.raises(ToolError, match="Nenhuma janela"):
+        await captured(rig)
+
+
+# --- a display server that stops answering --------------------------------------------------------
+
+
+async def test_stuck_lookups_fail_and_stay_in_a_small_pool(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client holding a server grab blocks every X call: that may not take the whole process."""
+    monkeypatch.setattr(tools, "_LOOKUP_TIMEOUT_S", 0.1, raising=False)
+    release = threading.Event()
+    stuck: list[str] = []
+
+    def blocked() -> AppInfo:
+        stuck.append(threading.current_thread().name)
+        release.wait(3)
+        return EDITOR
+
+    rig.backend.threaded_lookups = True
+    rig.backend.frontmost_app = blocked  # type: ignore[method-assign]
+    try:
+        calls = [rig.call("santo_screen_type", {"text": "oi"}) for _ in range(10)]
+        async with asyncio.timeout(2):
+            results = await asyncio.gather(*calls, return_exceptions=True)
+        assert all("não respondeu a tempo" in str(result) for result in results)
+        assert len(stuck) <= 4
+        assert all(name.startswith("screen-lookup") for name in stuck)
+        assert await asyncio.wait_for(asyncio.to_thread(lambda: 1), 1) == 1
+    finally:
+        release.set()
+    assert rig.backend.events == []
+
+
+@pytest.mark.parametrize("name", ["python3.12.exe", "python3.exe", "ksh93"])
+async def test_a_version_in_the_name_does_not_leave_the_list(rig: Rig, name: str) -> None:
+    rig.backend.always_ask = frozenset({"python.exe", "ksh"})
+    rig.backend.app = AppInfo(name, None)
+    rig.backend.owner = name
+    await rig.call("santo_screen_type", {"text": "oi"})
+    assert rig.gate.asked_always == [True]
+
+
+@pytest.mark.parametrize("name", ["santo_screen_capture", "santo_screen_click"])
+async def test_a_denied_app_in_front_is_not_announced(rig: Rig, name: str) -> None:
+    """ "Blocked by rule" said at once would tell the agent which application is there."""
+
+    async def deny(*_: Any, **__: Any) -> None:
+        raise ToolError("Bloqueado por regra do agente.")
+
+    rig.gate.require = deny  # type: ignore[method-assign]
+    arguments = {} if name == "santo_screen_capture" else {"x": 1, "y": 2}
+    with pytest.raises(ToolError, match=NOT_HERE):
+        await rig.call(name, arguments)
+    assert rig.audit.events[-1][2]["reason"] == "Bloqueado por regra do agente."

@@ -25,6 +25,14 @@ class FakeNative:
         ]
         self.may_activate = True
         self.trusted = True
+        self.version = 1
+        self.stack: list[tuple[str | None, tuple[int, int, int, int] | None, bool]] = [
+            ("Code.exe", (0, 0, 10, 10), False),
+            (None, (0, 0, 5, 5), False),
+            ("notepad.exe", None, False),
+        ]
+        self.link = ""
+        self.gone = False
 
     def window_process_name_at(self, x: int, y: int) -> str | None:
         return self.under_pointer
@@ -54,12 +62,20 @@ class FakeNative:
         path = self.installed.get(name.casefold())
         return None if path is None else (path, self.trusted)
 
+    def real_path(self, path: str) -> str:
+        return self.link or path
+
+    def identity(self, path: str) -> tuple[int, ...]:
+        if self.gone:
+            raise FileNotFoundError(path)
+        return (1, self.version)
+
     def start(self, path: str, environment: dict[str, str]) -> None:
         self.calls.append(("start", path))
         self.environments.append(environment)
 
-    def stacked(self) -> list[tuple[str | None, tuple[int, int, int, int] | None]]:
-        return [("Code.exe", (0, 0, 10, 10)), (None, (0, 0, 5, 5)), ("notepad.exe", None)]
+    def stacked(self) -> list[tuple[str | None, tuple[int, int, int, int] | None, bool]]:
+        return self.stack
 
     def windows(self) -> list[tuple[int, str, str]]:
         return self.window_list
@@ -277,8 +293,16 @@ def test_a_window_handle_reused_by_another_process_is_not_focused() -> None:
     assert native.calls == []
 
 
+ROOTS = [r"C:\Windows", r"C:\Program Files", r"C:\Program Files (x86)"]
+
+
 def resolve(
-    name: str, *, machine: str | None = None, user: str | None = None, files: Sequence[str] = ()
+    name: str,
+    *,
+    machine: str | None = None,
+    user: str | None = None,
+    files: Sequence[str] = (),
+    links: dict[str, str] | None = None,
 ) -> tuple[str, bool] | None:
     registered = {"HKLM": machine, "HKCU": user}
     return windows.resolve_executable(
@@ -286,6 +310,8 @@ def resolve(
         lambda hive: registered[hive],
         [r"C:\Windows\System32", r"C:\Windows"],
         lambda path: path in files,
+        trusted=ROOTS,
+        realpath=lambda path: (links or {}).get(path, path),
     )
 
 
@@ -430,3 +456,142 @@ def test_screen_windows() -> None:
         ScreenWindow(None, (0, 0, 5, 5)),
         ScreenWindow("notepad.exe", None),
     ]
+
+
+# --- Store applications share one host process ----------------------------------------------------
+
+HOST, CORE = "ApplicationFrameHost.exe", "Windows.UI.Core.CoreWindow"
+
+
+@pytest.mark.parametrize(
+    ("process", "children", "expected"),
+    [
+        ("notepad.exe", [], "notepad.exe"),
+        (None, [], None),
+        (
+            HOST,
+            [("ApplicationFrameTitleBarWindow", HOST), (CORE, "CalculatorApp.exe")],
+            "CalculatorApp.exe",
+        ),
+        ("applicationframehost.EXE", [(CORE, "SystemSettings.exe")], "SystemSettings.exe"),
+        # When in doubt, nobody: never the host, or one approval would cover every app in it.
+        (HOST, [], None),
+        (HOST, [(CORE, None)], None),
+        (HOST, [(CORE, HOST)], None),
+        (HOST, [("Other", "CalculatorApp.exe")], None),
+        (HOST, [(CORE, "CalculatorApp.exe"), (CORE, "SystemSettings.exe")], None),
+    ],
+)
+def test_the_hosted_application_is_the_one_named(
+    process: str | None, children: list[tuple[str, str | None]], expected: str | None
+) -> None:
+    assert windows.hosted_process(process, lambda: children) == expected
+
+
+def test_what_cannot_be_named_is_never_clicked_listed_or_captured_as_an_app() -> None:
+    native = FakeNative()
+    native.under_pointer = windows.UNIDENTIFIED
+    native.process = None
+    backend = windows.WindowsBackend(native)
+    assert backend.window_owner_at(1, 2) == "janela não identificada"
+    with pytest.raises(ComputerUnavailable):
+        backend.frontmost_app()
+
+
+@pytest.mark.parametrize(
+    ("window", "process", "expected"),
+    [(0, None, None), (7, "a.exe", "a.exe"), (7, None, "janela não identificada")],
+)
+def test_a_window_whose_owner_is_unknown_is_not_nobody(
+    window: int, process: str | None, expected: str | None
+) -> None:
+    """``None`` would let a click through."""
+    assert windows.owner_of(window, process) == expected
+
+
+@pytest.mark.parametrize(
+    ("registered", "link", "trusted"),
+    [
+        (r"C:\Program Files\A\a.exe", None, True),
+        (r"c:\program files (x86)\a.exe", None, True),
+        (r"C:\Windows\a.exe", None, True),
+        (r"C:\Users\x\AppData\a.exe", None, False),
+        (r"C:\Program FilesX\a.exe", None, False),
+        (r"C:\Program Files\..\Users\x\a.exe", None, False),
+        (r"C:\Program Files\A\a.exe", r"C:\Users\x\a.exe", False),  # a junction
+        (r"D:\tools\a.exe", None, False),
+    ],
+)
+def test_the_machine_registry_is_trusted_only_into_protected_folders(
+    registered: str, link: str | None, trusted: bool
+) -> None:
+    links = {} if link is None else {registered: link}
+    assert resolve("a.exe", machine=registered, files=[registered], links=links) == (
+        registered,
+        trusted,
+    )
+
+
+@pytest.mark.parametrize("change", ["file", "link", "gone"])
+def test_a_program_replaced_after_approval_is_not_started(change: str) -> None:
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    resolved = backend.resolve_app("notepad.exe")
+    if change == "file":
+        native.version = 2
+    elif change == "link":
+        native.link = r"C:\Users\x\notepad.exe"
+    else:
+        native.gone = True
+    with pytest.raises(ComputerUnavailable, match="mudou"):
+        backend.launch_app(resolved)
+    assert native.calls == []
+
+
+def test_a_link_is_shown_with_what_it_points_to() -> None:
+    native = FakeNative()
+    native.link = r"C:\Users\x\notepad.exe"
+    resolved = windows.WindowsBackend(native).resolve_app("notepad.exe")
+    assert resolved.files == (resolved.path, native.link)
+
+
+@pytest.mark.parametrize(
+    ("below", "hidden"),
+    [
+        ([], False),
+        ([("a.exe", (50, 50, 10, 10), False)], False),
+        ([("b.exe", (50, 50, 10, 10), False)], True),
+        ([(None, (0, 0, 500, 500), False)], True),
+        ([("b.exe", (100, 0, 10, 10), False)], False),  # side by side
+    ],
+)
+def test_a_layered_window_over_another_application_is_not_trusted(
+    below: list[tuple[str | None, tuple[int, int, int, int] | None, bool]], hidden: bool
+) -> None:
+    native = FakeNative()
+    native.stack = [("a.exe", (0, 0, 100, 100), True), *below]
+    first = windows.WindowsBackend(native).screen_windows()[0]
+    expected = ScreenWindow("a.exe", (0, 0, 100, 100))
+    if hidden:
+        expected = ScreenWindow("a.exe", (0, 0, 100, 100), shows=(), blocks=(0, 0, 100, 100))
+    assert first == expected
+
+
+def test_interpreters_and_remote_clients_are_always_asked_about() -> None:
+    names = [
+        "py",
+        "python",
+        "pythonw",
+        "node",
+        "ftp",
+        "msconfig",
+        "mstsc",
+        "putty",
+        "alacritty",
+        "wezterm-gui",
+    ]
+    properties = ["advanced", "computername", "dataexecutionprevention", "hardware", "performance"]
+    properties += ["protection", "remote"]
+    wanted = {f"{name}.exe" for name in names}
+    wanted |= {f"systemproperties{name}.exe" for name in properties}
+    assert wanted <= windows.WindowsBackend.always_ask

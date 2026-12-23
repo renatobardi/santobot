@@ -221,3 +221,51 @@ def test_locale_variables_pass_and_names_ignore_case() -> None:
         "Path": "x",
         "lc_like": "y",
     }
+
+
+def test_drag_does_not_press_unless_the_first_step_may_be_taken() -> None:
+    pointer = Pointer(bad=((2, 2),))
+    with pytest.raises(LookupError):
+        pointer.drag()
+    assert pointer.log == []
+
+
+@pytest.mark.parametrize("bad", [(), ((3, 3),)])
+def test_a_release_that_fails_is_retried(
+    bad: tuple[tuple[int, int], ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(backend.time, "sleep", lambda seconds: None)
+    pointer = Pointer(bad=bad)
+    release, failures = pointer.event("release"), [RuntimeError("busy"), RuntimeError("busy")]
+
+    def flaky(point: tuple[int, int]) -> None:
+        if failures:
+            raise failures.pop()
+        release(point)
+
+    def drag() -> None:
+        perform_drag(
+            PATH,
+            0.0,
+            check=pointer.check,
+            press=pointer.event("press"),
+            move=pointer.event("move"),
+            release=flaky,
+        )
+
+    if bad:
+        with pytest.raises(LookupError):
+            drag()
+    else:
+        drag()
+    assert pointer.log[-1][0] == "release" and not failures
+
+
+@pytest.mark.parametrize("bad", [(), ((3, 3),)])
+def test_a_button_that_may_be_stuck_is_said_out_loud(
+    bad: tuple[tuple[int, int], ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(backend.time, "sleep", lambda seconds: None)
+    pointer = Pointer(bad=bad, broken="release")
+    with pytest.raises(ComputerUnavailable, match="pode ter ficado pressionado"):
+        pointer.drag()

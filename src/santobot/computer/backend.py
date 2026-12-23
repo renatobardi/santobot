@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 import sys
 import time
 import unicodedata
@@ -20,6 +22,7 @@ BUTTONS = ("left", "right")
 DIRECTIONS = ("up", "down", "left", "right")
 # Bundle id, exe name or desktop entry id: no path, URL, argument or shell syntax can match.
 APP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
+_RELEASE_ATTEMPTS = 3
 MISSING_EXTRA = "Instale o extra de controle do computador: pip install 'santobot[computer]'."
 
 
@@ -76,6 +79,7 @@ class Resolved:
     ask_reason: str | None = None  # why no rule may release launching it
     command: str = ""  # what that runs, where the system keeps it apart from the path
     files: tuple[str, ...] = ()  # none of these may live where an agent writes
+    runs_commands: bool = False  # what is launched is as good as a shell
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "path", clean_name(self.path))
@@ -88,6 +92,44 @@ class ScreenWindow:
 
     owner: str | None  # named like ``AppInfo`` targets; ``None`` if unknown
     bounds: tuple[int, int, int, int] | None  # left, top, width, height
+    # What of it may be revealed when it belongs to the approved app; ``None``: all of it.
+    shows: tuple[tuple[int, int, int, int], ...] | None = None
+    # Hidden even then, but for ``shows``: it lets what is behind come through.
+    blocks: tuple[int, int, int, int] | None = None
+
+
+def screen_window(
+    owner: str | None,
+    bounds: tuple[int, int, int, int] | None,
+    *,
+    below: Sequence[tuple[str | None, tuple[int, int, int, int] | None]],
+    inner: tuple[int, int, int, int] | None = None,
+    opaque: tuple[tuple[int, int, int, int], ...] | None = None,
+) -> ScreenWindow:
+    """A window, given what lies ``below`` it.
+
+    ``inner`` leaves out shadow margins. ``opaque`` marks a window with transparency and lists
+    the parts that have none: over another application's window only those are trusted.
+    """
+    area = inner or bounds
+    if area is None:
+        return ScreenWindow(owner, bounds)
+    covers = any(
+        other is not None
+        and (owner is None or name is None or name.casefold() != owner.casefold())
+        and _overlap(area, other)
+        for name, other in below
+    )
+    if opaque is not None and covers:
+        return ScreenWindow(owner, bounds, shows=opaque, blocks=area)
+    return ScreenWindow(owner, bounds, shows=None if inner is None else (inner,))
+
+
+def _overlap(one: tuple[int, int, int, int], other: tuple[int, int, int, int]) -> bool:
+    return all(
+        one[axis] < other[axis] + other[axis + 2] and other[axis] < one[axis] + one[axis + 2]
+        for axis in (0, 1)
+    )
 
 
 @dataclass(frozen=True)
@@ -102,6 +144,8 @@ class InputBackend(Protocol):
     always_ask: frozenset[str]
     # Whether lookups may take long, and so must not run on the event loop.
     threaded_lookups: bool
+    # Whether a screen grab has exactly the size ``screen_size`` says (no scaling in between).
+    exact_capture: bool
 
     def frontmost_app(self) -> AppInfo: ...
     def accessibility_granted(self) -> bool: ...
@@ -197,8 +241,9 @@ def perform_drag(
 ) -> None:
     """Drag along ``path``, asking ``check`` before every step and before the drop.
 
-    ``check`` raises when a point may no longer be touched. The button is then released at the
-    last point that still passes, or at the start: it is never left held.
+    ``check`` raises when a point may no longer be touched. Nothing is pressed unless the start
+    and the first step pass. Later, the button is released at the last point that still passes,
+    or at the start; a release that keeps failing is reported.
     """
 
     def passes(point: tuple[int, int]) -> bool:
@@ -208,7 +253,8 @@ def perform_drag(
             return False
         return True
 
-    check(path[0])
+    for point in path[:2]:  # pressing only to let go where it started would be a click
+        check(point)
     reached = [path[0]]
     try:
         press(path[0])
@@ -224,9 +270,23 @@ def perform_drag(
             if safe != reached[-1]:
                 move(safe)
         finally:
-            release(safe)
+            _release(release, safe)
         raise
-    release(reached[-1])
+    _release(release, reached[-1])
+
+
+def _release(release: Callable[[tuple[int, int]], None], point: tuple[int, int]) -> None:
+    for attempt in range(_RELEASE_ATTEMPTS):
+        try:
+            release(point)
+            return
+        except Exception as error:
+            if attempt == _RELEASE_ATTEMPTS - 1:
+                raise ComputerUnavailable(
+                    "O botão esquerdo do mouse pode ter ficado pressionado: clique uma vez "
+                    "para soltá-lo."
+                ) from error
+            time.sleep(0.05)
 
 
 def launch_environment(env: Mapping[str, str], names: Collection[str]) -> dict[str, str]:
@@ -241,6 +301,18 @@ def launch_environment(env: Mapping[str, str], names: Collection[str]) -> dict[s
         for key, value in env.items()
         if key.casefold() in exact or key.casefold().startswith(prefixes)
     }
+
+
+def file_identity(path: str) -> tuple[int, ...]:
+    """What tells whether ``path`` is still what it was when somebody approved it.
+
+    A folder is its device and inode. A file adds size and times, since it can be rewritten in
+    place; the change time cannot be set back without administrator rights.
+    """
+    status = os.stat(path)
+    if stat.S_ISDIR(status.st_mode):
+        return status.st_dev, status.st_ino
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
 
 
 def validate_direction(direction: str) -> None:

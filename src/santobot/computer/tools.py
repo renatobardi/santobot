@@ -28,8 +28,10 @@ import itertools
 import json
 import math
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TypeVar
 
@@ -58,6 +60,12 @@ from santobot.tools import Image, JsonDict, Tool, ToolError, ToolRegistry, ToolR
 _T = TypeVar("_T")
 _Handler = Callable[[str, JsonDict], Awaitable[str | ToolResult]]
 _MAX_TEXT = 2000
+# Characters typed between two looks at which application is in front: at most about 1.3 s,
+# on the slowest path there is (Linux, characters the keyboard layout lacks).
+_TYPE_PIECE = 32
+_VERSION = re.compile(r"[0-9.]+(?=(\.exe)?$)")
+_LOOKUP_THREADS = 4
+_LOOKUP_TIMEOUT_S = 3.0
 _PREVIEW = 200
 _KEEP_SHOTS = 20
 _MAX_SCROLL = 20  # wheel notches
@@ -65,6 +73,7 @@ _MAX_DRAG = 2000  # screen points, in a straight line
 _MAX_DRAG_MS = 3000
 _DRAG_STEPS = 20
 _CORNER = 2  # screen points
+_CANNOT_ACT = "não foi possível agir no app em primeiro plano"
 _CANNOT_OPEN = "não foi possível abrir este app"
 _CANNOT_FOCUS = "não foi possível trazer este app para a frente"
 _SHELL_WARNING = "Este app executa comandos: controlar ou abrir equivale a dar um shell ao agente."
@@ -84,6 +93,15 @@ _SCOPE_NOTE = (
 )
 
 
+def _pieces(text: str) -> Iterator[str]:
+    """Short runs of a text, each newline on its own: it is what runs a command line."""
+    for line_number, line in enumerate(text.replace("\r\n", "\n").replace("\r", "\n").split("\n")):
+        if line_number:
+            yield "\n"
+        for start in range(0, len(line), _TYPE_PIECE):
+            yield line[start : start + _TYPE_PIECE]
+
+
 def _layers(
     windows: list[ScreenWindow], app: AppInfo
 ) -> list[tuple[tuple[int, int, int, int], bool]]:
@@ -95,7 +113,13 @@ def _layers(
                 "captura recusada: não foi possível saber onde estão as janelas na tela"
             )
         owner = None if window.owner is None else clean_name(window.owner).casefold()
-        layers.append((window.bounds, owner == app.target.casefold()))
+        if owner != app.target.casefold():
+            layers.append((window.bounds, False))
+            continue
+        shows = (window.bounds,) if window.shows is None else window.shows
+        layers += [(part, True) for part in shows]
+        if window.blocks is not None:  # in front of whatever is below, whoever owns it
+            layers.append((window.blocks, False))
     return layers
 
 
@@ -106,7 +130,7 @@ def _app_action(app: AppInfo, kind: RuleKind = RuleKind.APP) -> Action:
 def _sensitive(backend: InputBackend, app: AppInfo) -> bool:
     """Whether the application is on the backend's list of those that run commands."""
     names = {name.casefold() for name in app.names}
-    names |= {name.rstrip("0123456789.") for name in names}  # python3.12
+    names |= {_VERSION.sub("", name) for name in names}  # python3.12, python3.exe
     return bool(names & backend.always_ask)
 
 
@@ -166,6 +190,9 @@ class ComputerController:
         self._frames: dict[str, tuple[float, float, float]] = {}
         self._approved: dict[str, set[str]] = {}  # agent_id -> app targets, never persisted
         self._sequence = itertools.count()
+        # Lookups of a backend that may hang have their own threads: they cannot take the shared
+        # ones, which the rest of the server needs.
+        self._lookups = ThreadPoolExecutor(_LOOKUP_THREADS, thread_name_prefix="screen-lookup")
         self._input_lock = asyncio.Lock()  # input runs in threads: never interleave two
         self._last_input: float | None = None
         self._sending = 0  # inputs still being posted
@@ -186,11 +213,17 @@ class ComputerController:
         app = await self._authorize(agent_id, backend, "santo_screen_capture", {})
         try:
             before = await self._ask_backend(backend, backend.screen_windows)
-            view = WindowView(_layers(before, app), screen_width=backend.screen_size()[0])
+            size = await self._ask_backend(backend, backend.screen_size)
+            view = WindowView(
+                _layers(before, app),
+                screen_width=size[0],
+                grab_size=size if backend.exact_capture else None,
+            )
             self._record(agent_id, {"tool": "santo_screen_capture", "app": app.target})
             png = await asyncio.to_thread(functools.partial(self._capture, view=view))
             # A window that came up meanwhile may be in the picture.
-            if await self._ask_backend(backend, backend.screen_windows) != before:
+            after = await self._ask_backend(backend, backend.screen_windows)
+            if after != before or await self._ask_backend(backend, backend.screen_size) != size:
                 raise ToolError("a tela mudou durante a captura; tente de novo")
         except ComputerUnavailable as error:
             raise ToolError(str(error)) from error
@@ -202,7 +235,7 @@ class ComputerController:
 
     async def click(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
-        x, y = self._point(agent_id, backend, arguments["x"], arguments["y"])
+        x, y = await self._point(agent_id, backend, arguments["x"], arguments["y"])
         button = arguments.get("button", "left")
         double = arguments.get("double", False)
         detail = {"x": x, "y": y, "button": button, "double": double}
@@ -218,7 +251,7 @@ class ComputerController:
 
     async def move(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
-        x, y = self._point(agent_id, backend, arguments["x"], arguments["y"])
+        x, y = await self._point(agent_id, backend, arguments["x"], arguments["y"])
         await self._pointer_action(
             agent_id,
             backend,
@@ -231,7 +264,7 @@ class ComputerController:
 
     async def scroll(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
-        x, y = self._point(agent_id, backend, arguments["x"], arguments["y"])
+        x, y = await self._point(agent_id, backend, arguments["x"], arguments["y"])
         direction, amount = arguments["direction"], arguments.get("amount", 3)
         await self._pointer_action(
             agent_id,
@@ -245,8 +278,8 @@ class ComputerController:
 
     async def drag(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
-        x, y = self._point(agent_id, backend, arguments["x"], arguments["y"])
-        to_x, to_y = self._point(agent_id, backend, arguments["to_x"], arguments["to_y"])
+        x, y = await self._point(agent_id, backend, arguments["x"], arguments["y"])
+        to_x, to_y = await self._point(agent_id, backend, arguments["to_x"], arguments["to_y"])
         if math.dist((x, y), (to_x, to_y)) > _MAX_DRAG:
             raise ToolError(f"arrasto longo demais: o máximo é {_MAX_DRAG} pontos")
         path = [
@@ -265,7 +298,7 @@ class ComputerController:
         def check(point: tuple[int, int]) -> None:
             """Called by the thread that drags: the screen may have changed since the start."""
             verified = self._verify(backend, app, point)
-            asyncio.run_coroutine_threadsafe(verified, loop).result(timeout=5)
+            asyncio.run_coroutine_threadsafe(verified, loop).result(timeout=4 * _LOOKUP_TIMEOUT_S)
 
         try:
             await self._send(
@@ -332,6 +365,7 @@ class ComputerController:
             title=f"Abrir o app {label}",
             detail=detail,
             ask_reason=resolved.ask_reason,
+            runs_commands=resolved.runs_commands,
         )
         launch = functools.partial(backend.launch_app, resolved)
         await self._switch(agent_id, "santo_app_open", target, launch)
@@ -440,8 +474,28 @@ class ComputerController:
         detail = {"text": text[:_PREVIEW], "text_length": len(text)}
         app = await self._authorize(agent_id, backend, "santo_screen_type", detail)
         record = {"tool": "santo_screen_type", "app": app.target, "text_length": len(text)}
-        await self._send(backend, app, lambda: backend.type_text(text), record=(agent_id, record))
+        await self._type(backend, app, text, (agent_id, record))
         return f"Typed {len(text)} characters."
+
+    async def _type(
+        self, backend: InputBackend, app: AppInfo, text: str, record: tuple[str, JsonDict]
+    ) -> None:
+        """Typing takes seconds and the focus may move meanwhile: look again before each piece."""
+        pieces = list(_pieces(text))
+        total = sum(map(len, pieces))
+        typed = 0
+        async with self._input_lock:
+            await self._require_front(backend, app)
+            self._record(*record)
+            try:
+                for piece in pieces:
+                    await self._require_front(backend, app)
+                    await self._post(functools.partial(backend.type_text, piece))
+                    typed += len(piece)
+            except (ToolError, ComputerUnavailable, ValueError) as error:
+                stopped = f"digitação interrompida após {typed} de {total} caracteres: "
+                why = getattr(error, "why", str(error))
+                raise _Refused(f"{stopped}{error}", f"{stopped}{why}") from error
 
     async def press_key(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
@@ -454,7 +508,8 @@ class ComputerController:
         detail = {"key": key, "modifiers": list(modifiers)}
         app = await self._authorize(agent_id, backend, "santo_screen_key", detail)
         # A lone character may be part of a password typed key by key.
-        shown = key if key in SPECIAL_KEYS or modifiers else "(caractere)"
+        produces_text = key not in SPECIAL_KEYS and set(modifiers) <= {"shift"}
+        shown = "(caractere)" if produces_text else key
         record = {"tool": "santo_screen_key", "app": app.target, **detail, "key": shown}
         await self._send(
             backend, app, lambda: backend.press_key(key, modifiers), record=(agent_id, record)
@@ -473,7 +528,9 @@ class ComputerController:
         self, agent_id: str, backend: InputBackend, tool: str, detail: JsonDict
     ) -> AppInfo:
         app = await self._frontmost(backend)
-        await self._approve(agent_id, backend, app, tool, detail)
+        # Denied, rejected or unanswered read the same: nothing says which application it was.
+        with _generic(_CANNOT_ACT):
+            await self._approve(agent_id, backend, app, tool, detail)
         # An approval can take minutes: never act on an app other than the one approved.
         await self._require_front(backend, app)
         return app
@@ -506,8 +563,10 @@ class ComputerController:
         title: str,
         detail: JsonDict,
         ask_reason: str | None = None,
+        runs_commands: bool = False,
     ) -> None:
-        warnings = [_SHELL_WARNING] if _sensitive(backend, app) else []
+        shell = runs_commands or _sensitive(backend, app)
+        warnings = [_SHELL_WARNING] if shell else []
         warnings += [ask_reason] if ask_reason else []
         if warnings:
             detail = {"aviso": " ".join(warnings), **detail}
@@ -518,7 +577,11 @@ class ComputerController:
     async def _ask_backend(self, backend: InputBackend, call: Callable[[], _T]) -> _T:
         """A lookup, in a thread where the backend says it may take long."""
         if backend.threaded_lookups:
-            return await asyncio.to_thread(call)
+            found = asyncio.get_running_loop().run_in_executor(self._lookups, call)
+            try:
+                return await asyncio.wait_for(found, _LOOKUP_TIMEOUT_S)
+            except TimeoutError as error:
+                raise ToolError("o servidor gráfico não respondeu a tempo") from error
         return call()  # macOS: AppKit is only kept up to date on the loop's thread
 
     async def _require_front(self, backend: InputBackend, app: AppInfo) -> None:
@@ -535,19 +598,21 @@ class ComputerController:
         except ComputerUnavailable as error:
             raise ToolError(str(error)) from error
 
-    def _on_screen(self, agent_id: str, backend: InputBackend, x: int, y: int) -> tuple[int, int]:
+    async def _on_screen(
+        self, agent_id: str, backend: InputBackend, x: int, y: int
+    ) -> tuple[int, int]:
         """Screen position of a point of the agent's last screenshot."""
         scale, left, top = self._frames.get(agent_id, (1.0, 0.0, 0.0))
         x, y = to_screen(x, y, scale)
         x, y = x + round(left), y + round(top)
-        width, height = backend.screen_size()
+        width, height = await self._ask_backend(backend, backend.screen_size)
         if not (0 <= x < width and 0 <= y < height):
             raise ToolError(f"coordenadas fora da tela: ({x}, {y}) em {width}x{height}")
         return x, y
 
-    def _point(self, agent_id: str, backend: InputBackend, x: int, y: int) -> tuple[int, int]:
-        x, y = self._on_screen(agent_id, backend, x, y)
-        width, height = backend.screen_size()
+    async def _point(self, agent_id: str, backend: InputBackend, x: int, y: int) -> tuple[int, int]:
+        x, y = await self._on_screen(agent_id, backend, x, y)
+        width, height = await self._ask_backend(backend, backend.screen_size)
         if min(x, width - 1 - x) < _CORNER and min(y, height - 1 - y) < _CORNER:
             raise ToolError("canto da tela: atalho de sistema não permitido")
         return x, y

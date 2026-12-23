@@ -5,11 +5,12 @@ Every system call goes through ``PyObjCNative``, so tests inject a fake and noth
 
 from __future__ import annotations
 
+import math
 import os
 import posixpath
 import re
 from collections.abc import Callable, Iterator, Sequence
-from typing import Any
+from typing import Any, cast
 
 from santobot.computer.backend import (
     MISSING_EXTRA,
@@ -19,6 +20,7 @@ from santobot.computer.backend import (
     Resolved,
     ScreenWindow,
     WindowInfo,
+    file_identity,
     launch_environment,
     matches_shortcut,
     perform_drag,
@@ -38,12 +40,13 @@ ACCESSIBILITY_HELP = (
 _MOUSE = {"left": (1, 2, 0), "right": (3, 4, 1)}  # down event, up event, button number
 _MOVED, _DRAGGED = 5, 6
 LAUNCH_ENVIRONMENT = ("HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "LANG", "LC_*")
-# Where applications are launched from. Safari is a link into the sealed cryptexes.
+# Where applications are launched from. Safari lives in a sealed cryptex, under either name.
 _APP_DIRS = (
     "/Applications",
     "/System/Applications",
     "/System/Library/CoreServices",
     "/System/Cryptexes",
+    "/System/Volumes/Preboot/Cryptexes",
 )
 _BUNDLE_ID = re.compile(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
 # Wheel notches as (vertical, horizontal): positive is up and left.
@@ -112,6 +115,20 @@ _ALWAYS_ASK = frozenset(
         "com.bitwarden.desktop",
         "org.keepassxc.keepassxc",
         "com.apple.loginwindow",
+        # install software, or drive processes and other machines
+        "com.apple.screensharing",
+        "com.apple.activitymonitor",
+        "com.apple.installer",
+        "com.docker.docker",
+        # automation and interpreters
+        "org.python.idle",  # not confirmed: not installed here
+        "org.hammerspoon.hammerspoon",  # not confirmed
+        "com.stairways.keyboardmaestro.editor",  # not confirmed
+        "com.stairways.keyboardmaestro.engine",  # not confirmed
+        # virtual machines
+        "com.utmapp.utm",  # not confirmed
+        "com.parallels.desktop.console",  # not confirmed
+        "com.vmware.fusion",  # not confirmed
     ]
 )
 
@@ -176,8 +193,37 @@ class PyObjCNative:
         apps = running.runningApplicationsWithBundleIdentifier_(bundle_id)
         if not apps:
             return ()
-        urls = (apps[0].bundleURL(), apps[0].executableURL())
-        return tuple(str(u.lastPathComponent()).removesuffix(".app") for u in urls if u is not None)
+        bundle = apps[0].bundleURL()
+        urls = (bundle, apps[0].executableURL())
+        files = (str(u.lastPathComponent()).removesuffix(".app") for u in urls if u is not None)
+        inside = () if bundle is None else self.bundle_names(bundle)
+        return tuple(dict.fromkeys((*files, *inside)))
+
+    def executable_of(self, url: Any) -> str | None:
+        bundle = self._appkit.NSBundle.bundleWithURL_(url)
+        executable = None if bundle is None else bundle.executableURL()
+        return None if executable is None else str(executable.path())
+
+    def identity(self, path: str) -> tuple[int, ...]:
+        return file_identity(path)
+
+    def writable(self, path: str) -> bool:
+        return os.access(path, os.W_OK)
+
+    def bundle_names(self, url: Any) -> tuple[str, ...]:
+        """The names a bundle gives itself, whether or not it is running."""
+        bundle = self._appkit.NSBundle.bundleWithURL_(url)
+        if bundle is None:
+            return ()
+        keys = ("CFBundleDisplayName", "CFBundleName", "CFBundleExecutable")
+        found = (
+            str(info[key])
+            for info in (bundle.infoDictionary(), bundle.localizedInfoDictionary())
+            if info
+            for key in keys
+            if info.get(key)
+        )
+        return tuple(dict.fromkeys(found))
 
     def real_path(self, path: str) -> str:
         return os.path.realpath(path)
@@ -213,7 +259,9 @@ class PyObjCNative:
                     "alpha": float(info.get(quartz.kCGWindowAlpha, 1.0)),
                     # Absent without the Screen Recording permission.
                     "title": str(info.get(quartz.kCGWindowName) or ""),
-                    "bounds": tuple(int(bounds.get(k, 0)) for k in ("X", "Y", "Width", "Height")),
+                    # In points, with fractions: rounded out to hide, in to reveal.
+                    "bounds": _rounded(bounds, math.floor, math.ceil),
+                    "inner": _rounded(bounds, math.ceil, math.floor),
                     "placed": bool(bounds),
                 }
             )
@@ -261,6 +309,15 @@ class PyObjCNative:
         self._quartz.CGEventPost(self._quartz.kCGHIDEventTap, event)
 
 
+def _rounded(
+    bounds: Any, near: Callable[[float], int], far: Callable[[float], int]
+) -> tuple[int, int, int, int]:
+    """(left, top, width, height) in whole points, each edge rounded its own way."""
+    x, y, width, height = (float(bounds.get(k, 0)) for k in ("X", "Y", "Width", "Height"))
+    left, top = near(x), near(y)
+    return left, top, max(far(x + width) - left, 0), max(far(y + height) - top, 0)
+
+
 def _contains(bounds: tuple[int, int, int, int], x: int, y: int) -> bool:
     left, top, width, height = bounds
     return left <= x < left + width and top <= y < top + height
@@ -284,6 +341,7 @@ def _chunks(text: str) -> Iterator[str]:
 
 
 class MacBackend:
+    exact_capture = False
     threaded_lookups = False
     always_ask = _ALWAYS_ASK
 
@@ -339,7 +397,10 @@ class MacBackend:
             if unseen or bounds[2] <= 0 or bounds[3] <= 0:
                 continue
             # A translucent window shows what is behind it, so it never counts as the app's.
-            found.append(ScreenWindow(owner if window["alpha"] >= 1 else None, bounds))
+            inner = window.get("inner", bounds)
+            shows = None if inner == bounds else (inner,)
+            owner = owner if window["alpha"] >= 1 else None
+            found.append(ScreenWindow(owner, bounds, shows=shows))
         return found
 
     def list_windows(self) -> list[WindowInfo]:
@@ -373,17 +434,38 @@ class MacBackend:
         return self._installed(self._native.running, identifier, "está aberto")
 
     def launch_app(self, resolved: Resolved) -> None:
-        self._start(resolved.handle)
-
-    def _start(self, url: Any) -> None:
-        self._native.launch(url, launch_environment(os.environ, LAUNCH_ENVIRONMENT))
+        self._open_approved(resolved)
 
     def focus_app(self, resolved: Resolved) -> None:
         # Opening the bundle of one that has quit would start it: focusing never does.
         app = resolved.app
         if self._native.running(app.target) is None:
             raise ComputerUnavailable(f"O app {app.name} não está mais aberto.")
-        self._start(resolved.handle)
+        self._open_approved(resolved)
+
+    def _open_approved(self, resolved: Resolved) -> None:
+        url, approved = cast("tuple[Any, object]", resolved.handle)
+        try:
+            unchanged = self._bundle(url)[1] == approved
+        except (OSError, ValueError):
+            unchanged = False
+        if not unchanged:
+            raise ComputerUnavailable(f"O app {resolved.app.name} mudou depois da aprovação.")
+        self._native.launch(url, launch_environment(os.environ, LAUNCH_ENVIRONMENT))
+
+    def _bundle(self, url: Any) -> tuple[tuple[str, str], object]:
+        """(real paths of the bundle and its executable, their identity).
+
+        The code signature is not part of it: reading it takes the Security framework, which the
+        bindings in use do not include.
+        """
+        real = self._native.real_path(self._native.path_of(url))
+        executable = self._native.executable_of(url)
+        if executable is None:
+            raise ValueError("o pacote do app não tem executável")
+        files = (real, self._native.real_path(executable))
+        identity = tuple((file, self._native.identity(file)) for file in files)
+        return files, identity
 
     def _installed(
         self, find: Callable[[str], tuple[str, str, Any] | None], identifier: str, state: str
@@ -395,13 +477,18 @@ class MacBackend:
             raise ValueError(f"app não {state}: {identifier}")
         name, bundle_id, url = found
         path = self._native.path_of(url)
-        real = self._native.real_path(path)
+        files, identity = self._bundle(url)
+        reasons = [self._location(path, files[0])]
+        if any(self._native.writable(file) for file in files):
+            reasons.append("Sua conta pode alterar este app sem senha: confira o caminho.")
+        app = self._app(name, bundle_id)
+        aliases = tuple(dict.fromkeys((*app.aliases, *self._native.bundle_names(url))))
         return Resolved(
-            self._app(name, bundle_id),
+            AppInfo(name, bundle_id, aliases=aliases),
             path=path,
-            handle=url,
-            ask_reason=self._location(path, real),
-            files=(real,),
+            handle=(url, identity),
+            ask_reason=" ".join(filter(None, reasons)) or None,
+            files=files,
         )
 
     def _location(self, path: str, real: str) -> str | None:
