@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hmac
 import io
 import json
 import os
@@ -10,7 +12,9 @@ import signal
 import socket
 import subprocess
 import sys
-from collections.abc import Awaitable, Callable
+import threading
+from collections.abc import Awaitable, Callable, Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -309,12 +313,12 @@ async def test_a_stale_credential(
 ) -> None:
     monkeypatch.setenv("SANTOBOT_HOME", str(tmp_path))
     credential.write(tmp_path, url=f"http://127.0.0.1:{free_port()}", token=CLI)
-    await assert_says_how_to_start(santobot, "não respondeu")
+    await assert_says_how_to_start(santobot, "não está rodando")
 
 
 async def test_a_credential_of_an_earlier_run(site: Site, ana: None, santobot: Run) -> None:
     credential.write(site.core.home, url=site.origin, token="of-an-earlier-run")
-    await assert_says_how_to_start(santobot, "credencial antiga")
+    await assert_says_how_to_start(santobot, "não está rodando")
     assert site.core.queue.list("ana") == []
 
 
@@ -346,6 +350,84 @@ async def test_a_credential_of_another_user(
     credential.write(tmp_path, url="http://127.0.0.1:1", token=CLI)
     monkeypatch.setattr(Path, "read_text", refuse)
     await assert_says_how_to_start(santobot, "Não foi possível ler")
+
+
+class Impostor(ThreadingHTTPServer):
+    """Another program that took the port of a SantoBot that died."""
+
+    def __init__(self, answer: Callable[[str], tuple[int, bytes]]) -> None:
+        self.seen: list[tuple[str, str, str | None]] = []
+        seen = self.seen
+
+        class Handler(BaseHTTPRequestHandler):  # HTTP/1.0: it closes after each answer
+            def do_GET(self) -> None:
+                seen.append((self.command, self.path, self.headers["Authorization"]))
+                status, body = answer(self.path.partition("nonce=")[2])
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_POST = do_GET
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        super().__init__(("127.0.0.1", 0), Handler)
+
+
+@contextlib.contextmanager
+def impostor(
+    home: Path, answer: Callable[[str], tuple[int, bytes]]
+) -> Iterator[list[tuple[str, str, str | None]]]:
+    with Impostor(answer) as other:
+        thread = threading.Thread(target=other.serve_forever, args=(0.01,))
+        thread.start()
+        try:
+            credential.write(home, url=f"http://127.0.0.1:{other.server_port}", token=CLI)
+            yield other.seen
+        finally:
+            other.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (200, b"0" * 64),
+        (200, b""),
+        (200, "é".encode() * 40),
+        (200, b'{"id": 1, "status": "done", "agents": []}'),
+        (404, b"nao"),
+        (401, b"nao"),
+    ],
+)
+async def test_an_impostor_never_gets_the_token(
+    tmp_path: Path, santobot: Run, monkeypatch: pytest.MonkeyPatch, answer: tuple[int, bytes]
+) -> None:
+    monkeypatch.setenv("SANTOBOT_HOME", str(tmp_path))
+    with impostor(tmp_path, lambda nonce: answer) as seen:
+        await assert_says_how_to_start(santobot, "não está rodando")
+    assert len(seen) == len(COMMANDS)
+    assert {(method, path.partition("?")[0], sent) for method, path, sent in seen} == {
+        ("GET", "/api/v1/hello", None)
+    }
+    assert len({path for _, path, _ in seen}) == len(COMMANDS)  # a fresh nonce each time
+
+
+async def test_the_token_follows_only_on_the_connection_that_proved_itself(
+    tmp_path: Path, santobot: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whoever answers the next connection may be another program."""
+
+    def proven(nonce: str) -> tuple[int, bytes]:
+        return 200, hmac.new(CLI.encode(), nonce.encode(), "sha256").hexdigest().encode()
+
+    monkeypatch.setenv("SANTOBOT_HOME", str(tmp_path))
+    with impostor(tmp_path, proven) as seen:  # it closes after the proof
+        code, out, err = await santobot("run", "ana", "oi")
+    assert (code, out) == (2, "") and "santobot serve --scripts" in err
+    assert [sent for _, _, sent in seen] == [None]
 
 
 async def test_the_real_server_and_no_proxy(

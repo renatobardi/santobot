@@ -12,8 +12,9 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 from starlette.exceptions import HTTPException
-from starlette.responses import Response
+from starlette.responses import PlainTextResponse, Response
 
+from santobot import credential
 from santobot.agents import Agent
 from santobot.core import Core
 from santobot.routines import Routine
@@ -23,6 +24,15 @@ from santobot.web.routes_ui import NotFound
 router = APIRouter(prefix="/api/v1")
 
 _ID = re.compile("[0-9]{1,18}")  # what fits SQLite's integers
+_NONCE = re.compile("[0-9a-f]{32}")
+
+
+@router.get("/hello")
+async def hello(request: Request, nonce: str = "") -> Response:
+    """The one address that needs no token: the client asks who is there before it sends one."""
+    if not _NONCE.fullmatch(nonce):
+        raise HTTPException(400, "Nonce inválido.")
+    return PlainTextResponse(credential.proof(request.app.state.cli_token, nonce))
 
 
 @router.get("/agents")

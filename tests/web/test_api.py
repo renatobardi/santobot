@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import stat
@@ -60,6 +61,7 @@ def table(site: Site) -> set[tuple[str, str]]:
 
 async def test_there_is_nothing_to_approve_change_or_delete_with(site: Site) -> None:
     assert table(site) == {
+        ("GET", "/api/v1/hello"),
         ("GET", "/api/v1/agents"),
         ("POST", "/api/v1/tasks"),
         ("GET", "/api/v1/tasks/{task_id}"),
@@ -86,7 +88,7 @@ async def test_the_token_opens_the_api(site: Site, ana: None) -> None:
     ],
 )
 async def test_nothing_else_opens_it(site: Site, ana: None, headers: dict[str, str]) -> None:
-    for method, path in table(site):
+    for method, path in table(site) - {("GET", "/api/v1/hello")}:  # proves who we are, only
         address = path.replace("{task_id}", "1").replace("{routine_id}", "1")
         reply = await site.raw(method, address, headers)
         assert reply.status == 401 and is_plain(reply), (method, path)
@@ -134,6 +136,24 @@ async def test_errors_are_plain_text(site: Site, ana: None) -> None:
     ):
         reply = await site.raw(method, f"/api/v1{path}", BEARER)
         assert (reply.status, is_plain(reply)) == (status, True), (method, path)
+
+
+async def test_hello_proves_the_server_holds_the_token(site: Site, ana: None) -> None:
+    nonce = "0123456789abcdef" * 2
+    reply = await site.raw("GET", f"/api/v1/hello?nonce={nonce}")
+    expected = hmac.new(CLI.encode(), nonce.encode(), "sha256").hexdigest()
+    assert (reply.status, reply.text, is_plain(reply)) == (200, expected, True)
+    assert CLI not in str(reply.headers)
+    page = await site.raw("GET", f"/api/v1/hello?nonce={nonce}", {"Origin": site.origin})
+    foreign = await site.raw("GET", f"/api/v1/hello?nonce={nonce}", {"Host": "evil.test"})
+    posted = await site.raw("POST", f"/api/v1/hello?nonce={nonce}")
+    assert (page.status, foreign.status, posted.status) == (403, 400, 401)
+
+
+@pytest.mark.parametrize("nonce", ["", "abc", "g" * 32, "a" * 33, "a" * 4000])
+async def test_hello_signs_nothing_but_a_nonce(site: Site, nonce: str) -> None:
+    reply = await site.raw("GET", f"/api/v1/hello?nonce={nonce}")
+    assert (reply.status, is_plain(reply)) == (400, True)
 
 
 # --- what it does --------------------------------------------------------------------------------

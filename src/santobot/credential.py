@@ -6,6 +6,8 @@ The token in it opens ``/api/v1/`` and nothing else, and dies with the server th
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -23,6 +25,11 @@ class Credential:
 
 def _file(home: Path) -> Path:
     return home / "cli.json"
+
+
+def proof(token: str, nonce: str) -> str:
+    """What only a server that holds the token can answer to ``nonce``."""
+    return hmac.new(token.encode(), nonce.encode(), hashlib.sha256).hexdigest()
 
 
 def write(home: Path, *, url: str, token: str) -> None:

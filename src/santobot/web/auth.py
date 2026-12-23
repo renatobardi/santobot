@@ -149,9 +149,11 @@ class Guard:
             # A script sends no Origin: whatever does is a web page, and none may come here.
             if "origin" in headers:
                 return _plain("Origem não permitida.", 403)
-            if not (self._scripts and _same(_bearer(headers), self._keys.cli)):
-                return _plain("Não autorizado.", 401)
-            return None
+            # The client asks this first, to learn who is there before it sends the token.
+            hello = path == "/api/v1/hello" and request.method == "GET"
+            if self._scripts and (hello or _same(_bearer(headers), self._keys.cli)):
+                return None
+            return _plain("Não autorizado.", 401)
 
         has_session = any(
             _same(candidate, self._keys.session)

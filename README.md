@@ -76,6 +76,9 @@ Ctrl+C para de esperar sem cancelar o pedido. Código de saída: `0` concluído;
 cancelado ou o SantoBot não pôde atender agora (rotina em execução, entrada sintética recente);
 `2` uso errado ou SantoBot parado; `130` Ctrl+C.
 
+Antes de mandar a credencial, o comando exige que o servidor prove que a conhece
+(`/api/v1/hello`): um programa que tenha ocupado a porta de um SantoBot encerrado não a recebe.
+
 O pedido entra como seu (origem `cli` na auditoria). A linha de comando não aprova, não muda
 permissões e não cria nem exclui nada. O `serve --scripts` grava a credencial em
 `~/.santobot/cli.json` (só o dono lê; no Windows vale a proteção da pasta) e a apaga ao sair; quem tem outro `SANTOBOT_HOME` ou

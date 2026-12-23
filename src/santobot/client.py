@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hmac
 import http.client
 import io
 import json
+import secrets
 import sys
 import time
 import unicodedata
@@ -32,8 +34,11 @@ _STATUS = {
     "cancelled": "cancelado",
 }
 _START = (
-    "Ele pode estar parado ou ter sido iniciado sem `--scripts`. Inicie com "
-    "`santobot serve --scripts` e tente de novo (com o mesmo SANTOBOT_HOME, se usar um)."
+    "Inicie com `santobot serve --scripts` e tente de novo (com o mesmo SANTOBOT_HOME, se usar um)."
+)
+_NOT_RUNNING = (
+    "O SantoBot não está rodando, ou foi iniciado sem `--scripts` (daqui não dá para saber "
+    f"qual). {_START}"
 )
 Data = dict[str, Any]
 
@@ -54,21 +59,39 @@ class _Api:
             "127.0.0.1", self.credential.port, timeout=_TIMEOUT_S
         )
         headers = {"Authorization": f"Bearer {self.credential.token}"}
-        try:
-            with contextlib.closing(connection):
+        with contextlib.closing(connection):
+            self._greet(connection)
+            try:
                 data = None if body is None else json.dumps(body).encode()
                 connection.request(method, f"/api/v1{path}", data, headers)
                 response = connection.getresponse()
                 text = response.read().decode("utf-8", "replace")
-            if response.status == 401:
-                raise _Failed(f"O SantoBot recusou a credencial antiga. {_START}")
-            if response.status >= 400:
-                # 409 is "not now": the request itself is fine.
-                raise _Failed(text, 1 if response.status == 409 else 2)
-            answer: Data = json.loads(text)
-        except (OSError, http.client.HTTPException, ValueError) as exc:
-            raise _Failed(f"O SantoBot não respondeu. {_START}") from exc
+                if response.status >= 400:
+                    # 409 is "not now": the request itself is fine.
+                    raise _Failed(text, 1 if response.status == 409 else 2)
+                answer: Data = json.loads(text)
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                raise _Failed(f"O SantoBot parou de responder. {_START}") from exc
         return answer
+
+    def _greet(self, connection: http.client.HTTPConnection) -> None:
+        """Make the other side prove it holds the token, before the token is sent to it.
+
+        After a crash, any program may be listening on the old port.
+        """
+        nonce = secrets.token_hex(16)
+        try:
+            connection.connect()
+            # One connection only: a second one could reach somebody else.
+            connection.auto_open = 0
+            connection.request("GET", f"/api/v1/hello?nonce={nonce}")
+            response = connection.getresponse()
+            answer = response.read()
+        except (OSError, http.client.HTTPException) as exc:
+            raise _Failed(_NOT_RUNNING) from exc
+        expected = credential.proof(self.credential.token, nonce).encode()
+        if response.status != 200 or not hmac.compare_digest(answer, expected):
+            raise _Failed(_NOT_RUNNING)
 
 
 def _connect() -> _Api:
@@ -76,9 +99,12 @@ def _connect() -> _Api:
     try:
         return _Api(credential.read(home))
     except FileNotFoundError as exc:
-        raise _Failed(f"O SantoBot não está rodando. {_START}") from exc
+        raise _Failed(_NOT_RUNNING) from exc
     except (OSError, ValueError) as exc:
-        message = f"Não foi possível ler a credencial em {home}. {_START}"
+        message = (
+            f"Não foi possível ler a credencial em {home}: o SantoBot pode estar parado ou ter "
+            f"sido iniciado sem `--scripts`. {_START}"
+        )
         raise _Failed(message) from exc
 
 

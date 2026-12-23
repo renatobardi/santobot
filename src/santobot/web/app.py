@@ -38,6 +38,7 @@ def create_app(core: Core, *, keys: Keys, port: int, scripts: bool = False) -> F
         dependencies=[Depends(wait_for_quiet)],
     )
     app.state.core = core
+    app.state.cli_token = keys.cli  # for ``/api/v1/hello``
     app.state.closing = asyncio.Event()  # set when the server starts to shut down
     app.include_router(routes_ui.router)
     app.include_router(routes_bridge.router)
