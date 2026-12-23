@@ -144,6 +144,8 @@ class FakePage(Emitter):
 
     async def _navigate(self, url: str) -> None:
         self.visited.append(url)
+        if url in self.context.slow:
+            await self.context.slow[url].wait()
         cdp = self.cdp
         while True:
             if await cdp.pause(url) == "Fetch.failRequest":
@@ -243,6 +245,7 @@ class FakeContext(Emitter):
     def __init__(self) -> None:
         super().__init__()
         self.redirects: dict[str, str] = {}  # as a page's, for those not yet made
+        self.slow: dict[str, asyncio.Event] = {}  # URL -> when its server answers
         self.pages: list[FakePage] = [FakePage(self)]
         self.route_handler: Callable[..., Any] | None = None
         self.closed = False
@@ -932,8 +935,8 @@ async def test_popups_cannot_flood(session: FakeSession) -> None:
 
 async def test_a_sealed_tab_shows_no_title_and_only_its_path(session: FakeSession) -> None:
     await session.goto(OK + "login?next=hunter2#f")
-    session.sealed.add(session.page)
     await session.tab_open(OK)
+    session.sealed.add(session.context.pages[0])
     assert await _listing(session) == [
         f"t1: (a password is filled in) {OK}login",
         f't2 (selected): "Title" {OK}',
@@ -975,3 +978,145 @@ async def test_the_deadline_says_that_every_tab_is_gone(session: FakeSession) ->
         await session.snapshot()
     with pytest.raises(BrowserError, match="no tab is open"):
         await session.tabs()
+
+
+async def test_a_tab_where_someone_signs_in_stays_in_front(session: FakeSession) -> None:
+    await session.goto(OK)
+    await session.tab_open(OK + "two")
+    first, second = session.context.pages
+    session.sealed.add(first)  # the person may be typing there
+    await session.tab_select("t2")
+    await session.tab_select("t1")
+    await session.tab_select("t2")
+    assert second.fronted == 0
+    assert (await session.snapshot()).url == OK + "two"  # used all the same
+    with pytest.raises(BrowserError, match="a password is filled in"):
+        await session.tab_open(OK)
+    await _popup(session, OK + "pop")
+    notes = (await session.snapshot()).notes
+    assert notes == ("a popup was closed: a password is filled in on a tab",)
+    assert len(session.context.pages) == 2
+
+
+async def test_a_popup_tab_does_not_stay_in_front_of_the_selected_one(
+    session: FakeSession,
+) -> None:
+    await session.goto(OK)
+    await _popup(session, OK + "pop")
+    await session.snapshot()
+    assert session.page.fronted == 1
+
+
+async def test_a_blocked_page_is_reopened_only_in_its_own_tab(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.page.on_click = BAD
+    with pytest.raises(NavigationBlocked) as blocked:
+        await session.click("a")
+    assert blocked.value.tab == "t1"
+    await session.tab_open(OK + "two")
+    with pytest.raises(BrowserError, match="another tab was selected"):
+        await session.goto(OK, tab=blocked.value.tab)
+    assert session.context.pages[1].url == OK + "two"
+
+
+async def test_a_popup_that_takes_long_costs_only_the_action_that_saw_it_open(
+    session: FakeSession,
+) -> None:
+    await session.goto(OK)
+    session.popup_s = 0.2
+    session.context.slow[OK + "slow"] = asyncio.Event()
+    await _popup(session, OK + "slow")
+    await session.snapshot()  # the one that waits for it
+    async with asyncio.timeout(0.15):
+        await session.snapshot()
+
+
+async def test_waiting_for_a_popup_is_not_what_closes_the_browser(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.popup_s, session.deadline_s = 0.3, 0.2
+    session.context.slow[OK + "slow"] = asyncio.Event()
+    session.page.on_click = OK
+    handler = session.context.route_handler
+    assert handler is not None
+    navigate = session.page._navigate
+
+    async def opening(url: str) -> None:
+        await handler(FakeRoute(OK + "slow", None))
+        await navigate(url)
+
+    session.page._navigate = opening  # type: ignore[method-assign]
+    assert (await session.click("a")).url == OK
+    assert not session.context.closed
+
+
+async def test_popups_that_close_themselves_cannot_be_reopened_for_ever(
+    session: FakeSession,
+) -> None:
+    await session.goto(OK)
+    for number in range(30):
+        await _popup(session, f"{OK}{number}")
+        await asyncio.sleep(0.01)
+        for page in session.context.pages[1:]:
+            page.closed = True
+    await session.snapshot()
+    assert len(session.context.pages) == 9  # the first, and as many as a window holds
+
+
+async def test_addresses_a_page_chose_are_cut_short(session: FakeSession) -> None:
+    await session.goto(OK)
+    await _popup(session, OK + "a" * 5000)
+    await _popup(session, BAD + "b" * 5000)
+    notes = (await session.snapshot()).notes
+    lines = await _listing(session)
+    assert len(notes) == 2 and max(len(line) for line in [*notes, *lines]) < 400
+
+
+async def test_a_popup_asked_for_while_closing_takes_no_place(session: FakeSession) -> None:
+    await session.goto(OK)
+    handler = session.context.route_handler
+    assert handler is not None
+    await session.close()
+    for number in range(9):
+        await handler(FakeRoute(f"{OK}{number}", None))
+    await asyncio.sleep(0.01)
+    assert not session.full
+
+
+async def test_closing_a_tab_while_the_only_other_one_is_being_dropped(
+    session: FakeSession,
+) -> None:
+    await session.goto(OK)
+    answered = session.context.slow[OK + "go"] = asyncio.Event()
+    session.context.redirects[OK + "go"] = BAD
+    session.popup_s = 0.01
+    await _popup(session, OK + "go")
+    await session.snapshot()
+    first = session.page
+    close = first.close
+
+    async def slow_close() -> None:
+        answered.set()  # the popup is led off scope while this one goes
+        await asyncio.sleep(0.05)
+        await close()
+
+    first.close = slow_close  # type: ignore[method-assign]
+    result = await session.tab_close("t1")
+    assert result.text.endswith("about:blank") and "(selected)" in result.text
+
+
+async def test_a_tab_being_opened_holds_its_place(session: FakeSession) -> None:
+    await session.goto(OK)
+    for _ in range(6):
+        await session.tab_open(OK)
+    handler = session.context.route_handler
+    assert handler is not None
+    new_page = session.context.new_page
+
+    async def meanwhile() -> FakePage:
+        await handler(FakeRoute(OK + "pop", None))
+        return await new_page()
+
+    session.context.new_page = meanwhile  # type: ignore[method-assign]
+    await session.tab_open(OK)
+    await asyncio.sleep(0.01)
+    assert len(await _listing(session)) == 8

@@ -2377,8 +2377,12 @@ async def test_popups_stop_at_the_limit(site: Site, session: BrowserSession) -> 
 
 async def test_a_sealed_tab_beside_a_usable_one(site: Site, session: BrowserSession) -> None:
     await session.goto(site.ok("/sealed?next=1"))
-    await _person_types(session)
     await session.tab_open(site.ok("/form"))
+    await session.tab_select("t1")
+    await _person_types(session)
+    await session.tab_select("t2")
+    with pytest.raises(BrowserError, match="a password is filled in on a tab"):
+        await session.tab_open(site.ok("/form"))
     assert await _listing(session) == [
         f"t1: (a password is filled in) {site.ok('/sealed')}",
         f't2 (selected): "Form" {site.ok("/form")}',

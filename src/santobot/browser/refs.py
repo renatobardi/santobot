@@ -386,6 +386,10 @@ class References:
     def clear(self) -> None:
         self._targets = {}
 
+    @property
+    def saw_password(self) -> bool:
+        return bool(self._secrets)
+
     def _in_scope(self, frame: dict[str, Any]) -> bool:
         # The origin is what counts: about:blank and srcdoc inherit it, sandboxed and
         # data: documents have none. The URL is checked too, for path deny rules.

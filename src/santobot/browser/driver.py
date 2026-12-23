@@ -45,8 +45,13 @@ _CLOSED = "the browser was closed"
 _MAX_TABS = 8
 _MAX_NOTES = 3 * _MAX_TABS  # a page cannot make the news of its popups grow without end
 _MAX_TITLE = 200
+_MAX_ADDRESS = 200  # of one a page chose, in the list and the news
 _TAB_S = 3.0  # for a tab to say what it shows, or to come to the front
-_POPUP_S = 5.0  # for popups to load before the action that opened them answers
+_POPUP_S = 5.0  # for popups to load before the first answer after they were opened
+_SIGNING_IN = (
+    "a password is filled in on a tab: no new tab is opened until the person finishes signing in "
+    "(santo_browser_open still works in the selected one)"
+)
 _NO_TAB = "no tab is open: use santo_browser_open first"
 _UNKNOWN_TAB = "no tab with that id: see santo_browser_tabs"
 TABS_FULL = f"there are already {_MAX_TABS} tabs: close one with santo_browser_tab_close first"
@@ -118,6 +123,7 @@ class NavigationBlocked(Exception):
     def __init__(self, url: str) -> None:
         super().__init__(f"navigation blocked: {url}")
         self.url = url
+        self.tab = ""
 
 
 @dataclass(frozen=True)
@@ -176,6 +182,12 @@ def _without_query(url: str) -> str:
     """``url`` up to its path: what follows may be what was typed."""
     parts = urlsplit(url)
     return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
+
+
+def _address(url: str) -> str:
+    """An address a page chose, up to its path and no longer than it needs to be."""
+    shown = _without_query(url)
+    return shown if len(shown) <= _MAX_ADDRESS else shown[:_MAX_ADDRESS] + "…"
 
 
 def _overlap(box: Mapping[str, float] | None, area: Mapping[str, float]) -> dict[str, float] | None:
@@ -263,6 +275,7 @@ class BrowserSession:
     deadline_s = _DEADLINE_S
     load_ms = _LOAD_TIMEOUT_MS
     tab_s = _TAB_S
+    popup_s = _POPUP_S
 
     def __init__(
         self,
@@ -288,7 +301,10 @@ class BrowserSession:
         self._selected: Tab | None = None
         self._creating = asyncio.Lock()  # a page of our own is no popup while it is being guarded
         self._popups: set[asyncio.Task[None]] = set()  # popups being opened again
-        self._reserved = 0  # of those, the ones that are not tabs yet
+        self._reserved = 0  # places held for tabs that are being made
+        self._awaited: set[asyncio.Task[None]] = set()  # popups an answer already waited for
+        self._unsettled: set[str] = set()  # tabs of popups still loading, which may yet go
+        self._reopened = 0  # popups opened again since the last answer
         # What happened to the tabs since the last answer: as told, and without the address.
         self._notes: list[tuple[str, str]] = []
         self._tab_numbers = itertools.count(1)  # never reused, relaunches included
@@ -338,7 +354,13 @@ class BrowserSession:
             elif self.full:
                 raise BrowserError(TABS_FULL)
             else:
-                self._selected = await self._new_tab()
+                self._reserved += 1  # before anything is awaited: a popup may come meanwhile
+                try:
+                    if await self._signing_in():
+                        raise BrowserError(_SIGNING_IN)
+                    self._selected = await self._new_tab()
+                finally:
+                    self._reserved -= 1
             assert self._selected is not None
             self._tell(f"now on tab {self._selected.id}")
             return await self._run(
@@ -362,7 +384,11 @@ class BrowserSession:
 
         async def action() -> PageSnapshot:
             closing = self._find(tab)
-            spare = await self._new_tab() if len(self._tabs) == 1 else None
+            # A popup still loading may be dropped meanwhile: it is not one to be left with.
+            alone = all(
+                other is closing or other.id in self._unsettled for other in self._tabs.values()
+            )
+            spare = await self._new_tab() if alone else None
             await self._discard(closing)
             if closing is self._selected:
                 self._selected = spare or list(self._tabs.values())[-1]
@@ -371,9 +397,19 @@ class BrowserSession:
 
         return await self._exclusive(action)
 
-    async def goto(self, url: str) -> PageSnapshot:
+    async def goto(self, url: str, tab: str = "") -> PageSnapshot:
+        """Open ``url`` in the selected tab; refused if ``tab`` was asked for and is not it."""
         url_host(url)
-        return await self._locked(lambda page: page.goto(url, wait_until="commit"), leaving=True)
+
+        async def action() -> PageSnapshot:
+            await self._ensure_page()
+            if tab and (self._selected is None or self._selected.id != tab):
+                raise BrowserError("another tab was selected meanwhile: nothing was opened")
+            return await self._run(
+                lambda page: page.goto(url, wait_until="commit"), None, leaving=True
+            )
+
+        return await self._exclusive(action)
 
     async def snapshot(self, selector: str | None = None) -> PageSnapshot:
         """Visible text of the page, or of the first element matching ``selector``."""
@@ -612,19 +648,11 @@ class BrowserSession:
         past the deadline the browser is closed, every tab with it.
         """
 
-        async def action() -> PageSnapshot:
-            answer = await operation()
-            await self._popups_loaded()  # what the action opened is told with it
-            sealed = answer.text == WAITS
-            news = tuple(bare if sealed else told for told, bare in self._notes)
-            self._notes.clear()
-            return replace(answer, notes=news)
-
         closes = self._closes
         async with self._lock:
             if closes != self._closes:
                 raise BrowserError(_CLOSED)
-            task = self._running = asyncio.ensure_future(action())
+            task = self._running = asyncio.ensure_future(operation())
             try:
                 done, _ = await asyncio.wait({task}, timeout=self.deadline_s)
             finally:
@@ -640,7 +668,13 @@ class BrowserSession:
                 )
             if task.cancelled():
                 raise BrowserError(_CLOSED)
-            return task.result()
+            answer = task.result()
+            await self._popups_loaded()  # outside the deadline: waiting closes nothing
+            sealed = answer.text == WAITS
+            news = tuple(bare if sealed else told for told, bare in self._notes)
+            self._notes.clear()
+            self._reopened = 0
+            return replace(answer, notes=news)
 
     async def _appears(self, page: Any, text: str, ref: str, selector: str) -> None:
         """Return once what is awaited is there, or a blocked navigation ends the wait."""
@@ -684,8 +718,6 @@ class BrowserSession:
         assert self._browser is not None
         page = self._page
         try:
-            if len(self._tabs) > 1 and not leaving:
-                await self._front()  # another tab may have come before it
             if leaving:
                 self._blocked = None  # whatever happened on the page being left
             else:
@@ -736,6 +768,7 @@ class BrowserSession:
 
     async def _check_scope(self) -> None:
         url = self._blocked
+        tab = "" if self._selected is None else self._selected.id
         if url is None:
             url = str(self._page.url)
             if url == "about:blank":
@@ -749,7 +782,9 @@ class BrowserSession:
             await self._error_page()
         self._blocked = None
         await self._blank()
-        raise NavigationBlocked(url)
+        blocked = NavigationBlocked(url)
+        blocked.tab = tab
+        raise blocked
 
     async def _fill(self, page: Any, selector: str, text: str) -> None:
         element = await self._element(page, selector)
@@ -924,13 +959,35 @@ class BrowserSession:
             await asyncio.wait_for(page.close(), _STOP_S)
 
     async def _front(self) -> None:
-        """Show the selected tab: Chrome may neither draw nor take input in one that is hidden."""
+        """Show the selected tab, unless that takes another from someone signing in there: the
+        keys they are typing would go to this one.
+        """
         assert self._browser is not None
+        if self._page is None or await self._signing_in(but=self._selected):
+            return
         with contextlib.suppress(self._browser.error, TimeoutError):
             await asyncio.wait_for(self._page.bring_to_front(), self.tab_s)
 
+    async def _signing_in(self, but: Tab | None = None) -> bool:
+        """Whether a password is filled in on a tab, ``but`` left out."""
+        others = (tab for tab in self._live() if tab is not but)
+        return any(await asyncio.gather(*(self._holds_password(tab) for tab in others)))
+
+    async def _holds_password(self, tab: Tab) -> bool:
+        """For a tab that cannot be looked through: whether it ever had a password field."""
+        assert self._browser is not None
+        survey = tab.refs.survey(self._browser_context(), tab.page, tab.cdp)
+        task = asyncio.ensure_future(survey)
+        done, _ = await asyncio.wait({task}, timeout=self.tab_s)
+        if not done:
+            task.cancel()
+            return tab.refs.saw_password
+        try:
+            return task.result()
+        except (self._browser.error, RefError, TimeoutError):
+            return tab.refs.saw_password
+
     async def _listing(self) -> PageSnapshot:
-        await self._popups_loaded()
         tabs = self._live()
         if not tabs:
             raise BrowserError(_NO_TAB)
@@ -945,7 +1002,7 @@ class BrowserSession:
         if done:
             return f"{name}: {task.result()}"
         task.cancel()  # not awaited: it may not let go either
-        return f"{name}: (not answering) {_without_query(str(tab.page.url))}"
+        return f"{name}: (not answering) {_address(str(tab.page.url))}"
 
     async def _glance(self, tab: Tab) -> str:
         """Title and address of a tab, by the rules of reading it."""
@@ -953,7 +1010,7 @@ class BrowserSession:
         page = tab.page
         url = str(page.url)
         if tab.blocked is not None:
-            return f"(stopped on its way off the approved sites) {_without_query(tab.blocked)}"
+            return f"(stopped on its way off the approved sites) {_address(tab.blocked)}"
         if url.startswith("chrome-error:"):
             why = "not loaded"
         elif url != "about:blank" and not self._frame_allowed(url):
@@ -966,10 +1023,13 @@ class BrowserSession:
                 if await tab.refs.survey(context, page, tab.cdp):
                     why = "a password is filled in"
                 else:
-                    return f"{json.dumps(title, ensure_ascii=False)} {redact_url(str(page.url))}"
+                    shown = redact_url(str(page.url))
+                    if len(shown) > _MAX_ADDRESS:
+                        shown = _address(str(page.url))
+                    return f"{json.dumps(title, ensure_ascii=False)} {shown}"
             except (self._browser.error, RefError, TimeoutError):
                 why = "could not be looked through"
-        return f"({why}) {_without_query(str(page.url))}"
+        return f"({why}) {_address(str(page.url))}"
 
     def _tell(self, told: str, bare: str = "") -> None:
         note = (told, bare or told)
@@ -978,6 +1038,8 @@ class BrowserSession:
 
     def _popup(self, url: str, method: str) -> None:
         """A page asked for a popup of ``url``, which loads nothing by itself."""
+        if self._browser is None:  # closing
+            return
         scoped = self._frame_allowed(url)
         if not scoped:
             try:
@@ -987,19 +1049,21 @@ class BrowserSession:
             self._popup_blocked(url)
         elif method != "GET":
             self._tell("a popup that sends a form was closed")
-        elif self.full:
+        elif self.full or self._reopened >= _MAX_TABS:  # also those that close themselves
             self._tell(f"popups beyond the limit of {_MAX_TABS} tabs were closed")
         else:
             self._reserved += 1
+            self._reopened += 1
             task = asyncio.ensure_future(self._reopen(url))
             self._popups.add(task)
             task.add_done_callback(self._popups.discard)
+            task.add_done_callback(self._awaited.discard)
 
     def _popup_blocked(self, url: str) -> None:
         # Up to the path: the query of what a page opens may be what was typed into it.
         bare = "a popup to a site that was not approved was blocked"
         then = "open it with santo_browser_tab_open if you need it"
-        told = f"{bare}: {_without_query(url)}; {then}"
+        told = f"{bare}: {_address(url)}; {then}"
         said = [note for note, _ in self._notes]
         if told in said:
             return
@@ -1015,13 +1079,26 @@ class BrowserSession:
         errors = self._browser.error
         try:
             try:
+                if await self._signing_in():  # a new tab would take the keys being typed
+                    self._tell("a popup was closed: a password is filled in on a tab")
+                    return
                 tab = await self._new_tab()
+                self._unsettled.add(tab.id)
             finally:
                 self._reserved -= 1
         except (errors, TimeoutError):
             return  # the browser is going away
+        try:
+            await self._front()  # the new one came before the selected tab
+            await self._load_popup(tab, url)
+        finally:
+            self._unsettled.discard(tab.id)
+
+    async def _load_popup(self, tab: Tab, url: str) -> None:
+        assert self._browser is not None
+        errors = self._browser.error
         bare = f"a page opened a new tab {tab.id}"
-        note = (f"{bare}: {_without_query(url)}", bare)
+        note = (f"{bare}: {_address(url)}", bare)
         self._tell(*note)
         with contextlib.suppress(errors):  # as any page that failed to load, it stays
             # From the tab's own blank document, never ``goto``: that is the person going there,
@@ -1035,8 +1112,11 @@ class BrowserSession:
             await self._discard(tab)
 
     async def _popups_loaded(self) -> None:
-        if self._popups:
-            await asyncio.wait(set(self._popups), timeout=_POPUP_S)
+        """Wait for the popups no answer has waited for, so that a slow one costs only once."""
+        fresh = self._popups - self._awaited
+        if fresh:
+            self._awaited |= fresh
+            await asyncio.wait(fresh, timeout=self.popup_s)
 
     async def _guard_context(self, context: Any) -> None:
         """Install what holds for every page: popups are inert, whatever they are asked to show."""
@@ -1124,7 +1204,9 @@ class BrowserSession:
         self._selected = None
         self._tabs.clear()
         self._notes.clear()
-        self._reserved = 0
+        self._reserved = self._reopened = 0
+        self._awaited.clear()
+        self._unsettled.clear()
         if browser is None:
             return
         for close in (browser.context.close, browser.stop):

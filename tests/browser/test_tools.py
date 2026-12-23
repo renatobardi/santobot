@@ -73,6 +73,7 @@ class FakeSession:
         self.is_forbidden = is_forbidden
         self.on_popup_blocked = on_popup_blocked
         self.full = False
+        self.asked_of = ""
         self.world = world
         self.url = "about:blank"
         self.closed = False
@@ -86,7 +87,8 @@ class FakeSession:
                 return PageSnapshot(url, "Title", "body text")
             url = self.world.redirects[url]
 
-    async def goto(self, url: str) -> PageSnapshot:
+    async def goto(self, url: str, tab: str = "") -> PageSnapshot:
+        self.asked_of = tab
         if self.world.failure:
             raise self.world.failure
         self.world.log.append(f"goto {url}")
@@ -975,5 +977,21 @@ async def test_a_blocked_popup_is_audited_without_secrets_and_asks_nothing(
     world.sessions[0].on_popup_blocked("https://ann:letmein@b.example/x?token=abc123")
     (event,) = audit.list(kind="browser.popup_blocked")
     assert event.agent_id == "alpha"
-    assert event.payload == {"url": "https://b.example/x?token=[REDACTED]"}
+    assert event.payload == {"url": "https://b.example/x"}  # the query may be what was typed
     assert len(world.gate.calls) == 1
+
+
+async def test_the_retry_of_a_blocked_page_names_the_tab_it_happened_in(
+    registry: ToolRegistry, world: World
+) -> None:
+    await _open(registry, A)
+    session = world.sessions[0]
+
+    async def blocked(selector: str | None = None) -> PageSnapshot:
+        error = NavigationBlocked(B)
+        error.tab = "t3"
+        raise error
+
+    session.snapshot = blocked  # type: ignore[method-assign]
+    await registry.call("alpha", "santo_browser_read", {})
+    assert session.asked_of == "t3"

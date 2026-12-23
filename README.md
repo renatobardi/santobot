@@ -84,7 +84,8 @@ por teste automático.
 `_tab_close`); as outras ferramentas agem na selecionada, e cada aba tem as mesmas proteções. Um
 pop-up para endereço aprovado vira aba: a janela do site não carrega nada, o endereço é reaberto
 (sem `window.opener`, sem `Referer` e sem cookies `SameSite=Strict`; login por pop-up não funciona). Para outro endereço é barrado e
-auditado, sem pedir aprovação; pop-up sem endereço ou que envia formulário é fechado. Senha
+auditado, sem pedir aprovação; com senha preenchida em alguma aba, nenhuma aba nova abre e nada
+passa na frente dela; pop-up sem endereço ou que envia formulário é fechado. Senha
 preenchida lacra só a própria aba.
 
 **Senhas no navegador.** O agente nunca digita em campo de senha. Enquanto um campo de senha de um
