@@ -1053,6 +1053,20 @@ async def test_an_event_routine_is_not_accepted_with_the_print_runner(
     assert site.core.routines.list() == []
 
 
+@pytest.mark.parametrize("kind", ["webhook", "after", "channel"])
+async def test_the_form_offers_no_print_runner_for_an_event(site: Site, kind: str) -> None:
+    """As the server renders it; choosing in the page is the browser test's."""
+    site.core.create_agent("Ana")
+    offered = '<option value="print">'
+    assert offered in (await site.get("/routines")).text
+    reply = await site.post("/routines", event_form(kind, runner="print"), hx=True)
+    assert offered not in reply.text
+    assert '<option value="print" disabled>' in reply.text
+    assert '<option value="queue" selected>' in reply.text
+    assert "rodam na fila do agente, com o modo e as aprovações dele" in reply.text
+    assert "sempre somente leitura" not in reply.text
+
+
 async def test_the_empty_channel_does_not_promise_that_nothing_will_run(site: Site) -> None:
     channel = site.core.messaging.create_channel("obra").id
     page = (await site.get(f"/channels/{channel}")).text
