@@ -39,8 +39,9 @@ santobot serve --open
 Sobe o servidor em `127.0.0.1`, na porta `28657`, e imprime um link de uso único. O painel só
 aceita a sessão criada por esse link (precisa de JavaScript; se o navegador perder o armazenamento
 local, reinicie o `serve` para obter outro link). Depois que um agente usa mouse ou teclado, o
-painel recusa por 5 s tudo que amplia poderes (aprovar, subir modo, criar regra allow); pausar,
-cancelar e rejeitar funcionam sempre.
+painel recusa por 5 s tudo que amplia poderes (aprovar, subir modo, criar regra allow) e também
+desligar o aviso de aprovações; pausar, cancelar, rejeitar e desligar os outros avisos funcionam
+sempre.
 
 `--port <n>` (1024 a 65535) escolhe outra porta; `--port 0` sorteia uma a cada vez. Se a porta
 estiver ocupada, o `serve` falha e diz qual é — nunca troca de porta sozinho. Um segundo SantoBot
@@ -56,6 +57,10 @@ previsível.
 
 No painel: agentes (chat ao vivo, fila, permissões, memória), aprovações, rotinas, canais e
 tarefas delegadas, auditoria e o doctor.
+
+O título da aba conta as aprovações pendentes. Em Aprovações, "Ativar avisos" liga notificações do
+navegador (aprovação pendente, pedido seu concluído ou com falha, rotina que falhou), escolhidas por
+tipo e só com o nome do agente no texto.
 
 Dados ficam em `~/.santobot` (ou `SANTOBOT_HOME`): `santobot.db`, perfis de navegador, capturas de
 tela e a configuração do Devin de cada agente.
@@ -128,6 +133,11 @@ horário): o disparo fica marcado como perdido.
 
 Corpo do webhook, saída anterior e mensagem entram no pedido marcados como dado não confiável — o
 que não impede injeção de prompt: prefira rotinas com poucas permissões.
+
+Rotina disparada por acontecimento roda só na fila do agente, com o modo e as aprovações dele: a
+execução avulsa (`devin -p`) não se isola da rede. Só rotinas por relógio podem usá-la; em somente
+leitura ela não escreve, não executa comandos, não usa MCP, busca web nem subagentes e só lê a pasta
+de trabalho, mas o navegador de prévia do Devin ainda abre qualquer URL.
 
 **Proatividade**: o agente pode agendar o próprio retorno (`santo_followup_create`), uma rotina de
 uma vez marcada “criada pelo agente”, só para si: até 10 pendentes, de 60 s a 30 dias à frente, e no

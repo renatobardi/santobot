@@ -54,7 +54,8 @@ async def test_the_token_alone_fires_it(site: Site, ana: None) -> None:
     (task,) = site.core.queue.list("ana")
     assert "push na main ç" in task.prompt and "\ufffd" in task.prompt
     soon = await call(site, routine_id, token)
-    assert (soon.status, soon.headers["Retry-After"]) == (429, "30")
+    # The interval is counted in whole seconds from a clock that is not ours: one may have gone.
+    assert soon.status == 429 and soon.headers["Retry-After"] in ("29", "30")
     assert "text/plain" in soon.headers["Content-Type"]
     wrong = await call(site, routine_id, "wrong")
     assert shape(wrong) == shape(await call(site, 999, "wrong")) and wrong.status == 404

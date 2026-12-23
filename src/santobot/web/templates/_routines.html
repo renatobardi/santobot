@@ -95,14 +95,19 @@
       </label>
       <p class="hint wide channel-only">O agente precisa participar do canal. As mensagens dele mesmo não disparam.</p>
       <p class="hint wide webhook-only">Um script neste computador dispara a rotina com um <code>POST</code>. O endereço e o token aparecem uma vez, depois de criar; o corpo enviado entra no pedido como dado não confiável.</p>
+      {# app.js does the same when the trigger changes in the page. #}
+      {% set event = form.schedule_kind in ("webhook", "after", "channel") %}
       <label>Executor
-        <select name="runner">{{ ui.options(RUNNERS, form.runner) }}</select>
+        <select name="runner">
+          <option value="queue"{% if event or form.runner == "queue" %} selected{% endif %}>{{ RUNNERS.queue }}</option>
+          <option value="print"{% if event %} disabled{% elif form.runner == "print" %} selected{% endif %}>{{ RUNNERS.print }}</option>
+        </select>
       </label>
+      <p class="hint wide event-only">Rotinas disparadas por acontecimento rodam na fila do agente, com o modo e as aprovações dele.</p>
       <label class="print-only">Tempo limite <span class="hint">em segundos</span>
         <input name="timeout_s" type="number" min="1" max="86400" value="{{ form.timeout_s }}" required>
       </label>
-      <p class="hint wide print-only event-only">Disparada por acontecimento, a execução avulsa é sempre somente leitura.</p>
-      <label class="check wide print-only read-only">
+      <label class="check wide print-only">
         <input type="checkbox" name="read_only" value="on"{% if form.read_only %} checked{% endif %}>
         <span>Somente leitura<span class="hint">A execução avulsa não tem como pedir aprovação: sem esta opção, ela pode editar a pasta de trabalho por conta própria.</span></span>
       </label>

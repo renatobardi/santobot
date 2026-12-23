@@ -652,15 +652,64 @@ def org(**lists: list[str]) -> OrgPolicy:
     return OrgPolicy(**{name: tuple(map(parse_rule, texts)) for name, texts in lists.items()})
 
 
+# What a read-only run is denied whatever the rules say: checked against the real Devin CLI, where
+# reading any file, searching the web and sub-agents all ran without anybody being asked.
+READ_ONLY = ["Write(**)", "Exec(*)", "mcp__*", "web_search", "webfetch"]
+
+
 def test_print_config() -> None:
     assert print_config(True, org=OrgPolicy(), agent_rules=()) == {
         "version": 1,
-        "permissions": {"allow": [], "ask": [], "deny": ["Write(**)", "Exec(*)"]},
+        "subagents_enabled": False,
+        "permissions": {"allow": [], "ask": [], "deny": READ_ONLY},
     }
     assert print_config(False, org=OrgPolicy(), agent_rules=()) == {
         "version": 1,
         "permissions": {"allow": [], "ask": [], "deny": []},
     }
+
+
+def test_a_read_only_run_reads_nothing_outside_the_workspace(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    workspace = home / "agents" / "ana" / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "notes.md").write_text("x")
+    (home / "santobot.db").write_text("x")
+    (home / "agents" / "bia").mkdir()
+    (home / "agents" / "ana" / "routine-1.json").write_text("x")
+    # "*" is a pattern character too, but Windows does not allow it in a name.
+    odd = "odd [name]" if sys.platform == "win32" else "odd [name]*"
+    (home / odd).mkdir()
+    (tmp_path / ".ssh").mkdir()
+
+    config = print_config(True, org=OrgPolicy(), agent_rules=(), workspace=workspace)
+    deny = config["permissions"]["deny"]
+    real = workspace.resolve()
+
+    def denied(path: Path) -> bool:
+        return f"Read({path.as_posix()})" in deny and f"Read({path.as_posix()}/**)" in deny
+
+    # Every sibling of the workspace and of each folder above it, files and folders alike.
+    for outside in (
+        real.parent / "routine-1.json",
+        real.parents[1] / "bia",
+        real.parents[2] / "santobot.db",
+        real.parents[3] / ".ssh",
+    ):
+        assert denied(outside), outside
+    # A name that would be a pattern is denied by one that matches it and never less.
+    shown = "".join("?" if c in "[]*" else c for c in odd)
+    assert denied(real.parents[2] / shown)
+    # Nothing denies the workspace itself or any folder on the way to it.
+    for inside in (real, *real.parents):
+        assert not any(
+            rule in deny for rule in (f"Read({inside.as_posix()})", f"Read({inside.as_posix()}/**)")
+        ), inside
+    assert not any("notes.md" in rule for rule in deny)
+
+    # A run that may edit is not confined here: the person chose to let it work.
+    free = print_config(False, org=OrgPolicy(), agent_rules=(), workspace=workspace)
+    assert free["permissions"]["deny"] == [] and "subagents_enabled" not in free
 
 
 def test_print_config_denies_what_org_and_agent_would_ask_or_deny(rig: Rig) -> None:
@@ -683,8 +732,7 @@ def test_print_config_denies_what_org_and_agent_would_ask_or_deny(rig: Rig) -> N
         "allow": [],
         "ask": [],
         "deny": [
-            "Write(**)",
-            "Exec(*)",
+            *READ_ONLY,
             "Write(/etc/**)",
             "Exec(curl)",
             "Fetch(domain:ask.com)",
@@ -748,9 +796,24 @@ async def test_print_runner_invocation(
     assert seen["prompt"] == "look around"
     assert Path(seen["cwd"]) == agent.workspace
     given = json.loads((tmp_path / "config.json").read_text())
-    assert given["config"] == print_config(
-        read_only, org=policy, agent_rules=rig.agents.rules("ana")
+    expected = print_config(
+        read_only, org=policy, agent_rules=rig.agents.rules("ana"), workspace=agent.workspace
     )
+    # The folders above the test's own are shared with everything else on the machine and
+    # change between the run and now, as do the files the fake wrote while running: only what
+    # is inside this test's home is compared.
+    home = f"Read({rig.agents.home.resolve().as_posix()}/"
+
+    def stable(config: dict[str, Any]) -> dict[str, Any]:
+        deny = config["permissions"]["deny"]
+        # A rule of the agent is a pattern ("Read(**/…)"); the confinement names real paths.
+        ours = ("Read(**", home)
+        kept = [rule for rule in deny if not rule.startswith("Read(") or rule.startswith(ours)]
+        return {**config, "permissions": {**config["permissions"], "deny": kept}}
+
+    assert stable(given["config"]) == stable(expected)
+    confined = [r for r in given["config"]["permissions"]["deny"] if r.endswith("/**)")]
+    assert bool(confined) is read_only  # the folders around the workspace
     assert given["mode"] == PRIVATE
     assert Path(given["path"]).parent == rig.agents.agent_dir("ana")
     assert removed(given["path"])
@@ -873,18 +936,6 @@ async def test_a_webhook_needs_its_own_token(rig: Rig) -> None:
     assert rig.enqueued == [] and rig.kinds() == []
 
 
-async def test_a_webhook_fires_a_print_routine_with_the_body(rig: Rig) -> None:
-    routine, token = hook(rig, runner="print")
-    assert rig.scheduler.fire_webhook(routine.id, token, "payload") is True
-    rig.clock.advance(seconds=30)
-    assert rig.scheduler.fire_webhook(routine.id, token, "again") is False
-    await until(lambda: rig.printer.pending)
-    [(ran, _)] = rig.printer.calls
-    assert ran.prompt.startswith("look around") and "payload" in ran.prompt
-    assert rig.store.get(routine.id).prompt == "look around"
-    await rig.scheduler.stop()
-
-
 # --- after another routine ----------------------------------------------------
 
 
@@ -1005,19 +1056,6 @@ async def test_a_cycle_stops_at_the_limit_and_says_why(rig: Rig) -> None:
     assert event.payload["routine_id"] == second.id
     assert "3 disparos seguidos" in event.payload["reason"]
     assert first.id == int(event.payload["after"])
-
-
-async def test_print_followers_of_each_other_stop_too(rig: Rig) -> None:
-    starter = after(rig, None, runner="print", name="a")
-    other = after(rig, starter, runner="print", name="b")
-    rig.routine(runner="print")
-    await fire_timed(rig)
-    for turn in range(4):
-        await until(lambda n=turn + 1: len(rig.printer.pending) == n)
-        rig.printer.pending[turn].set_result("ok")
-    await until(lambda: "routine.chain_limit" in rig.kinds())
-    assert len(rig.printer.calls) == 4
-    assert rig.statuses(other) == ["done"]
 
 
 async def test_shutting_down_fires_nothing(rig: Rig) -> None:
@@ -1210,28 +1248,33 @@ def test_a_channel_routine_needs_a_channel_of_its_agent(rig: Rig, expr: str) -> 
     assert rig.store.list() == []
 
 
-# --- content from outside never drives unapproved edits ----------------------
+# --- content from outside only ever reaches the queue -----------------------
 
 
+@pytest.mark.parametrize("read_only", [None, True, False])
 @pytest.mark.parametrize("kind", ["webhook", "after", "channel"])
-def test_an_event_print_routine_cannot_be_allowed_to_edit(rig: Rig, obra: int, kind: str) -> None:
+def test_an_event_routine_cannot_use_the_print_runner(
+    rig: Rig, obra: int, kind: str, read_only: bool | None
+) -> None:
     expr = str(obra) if kind == "channel" else ""
-    with pytest.raises(ScheduleError, match="sempre somente leitura"):
-        rig.routine(kind, expr, event_filter="any", runner="print", read_only=False)
+    narrowed = "any" if kind == "after" else ""
+    with pytest.raises(ScheduleError, match="não se isola da rede"):
+        rig.routine(kind, expr, event_filter=narrowed, runner="print", read_only=read_only)
     assert rig.store.list() == []
-    assert rig.routine(kind, expr, event_filter="any", runner="print").read_only
-    # The queue asks for approval according to the agent's mode: it stays allowed.
-    assert rig.routine(kind, expr, event_filter="any", runner="queue").runner == "queue"
+    assert rig.routine(kind, expr, event_filter=narrowed, runner="queue").runner == "queue"
 
 
+@pytest.mark.parametrize("read_only", [1, 0])
 @pytest.mark.parametrize("kind", ["webhook", "after", "channel"])
-async def test_an_editing_row_from_before_is_never_fired_by_an_event(
-    rig: Rig, obra: int, kind: str
+async def test_a_print_row_from_before_is_never_fired_by_an_event(
+    rig: Rig, obra: int, kind: str, read_only: int
 ) -> None:
     source = rig.routine()
     expr = str(obra) if kind == "channel" else ""
-    routine = rig.routine(kind, expr, event_filter="any" if kind == "after" else "", runner="print")
-    rig.db.execute("UPDATE routines SET read_only = 0 WHERE id = ?", (routine.id,))
+    routine = rig.routine(kind, expr, event_filter="any" if kind == "after" else "")
+    rig.db.execute(
+        "UPDATE routines SET runner = 'print', read_only = ? WHERE id = ?", (read_only, routine.id)
+    )
     if kind == "webhook":
         assert routine.token is not None
         assert rig.scheduler.fire_webhook(routine.id, routine.token, "x") is False
@@ -1242,9 +1285,10 @@ async def test_an_editing_row_from_before_is_never_fired_by_an_event(
         rig.finish()
     assert source.id != routine.id
     assert rig.printer.calls == [] and rig.scheduler._prints == {}
+    assert rig.statuses(routine) == ["missed"]
     [event] = rig.audit.list(kind="routine.skipped")
     assert event.payload["routine_id"] == routine.id
-    assert "somente leitura" in event.payload["reason"]
+    assert "não se isola da rede" in event.payload["reason"]
 
 
 # --- how often a webhook may fire ---------------------------------------------
@@ -1272,8 +1316,10 @@ async def test_a_webhook_fires_at_most_once_per_interval(rig: Rig) -> None:
 # --- a paused agent -----------------------------------------------------------
 
 
-@pytest.mark.parametrize("runner", ["queue", "print"])
-@pytest.mark.parametrize("kind", ["interval", "webhook", "after", "channel"])
+@pytest.mark.parametrize(
+    ("kind", "runner"),
+    [("interval", "print"), *((k, "queue") for k in ["interval", "webhook", "after", "channel"])],
+)
 async def test_a_paused_agent_fires_no_routine(rig: Rig, obra: int, kind: str, runner: str) -> None:
     expr = {"interval": "1m", "channel": str(obra)}.get(kind, "")
     source = rig.routine("interval", "1h") if kind == "after" else None
@@ -1305,12 +1351,11 @@ async def test_a_paused_agent_fires_no_routine(rig: Rig, obra: int, kind: str, r
 # --- the wake rule along a chain ----------------------------------------------
 
 
-@pytest.mark.parametrize("follower_runner", ["queue", "print"])
 @pytest.mark.parametrize("allowed", [True, False])
 async def test_a_follower_is_authorised_again_before_it_fires(
-    rig: Rig, obra: int, follower_runner: str, allowed: bool
+    rig: Rig, obra: int, allowed: bool
 ) -> None:
-    follower = after(rig, listener(rig, obra), runner=follower_runner)
+    follower = after(rig, listener(rig, obra))
     start_turn(rig, "bob")
     rig.messaging.post(obra, "bob", "oi")
     source = rig.queue.claim_next("ana")
@@ -1318,23 +1363,10 @@ async def test_a_follower_is_authorised_again_before_it_fires(
     if not allowed:  # changed while the source was running
         rig.agents.set_permission_mode("ana", PermissionMode.FULL)
     rig.scheduler.handle_task_finished(rig.queue.finish(source.id, status="done"))
-    assert rig.statuses(follower) == (
-        [f"{'queued' if follower_runner == 'queue' else 'running'}"] if allowed else []
-    )
+    assert rig.statuses(follower) == (["queued"] if allowed else [])
     blocked = rig.audit.list(kind="routine.blocked")
     assert [e.agent_id for e in blocked] == ([] if allowed else ["bob"])
     await rig.scheduler.stop()
-
-
-async def test_a_print_follower_of_a_print_run_is_authorised_again(rig: Rig, obra: int) -> None:
-    follower = after(rig, listener(rig, obra, runner="print"), runner="print")
-    start_turn(rig, "bob")
-    rig.messaging.post(obra, "bob", "oi")
-    await until(lambda: rig.printer.pending)
-    rig.agents.set_permission_mode("ana", PermissionMode.FULL)
-    rig.printer.pending[0].set_result("ok")
-    await until(lambda: rig.audit.list(kind="routine.blocked"))
-    assert rig.statuses(follower) == [] and len(rig.printer.calls) == 1
 
 
 async def test_a_turn_the_wake_rule_refused_is_no_failure_to_follow(rig: Rig, obra: int) -> None:
