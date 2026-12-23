@@ -1330,3 +1330,31 @@ def test_file_managers_interpreters_and_more_are_always_asked_about() -> None:
         "org.remmina.remmina virt-manager"
     )
     assert set(wanted.split()) <= linux.LinuxBackend.always_ask
+
+
+@pytest.mark.parametrize("mine", ["/", "/opt", "/opt/tool", "/opt/tool/bin", "/opt/tool/bin/x"])
+def test_any_folder_on_the_way_that_the_user_can_write_counts(
+    monkeypatch: pytest.MonkeyPatch, mine: str
+) -> None:
+    """Whoever can rename a folder above a program can put another one in its place."""
+    monkeypatch.setattr(linux.os, "access", lambda path, mode: Path(path) == Path(mine))
+    assert linux.user_writable(Path("/opt/tool/bin/x"), "/home/nobody")
+    assert not linux.user_writable(Path("/usr/bin/x"), "/home/nobody") or mine == "/"
+
+
+def test_a_path_folder_below_a_writable_one_is_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(linux.os, "access", lambda path, mode: Path(path) == Path("/opt"))
+    run = Launcher()
+    entry(tmp_path / "system", "x", "Name=X\nExec=x")
+    env = {
+        "XDG_DATA_DIRS": str(tmp_path / "system"),
+        "PATH": f"/opt/tool/bin{os.pathsep}/usr/bin",
+        "HOME": "/home/nobody",
+    }
+    backend = linux.LinuxBackend(
+        FakeNative(), env=env, run=run, which=lambda name: f"/usr/bin/{name}"
+    )
+    backend.launch_app(backend.resolve_app("x"))
+    assert run.environments[0]["PATH"] == "/usr/bin"

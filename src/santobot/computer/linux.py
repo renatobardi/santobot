@@ -668,7 +668,9 @@ def user_writable(path: Path, home: str) -> bool:
     """Whether the user, and so an agent with a shell, can put something else at ``path``."""
     mine = Path(home).resolve()
     return any(
-        place.is_relative_to(mine) or os.access(place, os.W_OK) or os.access(place.parent, os.W_OK)
+        place.is_relative_to(mine)
+        # Every folder above counts: renaming one puts another tree at the same path.
+        or any(os.access(folder, os.W_OK) for folder in (place, *place.parents))
         for place in (path, path.resolve())
     )
 
