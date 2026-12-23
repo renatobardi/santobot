@@ -29,6 +29,7 @@ class Web:
     hits: list[str] = field(default_factory=list)  # "<Host header><path>"
     stalled: set[str] = field(default_factory=set)  # paths whose body never ends
     released: threading.Event = field(default_factory=threading.Event)
+    slow: set[str] = field(default_factory=set)  # paths not answered until ``released``
 
     def ok(self, path: str = "/") -> str:
         return f"http://127.0.0.1:{self.port}{path}"
@@ -49,6 +50,8 @@ def serve() -> Iterator[Web]:
 
         def do_GET(self) -> None:
             web.hits.append(f"{self.headers['Host']}{self.path}")
+            if self.path in web.slow:
+                web.released.wait(60)
             page = web.pages.get(self.path, "")
             if isinstance(page, str):
                 page = (200, {"Content-Type": "text/html"}, web.filled(page).encode())
