@@ -650,16 +650,11 @@ async def test_cancelled_launch_stops_playwright(
         "//input[attribute :: value]",
         "//input[@*[name()='value']='h']",
         "//input[attribute::node()='h']",
-        'internal:attr=[value="h"]',
-        r'body >> internal:has="input[\u0076alue^=h]"',
         "_react=Input[value^='h']",
         "_vue=input[name='x']",
         'input:not([a="/*"])[value^="h"]:not([a="*/"])',  # strings that look like a comment
         'xpath=//input["/*"][starts-with(@value,"h")]["*/"]',
         'input:not([a="/*"])[/**/value^="h"]',
-        r'body >> internal:has="input[/**/value^=h]"',
-        "internal:has=\"_react=X[props.value ^= 'h']\"",
-        'body >> internal:and="_vue=x"',
     ],
 )
 async def test_a_selector_may_not_test_a_value(session: FakeSession, selector: str) -> None:
@@ -685,3 +680,30 @@ async def test_other_selectors_that_mention_value_are_taken(
 ) -> None:
     await session.goto(OK)
     assert (await session.snapshot(selector)).text == f"inside {selector}"
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        'internal:attr=["value"=h]',
+        'internal:attr=[value="h"]',
+        r'body >> internal:has="internal:has=\"input[\\u005cu0076alue^=h]\""',
+        r'body >> internal:has="input[\u0076alue^=h]"',
+        "internal:has=\"_react=X[props.value ^= 'h']\"",
+        'body >> internal:and="_vue=x"',
+        'internal:text="words"i',
+        "*internal:role=textbox",
+    ],
+)
+async def test_an_internal_engine_is_not_a_selector_the_agent_may_use(
+    session: FakeSession, selector: str
+) -> None:
+    await session.goto(OK)
+    for attempt in (
+        session.snapshot(selector),
+        session.accessibility_tree(selector),
+        session.click(selector),
+        session.wait(selector=selector, timeout_s=1),
+    ):
+        with pytest.raises(BrowserError, match="not selector syntax"):
+            await attempt

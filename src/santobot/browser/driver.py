@@ -65,6 +65,9 @@ _NO_FRAMES = (
     "element's reference"
 )
 _WRITTEN = "written"  # all that typing says: what a field holds is not read back
+# Playwright's own engines, which are not public syntax: several take selectors inside strings,
+# however escaped, and match attributes their own way.
+_INTERNAL = "internal:"
 # A selector testing a value answers, by matching or not, what a password field holds. Looked for
 # once escapes and comments are undone: CSS ``[value…]``, XPath ``@value`` or any attribute, and
 # the engines that match a component's own properties.
@@ -168,6 +171,12 @@ def _overlap(box: Mapping[str, float] | None, area: Mapping[str, float]) -> dict
     return {"x": x, "y": y, "width": width, "height": height}
 
 
+def _refuse_selector(selector: str) -> None:
+    if _INTERNAL in selector:
+        raise BrowserError(f"{_INTERNAL} engines are not selector syntax: use CSS, text or XPath")
+    _refuse_value_test(selector)
+
+
 def _refuse_value_test(selector: str) -> None:
     def character(escape: re.Match[str]) -> str:
         code = int(escape[1], 16) if escape[1] else None
@@ -194,7 +203,7 @@ def _locate(page: Any, selector: str) -> Any:
     """A locator for ``selector``, refused unresolved if it could leave the top document."""
     if any(step in selector for step in _ENTERS_FRAMES):
         raise BrowserError(_NO_FRAMES)
-    _refuse_value_test(selector)
+    _refuse_selector(selector)
     return page.locator(selector)
 
 
@@ -251,7 +260,7 @@ class BrowserSession:
         Its references replace those of any earlier snapshot.
         """
         if selector is not None:
-            _refuse_value_test(selector)
+            _refuse_selector(selector)
 
         async def read(page: Any) -> str:
             context = self._browser_context()
