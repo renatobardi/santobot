@@ -1086,3 +1086,34 @@ async def test_the_person_has_it_only_once_the_screen_tools_are_done(
     with pytest.raises(BrowserError, match="screen"):
         await taking
     assert manager.control("alpha").holder == "agent"
+
+
+async def test_an_agent_cannot_insist_on_the_person(world: World, agents: AgentStore) -> None:
+    turn = [1]
+    manager = BrowserManager(
+        agents=agents,
+        gate=world.gate,
+        channel="chrome",
+        session_factory=world.factory,
+        turn=lambda agent_id: turn[0],
+    )
+
+    async def ask(refuse: bool) -> str:
+        asking = asyncio.create_task(manager.request_takeover("alpha", "please"))
+        await asyncio.sleep(0.01)
+        if not asking.done():
+            assert manager.requests() == [("alpha", "please")]
+            manager._answer("alpha", "handed back") if not refuse else None
+            if refuse:
+                assert manager.refuse_takeover("alpha")
+        return await asking
+
+    assert "refused" in await ask(refuse=True)
+    with pytest.raises(ToolError, match="refused"):
+        await ask(refuse=False)
+    assert manager.requests() == []  # nobody was asked again
+    turn[0] = 2  # a new turn asks afresh, but not for ever
+    for _ in range(3):
+        assert await ask(refuse=False) == "handed back"
+    with pytest.raises(ToolError, match="at most 3"):
+        await ask(refuse=False)

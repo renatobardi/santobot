@@ -67,6 +67,7 @@ _in_batch: ContextVar[str] = ContextVar("santobot_in_batch", default="")
 
 _REQUEST = "santo_browser_request_takeover"
 _MAX_REASON = 300
+_MAX_REQUESTS = 3  # for the person, in one turn
 _WATCH_S = 0.2  # to notice that a request for a takeover is no longer wanted
 _REMIND_S = 30 * 60.0
 _HANDED_BACK = (
@@ -190,6 +191,8 @@ class BrowserManager:
         # The takeover, per agent and in memory only.
         self._controls: dict[str, Control] = {}
         self._requests: dict[str, _Request] = {}
+        # agent_id -> the turn, how many requests it made in it, and whether one was refused
+        self._asked: dict[str, tuple[object, int, bool]] = {}
         self._since: dict[str, float] = {}
         self._reminders: dict[str, asyncio.TimerHandle] = {}
         self._reloaded: set[str] = set()
@@ -314,6 +317,8 @@ class BrowserManager:
         if agent_id not in self._requests or not self.control(agent_id).free:
             return False
         self._record("browser.refused", agent_id, {})
+        turn, times, _ = self._asked.get(agent_id, (self._turn(agent_id), 1, False))
+        self._asked[agent_id] = turn, times, True
         self._answer(agent_id, _REFUSED_TAKEOVER)
         return True
 
@@ -326,6 +331,15 @@ class BrowserManager:
             raise ToolError("you have already asked: wait for that answer")
         if why := self._bar(agent_id):
             raise ToolError(why)
+        turn = self._turn(agent_id)
+        asked, times, refused = self._asked.get(agent_id, (None, 0, False))
+        if asked != turn:
+            times, refused = 0, False
+        if refused:  # nobody is bothered again for what was just answered
+            raise ToolError("the person refused already: do not ask again for this request")
+        if times >= _MAX_REQUESTS:
+            raise ToolError(f"at most {_MAX_REQUESTS} requests for the person for one of theirs")
+        self._asked[agent_id] = turn, times + 1, False
         session = self._sessions.get(agent_id)
         answer: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         request = _Request(reason, "" if session is None else session.selected_id, answer)
@@ -708,6 +722,7 @@ class BrowserManager:
             await session.close()
         self._downloads.pop(agent_id, None)  # the id may be given to another agent
         self._controls.pop(agent_id, None)
+        self._asked.pop(agent_id, None)
         self._barred.pop(agent_id, None)
         self._sealed.discard(agent_id)
 
@@ -1318,7 +1333,8 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
             "Ask the person to take your browser over, for what only they can do: signing in, a "
             "second factor, a CAPTCHA. Say why in 'reason', which they are shown. Waits until they "
             "hand it back or refuse. Meanwhile and while they have it your browser tools wait. You "
-            "are not told what they did: take a new santo_browser_snapshot.",
+            "are not told what they did: take a new santo_browser_snapshot. At most 3 times for "
+            "one request of the person, and not again once they refused.",
             _schema(
                 ["reason"], reason={"type": "string", "minLength": 1, "maxLength": _MAX_REASON}
             ),
