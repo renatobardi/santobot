@@ -91,10 +91,18 @@ class Supervisor:
         self._approvals.expire_for_agent(agent_id)
 
     def enqueue(
-        self, agent_id: str, prompt: str, *, source: str = "user", work_item_id: int | None = None
+        self,
+        agent_id: str,
+        prompt: str,
+        *,
+        source: str = "user",
+        work_item_id: int | None = None,
+        image: str | None = None,
     ) -> Task:
         self._agents.get(agent_id)
-        task = self._queue.enqueue(agent_id, prompt, source=source, work_item_id=work_item_id)
+        task = self._queue.enqueue(
+            agent_id, prompt, source=source, work_item_id=work_item_id, image=image
+        )
         self._record("task.enqueued", task, {"source": source})
         self._nudge(agent_id)
         return task

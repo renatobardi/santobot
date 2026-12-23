@@ -31,6 +31,7 @@ class Task:
     created_at: str
     started_at: str | None
     finished_at: str | None
+    image: str | None  # id of a crop of the screen, see ``santobot.screen``
 
 
 def _task(row: sqlite3.Row) -> Task:
@@ -43,14 +44,20 @@ class TaskQueue:
         self._now = now
 
     def enqueue(
-        self, agent_id: str, prompt: str, *, source: str = "user", work_item_id: int | None = None
+        self,
+        agent_id: str,
+        prompt: str,
+        *,
+        source: str = "user",
+        work_item_id: int | None = None,
+        image: str | None = None,
     ) -> Task:
         if not prompt.strip():
             raise ValueError("the prompt is blank")
         task_id = self._db.execute(
-            "INSERT INTO tasks(agent_id, prompt, source, work_item_id, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (agent_id, prompt, source, work_item_id, self._timestamp()),
+            "INSERT INTO tasks(agent_id, prompt, source, work_item_id, created_at, image) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (agent_id, prompt, source, work_item_id, self._timestamp(), image),
         ).lastrowid
         assert task_id is not None  # an INSERT always sets it
         return self.get(task_id)

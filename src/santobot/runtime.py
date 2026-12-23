@@ -55,6 +55,7 @@ from santobot.providers.base import (
     TurnResult,
 )
 from santobot.redact import redact
+from santobot.screen import ScreenError, read_crop
 from santobot.taskqueue import Task
 from santobot.timeutil import now_iso
 
@@ -80,6 +81,11 @@ _FS_TITLES = {RuleKind.READ: "Ler arquivo", RuleKind.WRITE: "Gravar arquivo"}
 ProviderFactory = Callable[..., AgentProvider]
 
 _log = logging.getLogger(__name__)
+
+NO_IMAGES = (
+    "O modelo em uso, ou o agente, não recebe imagens: o recorte da tela não foi enviado. "
+    "Troque o modelo do agente para perguntar sobre a tela."
+)
 
 
 @dataclass
@@ -210,6 +216,7 @@ class AgentRuntime:
         self._provider: AgentProvider | None = None
         self._setup: tuple[object, ...] | None = None  # what the provider was started with
         self._session_id: str | None = None
+        self._sees_images: bool | None = None  # of the open session, when known
         self._effective: PermissionMode | None = None
         self._acp_mode: str | None = None  # the one we left Devin in
         self._invalid_rules: set[str] = set()
@@ -258,12 +265,15 @@ class AgentRuntime:
     async def _attempt(self, task: Task) -> TurnResult:
         cancelled = TurnResult("cancelled", "", {})
         try:
-            self._record("turn.started", {"source": task.source, "prompt": task.prompt})
+            started: dict[str, Any] = {"source": task.source, "prompt": task.prompt}
+            if task.image is not None:
+                started["image"] = task.image
+            self._record("turn.started", started)
             provider = await self._ensure_started()
             if self._cancelling:
                 return cancelled
             if self._policy_error is None:
-                result = await provider.prompt(task.prompt)
+                result = await provider.prompt(task.prompt, self._pictures(task.image))
             if self._policy_error is not None:
                 raise self._policy_error
             return result
@@ -282,6 +292,13 @@ class AgentRuntime:
             if error is exc:
                 raise
             raise error from exc
+
+    def _pictures(self, image: str | None) -> list[bytes]:
+        if image is None:
+            return []
+        if self._sees_images is False:
+            raise ScreenError(NO_IMAGES)
+        return [read_crop(self._deps.agents.agent_dir(self._id), image)]
 
     async def cancel(self) -> None:
         """Stop the turn in flight and return once it is over. No-op when idle."""
@@ -383,6 +400,7 @@ class AgentRuntime:
         self._provider = provider
         await provider.start()
         session = await self._open_session(provider, agent)
+        self._sees_images = session.sees_images
         if session.model is not None:
             self._record(
                 "model.applied",

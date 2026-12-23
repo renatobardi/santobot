@@ -151,9 +151,11 @@ class Core:
         self.agents.delete(agent_id)
         self.audit.record("agent.deleted", agent_id=agent_id)
 
-    def send(self, agent_id: str, prompt: str, *, source: str = "user") -> Task:
+    def send(
+        self, agent_id: str, prompt: str, *, source: str = "user", image: str | None = None
+    ) -> Task:
         """A request of the person's own; ``source`` says by which door it came."""
-        return self.supervisor.enqueue(agent_id, prompt, source=source)
+        return self.supervisor.enqueue(agent_id, prompt, source=source, image=image)
 
     # --- permissions: every change is validated here and audited ------------------------
 
