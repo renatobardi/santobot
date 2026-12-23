@@ -1024,7 +1024,10 @@ class BrowserSession:
         note = (f"{bare}: {_without_query(url)}", bare)
         self._tell(*note)
         with contextlib.suppress(errors):  # as any page that failed to load, it stays
-            await tab.page.goto(url, wait_until="commit")
+            # From the tab's own blank document, never ``goto``: that is the person going there,
+            # and sends SameSite=Strict cookies to an address a page chose. This is cross-site.
+            async with tab.page.expect_navigation(wait_until="commit"):
+                await tab.page.evaluate("url => { location.href = url }", url)
         if tab.blocked is not None:  # a redirect tried to leave the approved sites
             if note in self._notes:
                 self._notes.remove(note)

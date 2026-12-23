@@ -83,7 +83,7 @@ por teste automático.
 **Abas.** Cada agente tem até 8 abas só dele (`santo_browser_tabs`, `_tab_open`, `_tab_select`,
 `_tab_close`); as outras ferramentas agem na selecionada, e cada aba tem as mesmas proteções. Um
 pop-up para endereço aprovado vira aba: a janela do site não carrega nada, o endereço é reaberto
-(sem `window.opener` nem `Referer`; login por pop-up não funciona). Para outro endereço é barrado e
+(sem `window.opener`, sem `Referer` e sem cookies `SameSite=Strict`; login por pop-up não funciona). Para outro endereço é barrado e
 auditado, sem pedir aprovação; pop-up sem endereço ou que envia formulário é fechado. Senha
 preenchida lacra só a própria aba.
 

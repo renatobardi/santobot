@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
@@ -164,6 +164,14 @@ class FakePage(Emitter):
 
     def locator(self, selector: str) -> Element:
         return Element(self, selector)
+
+    @contextlib.asynccontextmanager
+    async def expect_navigation(self, wait_until: str = "load") -> AsyncIterator[None]:
+        yield
+
+    async def evaluate(self, script: str, url: str) -> None:
+        """Only ``location.href = url`` is asked of a fake page."""
+        await self._navigate(url)
 
     async def title(self) -> str:
         return "Title"

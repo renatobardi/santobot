@@ -47,6 +47,7 @@ class Site:
 
     port: int = 0
     hits: list[str] = field(default_factory=list)  # "<Host header><path>"
+    sent: dict[str, str | None] = field(default_factory=dict)  # path -> the cookies it came with
 
     def ok(self, path: str) -> str:
         return f"http://127.0.0.1:{self.port}{path}"
@@ -68,6 +69,7 @@ def site() -> Iterator[Site]:
 
         def do_GET(self) -> None:
             state.hits.append(f"{self.headers['Host']}{self.path}")
+            state.sent[self.path] = self.headers.get("Cookie")
             if self.path == "/never":
                 time.sleep(120)  # a sub-resource that is never answered
                 return
@@ -406,6 +408,9 @@ def site() -> Iterator[Site]:
             )
             body = pages.get(self.path, "<title>Other</title>other page").encode()
             self.send_response(200)
+            if self.path == "/popups":
+                self.send_header("Set-Cookie", "strict=1; SameSite=Strict; Path=/")
+                self.send_header("Set-Cookie", "lax=1; SameSite=Lax; Path=/")
             kind = "application/xhtml+xml" if self.path.endswith(".xhtml") else "text/html"
             self.send_header("Content-Type", f"{kind}; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -2347,6 +2352,15 @@ async def test_a_popup_with_no_address_or_with_a_form_is_closed(
     await _until_closed(session, 1)
     assert len(await _listing(session)) == 1
     assert not [hit for hit in site.hits if "/popup?" in hit]
+
+
+async def test_a_reopened_popup_is_not_taken_for_the_person_going_there(
+    site: Site, session: BrowserSession
+) -> None:
+    """A page chose the address, maybe in a frame of a site nobody approved."""
+    await session.goto(site.ok("/popups"))
+    await session.click("#approved")
+    assert site.sent["/popup?q=1"] == "lax=1"
 
 
 async def test_popups_stop_at_the_limit(site: Site, session: BrowserSession) -> None:
