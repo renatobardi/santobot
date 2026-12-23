@@ -16,6 +16,7 @@ from santobot.computer.backend import (
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    WindowInfo,
     matches_shortcut,
     validate_button,
     validate_direction,
@@ -283,6 +284,12 @@ class WindowsBackend:
     def window_owner_at(self, x: int, y: int) -> str | None:
         name = self._native.window_process_name_at(x, y)
         return None if name is None else str(name)
+
+    def list_windows(self) -> list[WindowInfo]:
+        return [
+            WindowInfo(AppInfo(str(name), None), str(title))
+            for _, name, title in self._native.windows()
+        ]
 
     def is_system_shortcut(self, key: str, modifiers: Sequence[str] = ()) -> bool:
         return "cmd" in modifiers or matches_shortcut(_SYSTEM_SHORTCUTS, key, modifiers)

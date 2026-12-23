@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from santobot.computer import macos
-from santobot.computer.backend import AppInfo, ComputerUnavailable
+from santobot.computer.backend import AppInfo, ComputerUnavailable, WindowInfo
 
 SHIFT, CTRL, ALT, CMD = 0x20000, 0x40000, 0x80000, 0x100000
 
@@ -258,8 +258,10 @@ def window(
     layer: int = 0,
     owner: str = "app",
     alpha: float = 1.0,
+    title: str = "",
 ) -> dict[str, Any]:
-    return {"pid": pid, "owner": owner, "layer": layer, "alpha": alpha, "bounds": bounds}
+    info = {"pid": pid, "owner": owner, "layer": layer, "alpha": alpha, "bounds": bounds}
+    return {**info, "title": title}
 
 
 SCREEN = (0, 0, 1470, 956)
@@ -360,6 +362,7 @@ def test_native_reads_the_window_list_and_screen() -> None:
         kCGWindowOwnerName="name",
         kCGWindowLayer="layer",
         kCGWindowAlpha="alpha",
+        kCGWindowName="title",
         CGWindowListCopyWindowInfo=lambda option, relative: [
             {"pid": 7, "layer": 0, "bounds": {"X": 1.0, "Y": 2.0, "Width": 3.0, "Height": 4.0}}
         ],
@@ -384,7 +387,7 @@ def test_native_reads_the_window_list_and_screen() -> None:
         NSScreen=SimpleNamespace(screens=lambda: [screen]), NSRunningApplication=running
     )
     assert native.windows() == [
-        {"pid": 7, "owner": "", "layer": 0, "alpha": 1.0, "bounds": (1, 2, 3, 4)}
+        {"pid": 7, "owner": "", "layer": 0, "alpha": 1.0, "bounds": (1, 2, 3, 4), "title": ""}
     ]
     assert native.visible_frame() == (0, 25, 1470, 861)
     assert native.bundle_id_of(7) == "com.example"
@@ -498,3 +501,18 @@ def test_app_gone_between_approval_and_launch() -> None:
         with pytest.raises(ComputerUnavailable):
             act(app)
     assert native.launched == []
+
+
+def test_list_windows_of_applications_only() -> None:
+    backend, native = make()
+    native.apps = {1: "com.apple.TextEdit"}
+    native.window_list = [
+        window(6, SCREEN, layer=20, owner="Dock", title="Dock"),
+        window(7, SCREEN, alpha=0.0, owner="ghost", title="invisible"),
+        window(1, SCREEN, owner="TextEdit", title="notes.txt"),
+        window(9, SCREEN, owner="tool"),
+    ]
+    assert backend.list_windows() == [
+        WindowInfo(AppInfo("TextEdit", "com.apple.TextEdit"), "notes.txt"),
+        WindowInfo(AppInfo("tool", None), ""),
+    ]

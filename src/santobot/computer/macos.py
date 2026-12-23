@@ -15,6 +15,7 @@ from santobot.computer.backend import (
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    WindowInfo,
     matches_shortcut,
     validate_button,
     validate_direction,
@@ -143,6 +144,8 @@ class PyObjCNative:
                     "owner": str(info.get(quartz.kCGWindowOwnerName) or ""),
                     "layer": int(info[quartz.kCGWindowLayer]),
                     "alpha": float(info.get(quartz.kCGWindowAlpha, 1.0)),
+                    # Absent without the Screen Recording permission.
+                    "title": str(info.get(quartz.kCGWindowName) or ""),
                     "bounds": tuple(int(bounds.get(k, 0)) for k in ("X", "Y", "Width", "Height")),
                 }
             )
@@ -239,6 +242,16 @@ class MacBackend:
                 continue
             return self._native.bundle_id_of(window["pid"]) or str(window["owner"])
         return None
+
+    def list_windows(self) -> list[WindowInfo]:
+        found = []
+        for window in self._native.windows():
+            # Layer 0 is where application windows live: no menu bar, Dock or overlays.
+            if window["layer"] != 0 or window["alpha"] <= 0:
+                continue
+            app = AppInfo(str(window["owner"]), self._native.bundle_id_of(window["pid"]))
+            found.append(WindowInfo(app, str(window["title"])))
+        return found
 
     def is_system_shortcut(self, key: str, modifiers: Sequence[str] = ()) -> bool:
         return matches_shortcut(_SYSTEM_SHORTCUTS, key, modifiers)

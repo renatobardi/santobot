@@ -28,6 +28,12 @@ class AppInfo:
     bundle_id: str | None
 
 
+@dataclass(frozen=True)
+class WindowInfo:
+    app: AppInfo
+    title: str
+
+
 class InputBackend(Protocol):
     def frontmost_app(self) -> AppInfo: ...
     def accessibility_granted(self) -> bool: ...
@@ -61,6 +67,10 @@ class InputBackend(Protocol):
 
     def focus_app(self, app: AppInfo) -> None:
         """Bring to the front what ``running_app`` returned."""
+        ...
+
+    def list_windows(self) -> list[WindowInfo]:
+        """Open application windows, their application named as ``frontmost_app`` does."""
         ...
 
     def window_owner_at(self, x: int, y: int) -> str | None:

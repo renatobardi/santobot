@@ -70,6 +70,10 @@ class Gate(Protocol):
         """Whether policy refuses the action right now. Never asks anybody."""
         ...
 
+    def allows(self, agent_id: str, action: Action) -> bool:
+        """Whether policy lets the action through without asking. Never asks anybody."""
+        ...
+
 
 def build_agent_policy(
     agents: AgentStore,
@@ -168,6 +172,12 @@ class PolicyGate:
             return self._decide(agent_id, action).effect is Effect.DENY
         except ToolError:  # unreadable policy
             return True
+
+    def allows(self, agent_id: str, action: Action) -> bool:
+        try:
+            return self._decide(agent_id, action).effect is Effect.ALLOW
+        except ToolError:  # unreadable policy
+            return False
 
     async def require_tool(
         self, agent_id: str, tool: str, *, title: str, detail: Mapping[str, Any]

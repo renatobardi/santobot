@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from santobot.computer import windows
-from santobot.computer.backend import AppInfo, ComputerUnavailable
+from santobot.computer.backend import AppInfo, ComputerUnavailable, WindowInfo
 
 
 class FakeNative:
@@ -287,3 +287,10 @@ def test_resolves_app_paths_and_system_directories_only() -> None:
 )
 def test_registered_path_must_be_local_absolute_and_of_that_name(entry: str) -> None:
     assert resolve("app.exe", machine=entry, files=[entry]) is None
+
+
+def test_list_windows() -> None:
+    assert windows.WindowsBackend(FakeNative()).list_windows() == [
+        WindowInfo(AppInfo("Code.exe", None), "main.py"),
+        WindowInfo(AppInfo("notepad.exe", None), "a.txt - Notepad"),
+    ]

@@ -275,3 +275,13 @@ async def test_a_request_can_become_a_rule_unless_something_else_asks(world: Wor
     [approval] = world.approvals.pending()
     assert world.approvals.standing_rule(approval.id) is None
     task.cancel()
+
+
+def test_allows_is_what_passes_without_asking(world: World) -> None:
+    action = Action(RuleKind.APP, "com.apple.Notes")
+    assert not world.gate.allows("ana", action)
+    world.agents.add_rule("ana", "allow", "App(com.apple.Notes)")
+    assert world.gate.allows("ana", action)
+    world.org = OrgPolicy(deny=(parse_rule("App(com.apple.Notes)"),))
+    assert not world.gate.allows("ana", action)
+    assert world.approvals.recent() == []
