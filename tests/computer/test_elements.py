@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import re
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -523,3 +525,12 @@ async def test_a_window_that_cannot_be_read_is_not_called_a_stale_reference(
     screen.ui.root = broken  # type: ignore[method-assign]
     with pytest.raises(ToolError, match="não foi possível ler os elementos"):
         await screen.tree()
+
+
+def test_every_backend_imports_without_any_platform_library() -> None:
+    blocked = ["Quartz", "AppKit", "ApplicationServices", "comtypes", "pywinauto"]
+    modules = ["backend", "elements", "tools", "macos", "windows", "linux"]
+    code = f"import sys; sys.modules.update(dict.fromkeys({blocked!r}))\n" + "".join(
+        f"import santobot.computer.{name}\n" for name in modules
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
