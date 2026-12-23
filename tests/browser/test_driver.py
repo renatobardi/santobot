@@ -136,7 +136,8 @@ class FakeCdp(Emitter):
             return {"targetInfo": self.info}
         url = "about:blank" if self.page is None else self.page.url
         ad = {"id": "ad", "loaderId": "a", "url": BAD, "securityOrigin": BAD}
-        main = {"id": "main", "loaderId": "l", "url": url, "securityOrigin": url}
+        origin = "://" if url == "about:blank" else url
+        main = {"id": "main", "loaderId": "l", "url": url, "securityOrigin": origin}
         return {"frameTree": {"frame": main, "childFrames": [{"frame": ad}]}}
 
     async def pause(self, url: str, frame: str = "main") -> str:

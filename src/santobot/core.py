@@ -144,6 +144,7 @@ class Core:
             raise ValueError(
                 "o agente ainda é dono de tarefas abertas; delegue-as antes de excluir"
             )
+        await self.browser.end_takeover(agent_id, "deleted")
         await self.supervisor.remove_agent(agent_id)
         await self.browser.close_agent(agent_id)
         self.computer.forget_agent(agent_id)
@@ -173,6 +174,14 @@ class Core:
         self.audit.record(
             "agent.proactivity_changed", agent_id=agent_id, payload={"proactive": proactive}
         )
+
+    async def set_browser_hidden(self, agent_id: str, hidden: bool) -> None:
+        def store() -> None:
+            self.agents.set_browser_hidden(agent_id, hidden)
+            payload = {"hidden": hidden}
+            self.audit.record("agent.browser_changed", agent_id=agent_id, payload=payload)
+
+        await self.browser.while_the_agents(agent_id, store)
 
     def set_categories(self, agent_id: str, categories: Iterable[str]) -> None:
         chosen = sorted(set(categories))
@@ -321,6 +330,10 @@ def build_core(
     )
 
     async def guard_tool(agent_id: str, name: str, arguments: JsonDict) -> None:
+        # A window the person is using could be seen or driven through the screen tools.
+        screen = name.startswith(("santo_screen_", "santo_window_", "santo_app_"))
+        if screen and not browser.control(agent_id).free:
+            raise ToolError("the person has the browser: the screen is not used meanwhile")
         # A process the agent left behind still holds its token between turns.
         if not queue.list(agent_id, statuses=("running",), limit=1):
             raise ToolError("Nenhum pedido em execução para este agente.")
@@ -360,12 +373,15 @@ def build_core(
         turn=supervisor.turn,
     )
     register_browser_tools(tools, browser)
+    supervisor.on_paused(browser.paused)
     computer = ComputerController(
         gate=gate,
         audit=audit,
         shots_dir=ensure_private_dir(home / "screenshots"),
         forbidden=lambda: [home, *(agent.workspace for agent in agents.list())],
+        held=lambda agent_id: not browser.control(agent_id).free,
     )
+    browser.screen_settled = computer.settle
     register_computer_tools(tools, computer)
 
     routines = RoutineStore(db, tz=local_tz(env))

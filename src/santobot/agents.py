@@ -34,6 +34,7 @@ class Agent:
     queue_paused: bool
     created_at: str
     proactive: bool
+    browser_hidden: bool = False
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,7 @@ def _agent(row: sqlite3.Row) -> Agent:
         bool(row["queue_paused"]),
         row["created_at"],
         bool(row["proactive"]),
+        bool(row["browser_hidden"]),
     )
 
 
@@ -153,6 +155,12 @@ class AgentStore:
     def set_proactive(self, agent_id: str, proactive: bool) -> None:
         self.get(agent_id)
         self._db.execute("UPDATE agents SET proactive = ? WHERE id = ?", (int(proactive), agent_id))
+
+    def set_browser_hidden(self, agent_id: str, hidden: bool) -> None:
+        self.get(agent_id)
+        self._db.execute(
+            "UPDATE agents SET browser_hidden = ? WHERE id = ?", (int(hidden), agent_id)
+        )
 
     def set_queue_paused(self, agent_id: str, paused: bool) -> None:
         self.get(agent_id)

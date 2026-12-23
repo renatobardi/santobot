@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -266,7 +267,8 @@ async def test_an_ask_rule_on_the_folder_asks_before_a_download_is_kept(
         step("open", url=web.ok()), step("click", selector="#att"), step("downloads")
     )
     row = await whole.pending()
-    assert "report.txt" in row.title and "5 bytes" in row.title and "127.0.0.1" in row.title
+    assert "report.txt" in row.title and "5 bytes" in row.title
+    assert f"de 127.0.0.1:{web.port})" in row.title  # another service of the same name shows
     await asyncio.sleep(1)  # the listing waits for the answer: so the request goes on
     assert not task.done() and not (folder / "report.txt").exists()
     whole.answer(row, approve)
@@ -387,3 +389,16 @@ async def test_cancelling_withdraws_the_question_about_a_download(web: Web, whol
     assert not asked and "cancelled by the agent" in text, text
     assert [row.status for row in whole.core.approvals.recent()] == ["expired"]
     assert not (whole.core.agents.get(whole.agent).workspace / "downloads" / "report.txt").exists()
+
+
+async def test_no_browser_a_test_launches_saves_into_the_real_downloads(
+    real: BrowserSession, web: Web, tmp_path: Path
+) -> None:
+    """During a takeover the browser saves where its profile says, whatever ``HOME`` is.
+    Nothing is downloaded here: only the profile is looked at.
+    """
+    await real.goto(web.ok("/"))
+    await real.close()
+    preferences = json.loads((real.profile_dir / "Default" / "Preferences").read_text())
+    folder = preferences.get("download", {}).get("default_directory", "")
+    assert folder and Path(folder).is_relative_to(tmp_path), folder

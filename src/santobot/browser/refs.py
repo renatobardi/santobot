@@ -426,6 +426,10 @@ class References:
         web = url.startswith(("http:", "https:"))
         return self._allowed(frame["securityOrigin"]) and (not web or self._allowed(url))
 
+    def forget_look(self) -> None:
+        """What was looked through counts no more: someone else has used the page since."""
+        self._looked_at = -1
+
     def new_document(self) -> None:
         """A frame got one, which nothing has looked through."""
         self._documents += 1

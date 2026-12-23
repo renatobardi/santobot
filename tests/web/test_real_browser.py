@@ -703,3 +703,25 @@ async def test_several_tabs_show_one_notice(watched: Site, context: Any) -> None
         tags[0]
     ]
     asking.cancel()
+
+
+async def test_the_person_takes_and_hands_back_the_browser_from_the_panel(
+    site: Site, context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(site.core.browser, "_headless", True)  # never a window in the tests
+    monkeypatch.setattr(site.core.browser, "_turn", lambda agent_id: 1)
+    site.core.create_agent("Ana")
+    page, errors = await launch(site, context)
+    await page.click("a.row-main")
+    await page.wait_for_selector("#navegador >> text=Com o agente")
+    asking = asyncio.create_task(site.core.browser.request_takeover("ana", "Entre na conta"))
+    # Told live, on the page and in the badge.
+    await page.wait_for_selector("#navegador >> text=Entre na conta")
+    await page.wait_for_selector("#pendentes:text('1')")
+    await page.click("button:text('Assumir o navegador')")
+    await page.wait_for_selector("#navegador >> text=Com você")
+    assert not asking.done()
+    await page.click("button:text('Devolver ao agente')")
+    await page.wait_for_selector("#navegador >> text=Com o agente")
+    assert "handed the browser back" in await asking
+    assert errors == []

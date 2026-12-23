@@ -24,7 +24,7 @@ import json
 import re
 import secrets
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
+from santobot.browser.control import Control
 from santobot.browser.dialogs import Dialogs
 from santobot.browser.downloads import Downloads
 from santobot.browser.refs import WAITS, FileInput, References, RefError, frames_of
@@ -74,8 +75,18 @@ _GONE = (
     "the selected tab was closed by its page: list them with santo_browser_tabs and choose one "
     "with santo_browser_tab_select"
 )
+# The origin of a blank page that nobody's document made: one with another origin was made, and
+# may have been written into, by a document of that one, whatever its address says.
+_OPAQUE = "://"
+_ANOTHERS = "the blank page was made by another site: it was cleared and nothing of it was read"
+# Told with no address: where the tab was being taken may be the person's doing.
+_REPLACED = "a tab was replaced by a blank one while the browser was handed back"
 _ERROR_PAGE = re.compile("chrome-error:")  # where Chrome goes when a request fails
 _MOVED = "the page moved to another site since the previous step: nothing was done"
+_BACK = (
+    "the person handed the browser back: references from before are stale, take a new "
+    "santo_browser_snapshot"
+)
 # The site (see ``site_of``) the selected tab must still be on for this task to act on it: a
 # batch's steps were written for the page the one before it ended on.
 held_site: ContextVar[str | None] = ContextVar("santobot_held_site", default=None)
@@ -325,11 +336,17 @@ class Tab:
     refs: References
     dialogs: Dialogs
     blocked: str | None = None  # the address this page was stopped from going to
+    strayed: bool = False  # it tried to leave while being taken back: it is not kept
     # The input it asked files for: the session of its process, its frame and its node.
     chooser: tuple[Any, str, int] | None = None
     acting: bool = False  # a tool is at work on it
     # A click, key, fill or selection of the agent's is under way, begun right after a look.
     pressing: bool = False
+    # Every session that guards it and so intercepts its file choosers, ``cdp`` first. Any that
+    # is added must be listed here, and must not intercept while the person has the browser.
+    intercepting: list[Any] = dataclass_field(default_factory=list)
+    # Guard anew the frames that live in processes of their own, as they are now.
+    guard_frames: Callable[[], Awaitable[None]] = dataclass_field(default=lambda: asyncio.sleep(0))
     # The addresses of the popups it opened with a gesture, whose windows are not here yet.
     clicked: deque[str] = dataclass_field(default_factory=lambda: deque(maxlen=_RECENT))
 
@@ -362,6 +379,14 @@ class BrowserSession:
         self.is_forbidden = is_forbidden
         self.on_popup_blocked = on_popup_blocked
         self.downloads: Downloads | None = None  # without one, the browser denies every one
+        self.control = Control()
+        self.windowless = False
+        self.on_closed: Callable[[], None] = lambda: None  # the person closed every window
+        self._lent = False  # the person has the browser: no guard but the panel's
+        self._returning = False  # it is being taken back: the guards are on again
+        self._shown = False  # this run of a hidden browser is visible, for the person
+        self._frozen: tuple[str | None, bool] | None = None  # ``site`` and ``leading_away``
+        self._lost = False  # a tab of an approved site was replaced while being taken back
         self._lock = asyncio.Lock()
         self._running: asyncio.Future[PageSnapshot] | None = None  # the action holding the lock
         self._closes = 0  # how many times ``close`` was called: queued actions give up
@@ -422,16 +447,31 @@ class BrowserSession:
     @property
     def site(self) -> str | None:
         """The site of the selected tab, or the one it is being led to and was stopped from."""
+        if self._frozen is not None:  # where the person goes is not the agent's to know
+            return self._frozen[0]
         tab = self._selected
         if tab is None or tab.page.is_closed():
             return None
         return site_of(tab.blocked or str(tab.page.url))
+
+    def address(self, tab: str = "") -> str:
+        """Where ``tab``, or else the selected one, is: as last heard of, nothing is asked."""
+        found = self._tabs.get(tab) or self._selected
+        if found is None or found.page.is_closed():
+            return ""
+        return str(found.page.url)
+
+    @property
+    def selected_id(self) -> str:
+        return "" if self._selected is None else self._selected.id
 
     @property
     def leading_away(self) -> bool:
         """Whether the selected tab was stopped on its way off the approved sites: the next
         action asks about it.
         """
+        if self._frozen is not None:
+            return self._frozen[1]
         return self._selected is not None and self._selected.blocked is not None
 
     @property
@@ -781,6 +821,53 @@ class BrowserSession:
         # A sealed page has no title and gets no picture, whenever the sealing happened.
         return snapshot if snapshot.text == WAITS else replace(snapshot, png=png)
 
+    # --- the person takes it, and gives it back ----------------------------------------------
+
+    async def take_over(self, tab: str = "") -> bool:
+        """Let the person have the browser, in front of them at ``tab`` or the selected one;
+        opened, or opened again to be seen, if need be. Whether its pages were loaded again.
+
+        Waits for the action under way. The caller holds ``control``, so no other one starts.
+        """
+        async with self._lock:
+            try:
+                return await asyncio.wait_for(self._lend(tab), self.deadline_s)
+            except TimeoutError as error:
+                await self._shutdown()
+                raise BrowserError(f"the browser did not answer: {_CLOSED}") from error
+            except BaseException:  # half-way: neither the agent's nor safely the person's
+                await self._shutdown()
+                raise
+
+    async def hand_back(self) -> bool:
+        """Take the browser back from the person: every guard on again, and nothing left open
+        that the agent may not see. Whether a password is still filled in somewhere.
+        """
+        async with self._lock:
+            if not self._lent:
+                return False
+            # The guards first, with nothing awaited before them.
+            self._returning, self._lent = True, False
+            sealed = False
+            try:
+                sealed = await asyncio.wait_for(self._take_back(), self.deadline_s)
+            except Exception:  # what cannot be made safe is closed
+                await self._shutdown()
+            except BaseException:
+                await self._shutdown()
+                raise
+            finally:
+                self._returning, self._frozen = False, None
+            self._tell(_BACK)
+            if self._lost:
+                self._tell(_REPLACED)
+            return sealed
+
+    async def dismiss(self) -> None:
+        """The person closed it while they had it: nothing is left to take back."""
+        async with self._lock:
+            await self._shutdown()
+
     async def close(self) -> None:
         """Shut the browser down, giving up on whatever action is using it."""
         self._closes += 1
@@ -797,6 +884,213 @@ class BrowserSession:
             self._lock.release()
 
     # --- internals -------------------------------------------------------------------------
+
+    @property
+    def _theirs(self) -> bool:
+        """Whether what happens is the person's doing: nothing of it is told or recorded."""
+        return self._lent or self._returning
+
+    async def _lend(self, wanted: str) -> bool:
+        for task in set(self._popups):  # ours, half-way: none goes on over the person
+            task.cancel()
+        if self._popups:
+            await asyncio.wait(set(self._popups), timeout=_STOP_S)
+        reloaded = False
+        if self.headless and not self._shown and not self.windowless:
+            reloaded = await self._show()
+        elif not self._live():
+            await self._shutdown()
+            await self._ensure_page()
+        live = self._live()
+        chosen = self._tabs.get(wanted)
+        if chosen is None:
+            chosen = self._selected if self._selected in live else live[0]
+        assert self._browser is not None
+        self._frozen = self.site, self.leading_away
+        self._lent = True
+        for tab in live:
+            tab.dialogs.lend()
+            tab.refs.clear()
+            tab.chooser = None
+            tab.clicked.clear()
+            self._leave_choosers(tab, False)
+        for page in self._browser.context.pages:
+            self._watch_closing(page)
+        if self.downloads is not None:
+            await _bounded(self.downloads.lend())
+        with contextlib.suppress(self._browser.error, TimeoutError):
+            await asyncio.wait_for(chosen.page.bring_to_front(), self.tab_s)
+        return reloaded
+
+    def _leave_choosers(self, tab: Tab, enabled: bool) -> None:
+        """Send without waiting: a page with a dialog open, or still on its way to a document,
+        answers only later. Commands are taken in the order they were sent.
+        """
+        for session in tab.intercepting:
+            sent = session.send("Page.setInterceptFileChooserDialog", {"enabled": enabled})
+            asyncio.ensure_future(sent).add_done_callback(
+                lambda ended: ended.cancelled() or ended.exception()
+            )
+
+    async def _show(self) -> bool:
+        """Open a hidden browser again with a window, at the pages it was on."""
+        kept = [(tab.id, str(tab.page.url), tab is self._selected) for tab in self._live()]
+        await self._shutdown()
+        self._shown = True
+        try:
+            await self._ensure_page()
+        except BaseException:  # nothing was launched: the next one is hidden as chosen
+            self._shown = False
+            raise
+        assert self._browser is not None
+        first = self._selected
+        assert first is not None
+        loads = []
+        for number, (name, url, selected) in enumerate(kept):
+            tab = first if number == 0 else await self._new_tab()
+            del self._tabs[tab.id]
+            tab.id = tab.dialogs.tab = name  # the same tab to the agent
+            self._tabs[name] = tab
+            if selected:
+                self._selected = tab
+            if self._frame_allowed(url):
+                loads.append(tab.page.goto(url, wait_until="commit", timeout=self.load_ms))
+        # All at once, and none is waited for long: the person sees them arrive.
+        await asyncio.gather(*loads, return_exceptions=True)
+        for tab in self._live():
+            tab.blocked = None
+        return bool(kept)
+
+    def _watch_closing(self, page: Any) -> None:
+        def closed(*_: object) -> None:
+            context = None if self._browser is None else self._browser.context
+            if self._lent and context is not None and all(p.is_closed() for p in context.pages):
+                self.on_closed()
+
+        page.on("close", closed)
+
+    async def _take_back(self) -> bool:
+        """``hand_back``, with the guards on."""
+        if self._browser is None:
+            return False
+        context, errors = self._browser.context, self._browser.error
+        if self.downloads is not None:  # before anything of the agent's can start one
+            await _bounded(self.downloads.reclaim())
+        # Those the agent had reason to expect to find again.
+        approved = {tab.id for tab in self._live() if self._frame_allowed(str(tab.page.url))}
+        self._lost = False
+        for tab in self._live():
+            try:
+                kept = await self._reclaim(tab)
+            except (errors, TimeoutError):  # it cannot be made safe
+                kept = False
+            if not kept:
+                await self._replace(tab, approved)
+        for page in list(context.pages):
+            if self._tab_of(page) is None and not page.is_closed():
+                await self._adopt_window(context, page)
+        await asyncio.sleep(self.settle_ms / 1000)  # for windows and events still on their way
+        for page in list(context.pages):
+            if self._tab_of(page) is None:
+                await self._close_page(page)
+        # Looked at again once nobody else's window is left to move them.
+        for tab in self._live():
+            if tab.strayed or not (tab.dialogs.open or await self._in_place(tab)):
+                await self._replace(tab, approved)
+        self._forms.clear()
+        self._unsettled.clear()
+        looks = await asyncio.gather(
+            *(self._password_in(tab, self.tab_s, unreadable=True) for tab in self._live())
+        )
+        for tab in self._live():
+            tab.refs.forget_look()  # for the agent nothing has been looked through yet
+            # Last of all: whatever a page set in the meantime goes with the takeover.
+            tab.blocked, tab.chooser, tab.strayed = None, None, False
+            tab.clicked.clear()
+        if self.downloads is not None:
+            self.downloads.resume()
+        return any(look is not False for look in looks)
+
+    async def _in_place(self, tab: Tab) -> bool:
+        """Whether the tab is on a blank page nobody else made, or on a document in scope."""
+        assert self._browser is not None
+        try:
+            await _bounded(tab.cdp.send("Page.stopLoading"))
+            frame = (await _bounded(tab.cdp.send("Page.getFrameTree")))["frameTree"]["frame"]
+        except (self._browser.error, TimeoutError):
+            return False
+        url = str(frame["url"])
+        if url == "about:blank":  # not one that any document made, approved or not
+            return str(frame["securityOrigin"]) == _OPAQUE
+        return url.startswith(("http:", "https:")) and tab.refs.in_scope(frame)
+
+    async def _replace(self, tab: Tab, approved: Collection[str] = ()) -> None:
+        """A new blank tab in the place of one that may hold, or remember, where the person
+        was: nothing of its document, its history or what it had pending goes on.
+        """
+        fresh = await self._new_tab()
+        del self._tabs[fresh.id]
+        fresh.id = fresh.dialogs.tab = tab.id  # the same tab to the agent
+        order = [fresh if other is tab else other for other in self._tabs.values()]
+        self._tabs = {other.id: other for other in order}
+        if self._selected is tab:
+            self._selected = fresh
+        self._lost = self._lost or tab.id in approved
+        tab.dialogs.closed()
+        await self._close_page(tab.page)
+
+    async def _reclaim(self, tab: Tab) -> bool:
+        """Make the tab the agent's again; whether it may be kept, being in scope."""
+        assert self._browser is not None
+        errors = self._browser.error
+        dialog = tab.dialogs.reclaim()
+        tab.refs.clear()
+        # Asked of nothing that is elsewhere: it is not waited for, and goes.
+        url = str(tab.page.url)
+        if not (url.startswith(("http:", "https:")) and self._frame_allowed(url)):
+            return False
+        forget = partial(tab.cdp.send, "Page.resetNavigationHistory")  # no way back to theirs
+        if dialog is not None:  # the page waits for an answer and can be asked nothing
+            self._leave_choosers(tab, True)  # taken once the dialog is answered
+            with contextlib.suppress(TimeoutError):  # other processes are not held by it
+                await _bounded(tab.guard_frames())
+            await _bounded(forget())
+            await tab.dialogs.found(dialog)
+            return True
+        # What the person was still loading does not arrive under the agent.
+        await _bounded(tab.cdp.send("Page.stopLoading"))
+        # On again, and known to be, before the agent can act.
+        enabled = {"enabled": True}
+        await _bounded(tab.cdp.send("Page.setInterceptFileChooserDialog", enabled))
+        if not await self._in_place(tab):
+            return False
+        await _bounded(forget())
+        # The frames' own sessions last, on the document that stays.
+        await _bounded(tab.guard_frames())
+        for session in tab.intercepting[1:]:
+            with contextlib.suppress(errors):  # a frame that has gone since
+                await _bounded(session.send("Page.setInterceptFileChooserDialog", enabled))
+        return True
+
+    async def _adopt_window(self, context: Any, page: Any) -> None:
+        """A window the person opened: a tab of the agent's from now on, or closed."""
+        assert self._browser is not None
+        errors = self._browser.error
+        if len(self._live()) < _MAX_TABS:
+            try:
+                tab = await asyncio.wait_for(self._guard_page(context, page), self.tab_s)
+                self._tabs[tab.id] = tab
+                if await self._reclaim(tab):
+                    return
+                await self._discard(tab)
+                return
+            except (errors, TimeoutError):
+                pass
+        tab_made = self._tab_of(page)
+        if tab_made is not None:
+            await self._discard(tab_made)
+        else:
+            await self._close_page(page)
 
     async def _move(self, move: Callable[[Any], Awaitable[object]]) -> PageSnapshot:
         """Move through history or reload, like any other navigation."""
@@ -845,32 +1139,41 @@ class BrowserSession:
         """
 
         closes = self._closes
-        async with self._lock:
-            if closes != self._closes:
-                raise BrowserError(_CLOSED)
-            task = self._running = asyncio.ensure_future(operation())
-            try:
-                done, _ = await asyncio.wait({task}, timeout=self.deadline_s)
-            finally:
-                self._running = None
-                if not task.done():
-                    task.cancel()
-                    await asyncio.wait({task}, timeout=_STOP_S)
-            if not done:
-                await self._shutdown()
-                raise BrowserError(
-                    f"the action did not finish within {self.deadline_s:g} s: "
-                    f"{_CLOSED}, with all its tabs; open the page again"
-                )
-            if task.cancelled():
-                raise BrowserError(_CLOSED)
-            answer = task.result()
-            await self._popups_loaded()  # outside the deadline: waiting closes nothing
-            sealed = answer.text == WAITS
-            news = tuple(bare if sealed else told for told, bare in self._notes)
-            self._notes.clear()
-            self._reopened = 0
-            return replace(answer, notes=news)
+        while True:
+            if why := await self.control.wait():  # outside the lock and every deadline
+                raise BrowserError(why)
+            async with self._lock:
+                if self.control.free:  # not taken while this waited for its turn
+                    return await self._only(operation, closes)
+
+    async def _only(
+        self, operation: Callable[[], Awaitable[PageSnapshot]], closes: int
+    ) -> PageSnapshot:
+        if closes != self._closes:
+            raise BrowserError(_CLOSED)
+        task = self._running = asyncio.ensure_future(operation())
+        try:
+            done, _ = await asyncio.wait({task}, timeout=self.deadline_s)
+        finally:
+            self._running = None
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=_STOP_S)
+        if not done:
+            await self._shutdown()
+            raise BrowserError(
+                f"the action did not finish within {self.deadline_s:g} s: "
+                f"{_CLOSED}, with all its tabs; open the page again"
+            )
+        if task.cancelled():
+            raise BrowserError(_CLOSED)
+        answer = task.result()
+        await self._popups_loaded()  # outside the deadline: waiting closes nothing
+        sealed = answer.text == WAITS
+        news = tuple(bare if sealed else told for told, bare in self._notes)
+        self._notes.clear()
+        self._reopened = 0
+        return replace(answer, notes=news)
 
     async def _appears(self, page: Any, text: str, ref: str, selector: str) -> None:
         """Return once what is awaited is there, or a blocked navigation ends the wait."""
@@ -1041,6 +1344,9 @@ class BrowserSession:
         if url is None:
             url = str(self._page.url)
             if url == "about:blank":
+                if await self._blank_of_another(self._cdp):
+                    await self._blank()
+                    raise BrowserError(_ANOTHERS)
                 return
             if url.startswith("chrome-error:"):
                 await self._blank()
@@ -1054,6 +1360,12 @@ class BrowserSession:
         blocked = NavigationBlocked(url)
         blocked.tab = tab
         raise blocked
+
+    async def _blank_of_another(self, cdp: Any) -> bool:
+        """For a tab whose address is blank: whether a site out of scope made it."""
+        tree = await _bounded(cdp.send("Page.getFrameTree"))
+        origin = str(tree["frameTree"]["frame"]["securityOrigin"])
+        return origin != _OPAQUE and not self._frame_allowed(origin)
 
     def _check_site(self) -> None:
         held = held_site.get()
@@ -1185,7 +1497,7 @@ class BrowserSession:
             context = await playwright.chromium.launch_persistent_context(
                 user_data_dir=self.profile_dir,
                 channel=self.channel,
-                headless=self.headless,
+                headless=self.windowless or (self.headless and not self._shown),
                 accept_downloads=False,
                 service_workers="block",  # they would answer requests behind our back
                 chromium_sandbox=True,  # Playwright turns it off by default
@@ -1370,6 +1682,8 @@ class BrowserSession:
                 context = self._browser_context()
                 if await tab.refs.survey(context, page, tab.cdp):
                     why = "a password is filled in"
+                elif str(page.url) == "about:blank" and await self._blank_of_another(tab.cdp):
+                    why = "outside the approved sites"  # its title was another site's
                 else:
                     shown = redact_url(str(page.url))
                     if len(shown) > _MAX_ADDRESS:
@@ -1380,14 +1694,22 @@ class BrowserSession:
         return f"({why}) {_address(str(page.url))}"
 
     def _tell(self, told: str, bare: str = "") -> None:
+        if not self._theirs:
+            self._note(told, bare)
+
+    def _note(self, told: str, bare: str = "") -> None:
+        """``_tell`` for what is the agent's even while the person has the browser."""
         note = (told, bare or told)
         if note not in self._notes and len(self._notes) < _MAX_NOTES:
             self._notes.append(note)
 
-    async def _window_arrived(self, context: Any, other: Any) -> None:
+    async def _window_arrived(self, context: Any, other: Any, *, returning: bool = False) -> None:
         """A page came up: one of our tabs being made, or a popup's, read, closed and decided on."""
         assert self._browser is not None
         errors = self._browser.error
+        if self._lent:  # the person's own popups and tabs work as in any browser
+            self._watch_closing(other)
+            return
         info: dict[str, str] = {}
         with contextlib.suppress(errors, TimeoutError):
             info = await asyncio.wait_for(self._target_of(context, other), self.tab_s)
@@ -1399,7 +1721,7 @@ class BrowserSession:
         if self._tab_of(other) is not None:
             return
         await self._close_page(other)
-        if info.get("openerId") and info.get("url"):
+        if info.get("openerId") and info.get("url") and not (returning or self._returning):
             await self._popup(info["url"], info.get("openerFrameId", ""))
 
     async def _target_of(self, context: Any, page: Any) -> dict[str, str]:
@@ -1436,6 +1758,8 @@ class BrowserSession:
         return False
 
     def _popup_blocked(self, url: str, why: str) -> None:
+        if self._theirs:
+            return
         try:
             url_host(url)
         except ValueError:
@@ -1508,7 +1832,7 @@ class BrowserSession:
                     source=source,
                     allowed=self.is_allowed,
                     forbidden=self.is_forbidden,
-                    tell=self._tell,
+                    tell=self._note,  # it never hears of what the person downloads
                 )
             )
 
@@ -1523,7 +1847,9 @@ class BrowserSession:
                 frames = await asyncio.wait_for(frames_of(tab.cdp), self.tab_s)
             if frame in frames:
                 info = frames[frame][1]
-                blank = frame == next(iter(frames)) and info["url"] == "about:blank"
+                # Blank and made by nobody: only the tools take a tab anywhere from there.
+                main = frame == next(iter(frames))
+                blank = main and info["url"] == "about:blank" and info["securityOrigin"] == _OPAQUE
                 return blank or tab.refs.in_scope(info)
         with contextlib.suppress(self._browser.error, TimeoutError):  # a process of its own
             targets = await _bounded(browser.send("Target.getTargets"))
@@ -1540,7 +1866,7 @@ class BrowserSession:
         async def on_route(route: Any) -> None:
             request = route.request
             decision = "abort" if self.is_forbidden(request.url) else "continue"
-            if request.is_navigation_request():
+            if request.is_navigation_request() and not self._lent:
                 try:
                     frame = request.frame
                 except errors:  # a popup that has no page yet
@@ -1558,7 +1884,7 @@ class BrowserSession:
                         if route_decision(request.url, True, main, self.is_allowed) == "abort":
                             decision = "abort"
                         if main and decision == "abort":
-                            tab.blocked = request.url
+                            self._stopped(tab, request.url)
             with contextlib.suppress(errors):  # the page may be gone already
                 if decision == "abort":
                     await route.abort("blockedbyclient")
@@ -1567,7 +1893,8 @@ class BrowserSession:
 
         def on_page(other: Any) -> asyncio.Task[None]:
             # One of the popups an answer waits for, from the moment its window is known.
-            task = asyncio.ensure_future(self._window_arrived(context, other))
+            arrived = self._window_arrived(context, other, returning=self._returning)
+            task = asyncio.ensure_future(arrived)
             self._popups.add(task)
             task.add_done_callback(self._popups.discard)
             task.add_done_callback(self._awaited.discard)
@@ -1575,6 +1902,18 @@ class BrowserSession:
 
         await context.route("**/*", on_route)
         context.on("page", on_page)
+        # With a listener, Playwright answers no dialog by itself, in the person's windows too.
+        context.on("dialog", lambda dialog: None)
+        context.on("close", lambda *_: self.on_closed() if self._lent else None)
+
+    def _stopped(self, tab: Tab, url: str) -> None:
+        """``tab`` was kept from going to ``url``. What a page does while it is being taken back
+        is the person's doing: the address is forgotten, and the tab with it.
+        """
+        if self._returning:
+            tab.strayed = True
+        else:
+            tab.blocked = url
 
     async def _guard_page(self, context: Any, page: Any) -> Tab:
         """Make ``page`` a tab: off-scope documents are never requested by it."""
@@ -1597,17 +1936,19 @@ class BrowserSession:
             may_hold_password=lambda: refs.may_hold_password(tab.pressing),
             tell=self._tell,
         )
-        tab = Tab(name, page, cdp, refs, dialogs)
+        tab = Tab(name, page, cdp, refs, dialogs, intercepting=[cdp])
 
         async def on_paused(event: Any) -> None:
             url = event["request"]["url"]
             main = event.get("frameId") == main_frame_id
             answer: dict[str, str] = {"requestId": event["requestId"]}
             method = "Fetch.continueRequest"
-            out_of_scope = route_decision(url, True, main, self.is_allowed) == "abort"
+            out_of_scope = not self._lent and (
+                route_decision(url, True, main, self.is_allowed) == "abort"
+            )
             if out_of_scope or self.is_forbidden(url):
-                if main:
-                    tab.blocked = url
+                if main and not self._lent:
+                    self._stopped(tab, url)
                 method, answer["errorReason"] = "Fetch.failRequest", "BlockedByClient"
             with contextlib.suppress(errors):
                 await cdp.send(method, answer)
@@ -1619,17 +1960,32 @@ class BrowserSession:
             """Intercept the file choosers of a frame that lives in a process of its own."""
             with contextlib.suppress(errors):  # same process as its parent, or gone
                 session = await context.new_cdp_session(frame)
-                if old := others.pop(frame, None):
-                    with contextlib.suppress(errors):
-                        await old.detach()
+                await forget_frame(frame)
                 others[frame] = session
+                tab.intercepting.append(session)
                 session.on("Page.fileChooserOpened", partial(on_chooser, session))
                 await session.send("Page.enable")
-                await session.send("Page.setInterceptFileChooserDialog", {"enabled": True})
+                if not self._lent:  # nothing awaited from here to the send
+                    await session.send("Page.setInterceptFileChooserDialog", {"enabled": True})
+
+        async def forget_frame(frame: Any) -> None:
+            if old := others.pop(frame, None):
+                if old in tab.intercepting:
+                    tab.intercepting.remove(old)
+                with contextlib.suppress(errors):
+                    await old.detach()
+
+        async def guard_frames() -> None:
+            for frame in list(others):
+                await forget_frame(frame)
+            children = [frame for frame in page.frames if frame is not page.main_frame]
+            await asyncio.gather(*map(guard_frame, children))
 
         def on_navigated(frame: Any) -> None:
             if frame is not page.main_frame:  # those of other processes are heard of only here
                 tab.refs.new_document()
+                if self._lent:  # guarded at the hand-back
+                    return
                 task = asyncio.ensure_future(guard_frame(frame))
                 guarding.add(task)
                 task.add_done_callback(guarding.discard)
@@ -1644,12 +2000,15 @@ class BrowserSession:
                 self._tell(f"tab {tab.id}: {_CHOOSER}")
 
         def on_window(event: Any) -> None:
+            if self._theirs or self._tabs.get(tab.id) is not tab:  # or a tab that is gone
+                return
             if event["userGesture"]:
                 tab.clicked.append(event["url"])
             else:  # Chrome opens nothing for it: this is all there is to tell
                 why = _UNCLICKED_POPUP if self._frame_allowed(event["url"]) else _AWAY_POPUP
                 self._popup_blocked(event["url"], why)
 
+        tab.guard_frames = guard_frames
         cdp.on("Page.windowOpen", on_window)
         # New documents only, unlike Playwright's word, and in order with the dialogs'.
         cdp.on("Page.frameNavigated", lambda event: tab.refs.new_document())
@@ -1673,6 +2032,7 @@ class BrowserSession:
         if popups:
             await asyncio.wait(popups, timeout=_STOP_S)
         browser, self._browser = self._browser, None
+        self._lent, self._frozen = False, None
         # Copies of what was uploaded, which the browser may read until it closes.
         self._selected = None
         for tab in self._tabs.values():
@@ -1687,6 +2047,7 @@ class BrowserSession:
         self._unsettled.clear()
         if browser is None:
             return
+        self._shown = False
         for close in (browser.context.close, browser.stop):
             with contextlib.suppress(browser.error, TimeoutError):
                 await asyncio.wait_for(close(), _STOP_S)

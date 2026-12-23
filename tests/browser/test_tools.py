@@ -279,6 +279,7 @@ def test_tool_definitions(registry: ToolRegistry) -> None:
         "santo_browser_dialog",
         "santo_browser_download_cancel",
         "santo_browser_upload",
+        "santo_browser_request_takeover",
         "santo_browser_downloads",
     }
     assert all(t.input_schema["additionalProperties"] is False for t in tools.values())
@@ -1060,3 +1061,82 @@ async def test_an_agent_that_is_gone_leaves_no_list_of_downloads(
     await manager.close_agent("alpha")
     await _open(registry, A)
     assert world.sessions[1].downloads is not kept  # type: ignore[attr-defined]
+
+
+async def test_the_setting_says_whether_the_browser_is_opened_hidden(
+    world: World, agents: AgentStore
+) -> None:
+    manager = BrowserManager(
+        agents=agents, gate=world.gate, channel="chrome", session_factory=world.factory
+    )
+    agents.set_browser_hidden("beta", True)
+    await manager.open("alpha", A)
+    await manager.open("beta", A)
+    assert [session.headless for session in world.sessions] == [False, True]
+    # Changing it closes the browser; the next one is opened the other way, hosts still approved.
+    agents.set_browser_hidden("alpha", True)
+    await manager.restart("alpha")
+    assert world.sessions[0].closed
+    assert world.sessions[0].headless is True
+
+
+async def test_the_person_has_it_only_once_the_screen_tools_are_done(
+    manager: BrowserManager,
+) -> None:
+    release = asyncio.Event()
+
+    async def screen(agent_id: str) -> str:
+        await release.wait()
+        return "busy"  # input of its own is still on its way
+
+    manager.screen_settled = screen
+    taking = asyncio.create_task(manager.take_over("alpha"))
+    await asyncio.sleep(0.1)
+    assert manager.control("alpha").holder == "taking" and not taking.done()
+    release.set()
+    with pytest.raises(BrowserError, match="screen"):
+        await taking
+    assert manager.control("alpha").holder == "agent"
+
+
+async def test_an_agent_cannot_insist_on_the_person(world: World, agents: AgentStore) -> None:
+    turn = [1]
+    manager = BrowserManager(
+        agents=agents,
+        gate=world.gate,
+        channel="chrome",
+        session_factory=world.factory,
+        turn=lambda agent_id: turn[0],
+    )
+
+    async def ask(refuse: bool) -> str:
+        asking = asyncio.create_task(manager.request_takeover("alpha", "please"))
+        await asyncio.sleep(0.01)
+        if not asking.done():
+            assert manager.requests() == [("alpha", "please")]
+            manager._answer("alpha", "handed back") if not refuse else None
+            if refuse:
+                assert manager.refuse_takeover("alpha")
+        return await asking
+
+    assert "refused" in await ask(refuse=True)
+    with pytest.raises(ToolError, match="refused"):
+        await ask(refuse=False)
+    assert manager.requests() == []  # nobody was asked again
+    turn[0] = 2  # a new turn asks afresh, but not for ever
+    for _ in range(3):
+        assert await ask(refuse=False) == "handed back"
+    with pytest.raises(ToolError, match="at most 3"):
+        await ask(refuse=False)
+
+
+async def test_the_setting_waits_its_turn_behind_a_takeover(manager: BrowserManager) -> None:
+    changed: list[str] = []
+    async with manager.control("alpha").switching:
+        switch = asyncio.create_task(
+            manager.while_the_agents("alpha", lambda: changed.append("stored"))
+        )
+        await asyncio.sleep(0.05)
+        assert not switch.done() and not changed
+    await switch
+    assert changed == ["stored"]

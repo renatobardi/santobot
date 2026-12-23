@@ -87,11 +87,12 @@ async def test_a_file_of_the_workspace_is_sent_after_asking(
     assert "report.txt:quarterly" in text, text
     (row,) = _sends(asked)  # although the site itself is already allowed
     real = str((work / "report.txt").resolve())
-    assert row.detail["files"] == [{"path": real, "bytes": 9, "host": "127.0.0.1"}]
+    assert row.detail["files"] == [{"path": real, "bytes": 9, "host": f"127.0.0.1:{web.port}"}]
+    assert row.title.endswith(f"para 127.0.0.1:{web.port}"), row.title
     assert standing == [None]  # no "approve for good"
     (event,) = _events(whole, "browser.upload")
     digest = hashlib.sha256(b"quarterly").hexdigest()
-    assert event.payload["host"] == "127.0.0.1"
+    assert event.payload["host"] == f"127.0.0.1:{web.port}"
     assert event.payload["files"] == [{"path": real, "bytes": 9, "sha256": digest}]
 
 
@@ -311,7 +312,10 @@ async def test_a_page_that_has_the_file_is_never_said_not_to(
     (attempt,) = _events(whole, "browser.upload_attempt")
     (outcome,) = _events(whole, "browser.upload")
     assert attempt.payload["files"][0]["sha256"] == hashlib.sha256(b"quarterly").hexdigest()
-    assert (attempt.payload["host"], outcome.payload["outcome"]) == ("127.0.0.1", "unknown")
+    assert (attempt.payload["host"], outcome.payload["outcome"]) == (
+        f"127.0.0.1:{web.port}",
+        "unknown",
+    )
     async with asyncio.timeout(40):  # the request may leave only once the page runs again
         while not any("/got?report.txt" in hit for hit in web.hits):  # noqa: ASYNC110
             await asyncio.sleep(0.1)

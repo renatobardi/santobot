@@ -21,6 +21,7 @@ from santobot.computer.backend import (
     Resolved,
     ScreenWindow,
     WindowInfo,
+    perform_drag,
     validate_key,
 )
 from santobot.computer.capture import WindowView, capture_png, png_size
@@ -1745,3 +1746,98 @@ async def test_elsewhere_the_backend_is_loaded_on_the_loop(rig: Rig) -> None:
     registry = controller_over(rig, factory, threaded=False)
     await registry.call("bot", "santo_screen_type", {"text": "oi"})
     assert threads == [threading.get_ident()]
+
+
+# --- while the person has the agent's browser, which may be on the screen -----------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        *INPUTS,
+        ("santo_screen_capture", {}),
+        ("santo_app_open", {"app": "com.apple.TextEdit"}),
+        ("santo_app_focus", {"app": "com.apple.TextEdit"}),
+    ],
+)
+async def test_an_approval_answered_during_a_takeover_does_nothing(
+    rig: Rig, name: str, arguments: dict[str, Any]
+) -> None:
+    taken: list[str] = []
+    rig.controller.held = lambda agent_id: bool(taken)
+    rig.gate.on_ask = lambda action: taken.append(action.target)  # while the person decides
+    with pytest.raises(ToolError, match="the person has the browser"):
+        await rig.call(name, arguments)
+    assert taken and rig.backend.events == [] and rig.captures == 0
+    assert not rig.shots.exists()
+
+
+async def test_no_window_is_listed_during_a_takeover(rig: Rig) -> None:
+    rig.controller.held = lambda agent_id: True
+    with pytest.raises(ToolError, match="the person has the browser"):
+        await rig.call("santo_window_list", {})
+
+
+async def test_a_takeover_waits_for_the_capture_under_way(rig: Rig) -> None:
+    release = threading.Event()
+    grab = rig.controller._capture
+
+    def slow(**options: Any) -> bytes:
+        release.wait(10)
+        return grab(**options)
+
+    rig.controller._capture = slow
+    call = asyncio.create_task(rig.call("santo_screen_capture", {}))
+    await asyncio.sleep(0.1)
+    settled = asyncio.create_task(rig.controller.settle("bot"))
+    other = asyncio.create_task(rig.controller.settle("another"))
+    await asyncio.sleep(0.2)
+    assert not settled.done() and other.done()
+    release.set()
+    assert await asyncio.wait_for(settled, 5) == "done"
+    await call
+
+
+async def test_a_takeover_does_not_wait_for_ever(rig: Rig) -> None:
+    release = threading.Event()
+    rig.controller.settle_s = 0.2
+    rig.controller._capture = lambda **options: release.wait(10) and fake_png(10, 10)
+    call = asyncio.create_task(rig.call("santo_screen_capture", {}))
+    await asyncio.sleep(0.1)
+    assert await rig.controller.settle("bot") == "left"
+    release.set()
+    with pytest.raises(ToolError):
+        await call
+    assert not rig.shots.exists() and rig.captures == 0  # what it grabs late is thrown away
+
+
+async def test_a_takeover_that_stops_a_drag_releases_the_button(rig: Rig) -> None:
+    """The drag of the real backends, which all go through ``perform_drag``."""
+    taken: list[bool] = []
+    events: list[str] = []
+    rig.controller.held = lambda agent_id: bool(taken)
+
+    def moved(point: tuple[int, int]) -> None:
+        events.append("move")
+        taken.append(True)  # the person takes the browser over halfway
+
+    def drag(
+        path: Sequence[tuple[int, int]],
+        duration: float,
+        check: Callable[[tuple[int, int]], None],
+    ) -> None:
+        perform_drag(
+            path,
+            0.0,
+            check=check,
+            press=lambda point: events.append("press"),
+            move=moved,
+            release=lambda point: events.append("release"),
+        )
+
+    rig.backend.drag = drag  # type: ignore[method-assign]
+    arguments = {"x": 10, "y": 10, "to_x": 100, "to_y": 100}
+    with pytest.raises(ToolError):
+        await rig.call("santo_screen_drag", arguments)
+    assert events[:2] == ["press", "move"] and events[-1] == "release"
+    assert events.count("move") <= 2  # the one under way, and the way back to where it began

@@ -1,0 +1,58 @@
+{% import "_macros.html" as ui %}
+{% set base = "/agents/" ~ agent.id ~ "/browser" %}
+<section id="navegador" class="card" aria-labelledby="titulo-navegador" {{ ui.refreshed("/agents/" ~ agent.id, TAKEOVER_EVENTS ~ " agent.browser_changed task.finished", agent.id) }}>
+  <div class="head">
+    <h2 id="titulo-navegador">Navegador</h2>
+    <span class="tag{% if browser.holder == "person" %} warn{% endif %}" role="status">{{ HOLDERS[browser.holder] }}</span>
+  </div>
+  {{ ui.problem(browser_error) }}
+  {% if browser.reason %}
+  {% if browser.holder == "agent" %}
+  <p class="notice warn">O agente pede que você assuma o navegador. Nas palavras dele:</p>
+  {% else %}
+  <p class="muted">O que o agente pediu, nas palavras dele:</p>
+  {% endif %}
+  <p class="text request">{{ browser.reason | reveal }}</p>
+  {% if browser.holder == "agent" %}
+  <p>{{ ui.where(browser.host) }}</p>
+  {% endif %}
+  <p class="hint">{{ CHECK_ADDRESS }}</p>
+  {% endif %}
+  {% if browser.holder == "person" %}
+  <p>Você está no controle: o agente espera, e nada do que você fizer é registrado nem devolvido a ele.</p>
+  <p class="hint">Antes de devolver, envie ou apague senhas e espere as páginas carregarem. O que você baixar vai para a sua pasta de downloads.</p>
+  {% if browser.unfinished %}
+  <p class="notice warn">Uma ação de tela do agente ainda não terminou: o que ela devolver será descartado e ela não envia mais nada.</p>
+  {% endif %}
+  {% if browser.reloaded %}
+  <p class="notice">O navegador estava escondido: foi reaberto com janela e as páginas abertas foram recarregadas.</p>
+  {% endif %}
+  {% if browser.reminded %}
+  <p class="notice warn">Faz tempo que o navegador está com você. Devolva quando terminar.</p>
+  {% endif %}
+  <form {{ ui.posts(base ~ "/return", "navegador") }}>
+    <input type="hidden" name="takeover" value="{{ browser.number }}">
+    <button class="primary">Devolver ao agente</button>
+  </form>
+  {% else %}
+  {% if browser.sealed %}
+  <p class="notice warn">Na devolução havia uma senha preenchida numa página: o agente espera até ela ser enviada ou limpa.</p>
+  {% endif %}
+  <div class="actions">
+    {% if agent.browser_hidden %}
+    <span class="hint">Escondido: para você assumir, ele reabre com janela: recarrega as páginas e cancela um download em andamento.</span>
+    {% endif %}
+    {% if browser.reason %}
+    <form {{ ui.posts(base ~ "/refuse", "navegador") }}><button>Recusar</button></form>
+    {% endif %}
+    <form {{ ui.posts(base ~ "/take", "navegador") }}><button class="primary">Assumir o navegador</button></form>
+  </div>
+  {% endif %}
+  <form class="inline" {{ ui.posts(base ~ "/visibility", "navegador") }}>
+    <label>Navegador visível ou escondido
+      <select name="hidden">{{ ui.options({"off": "Visível", "on": "Escondido"}, "on" if agent.browser_hidden else "off") }}</select>
+    </label>
+    <button>Salvar opção</button>
+  </form>
+  <p class="hint">Mudar fecha o navegador; o próximo abre do novo jeito, com o mesmo perfil e os logins guardados nele.</p>
+</section>

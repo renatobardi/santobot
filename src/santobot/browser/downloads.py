@@ -317,6 +317,9 @@ class Downloads:
         self._refusals = 0  # in that minute
         self._count_due: asyncio.TimerHandle | None = None
         self._tasks: set[asyncio.Task[None]] = set()
+        self._cdp: Any = None  # the session of the browser being watched
+        self._lent = False  # the person has the browser: what they download is theirs
+        self._returning = False  # it is being taken back: what starts now is cancelled
         # request id -> address and the request it was redirected from
         self._requests: OrderedDict[str, tuple[str, str]] = OrderedDict()
 
@@ -342,6 +345,8 @@ class Downloads:
     ) -> None:
         """Take the downloads of the browser behind ``cdp``, which denied them until now."""
         watched = _Watched(cdp, error, source, allowed, forbidden, tell)
+        self._cdp = cdp
+        self._lent = self._returning = False
         self._requests.clear()
         shutil.rmtree(self._partial, ignore_errors=True)
         ensure_private_dir(self._partial)
@@ -354,8 +359,28 @@ class Downloads:
         cdp.on("Browser.downloadProgress", self._progress)
         document = {"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}
         await cdp.send("Fetch.enable", {"patterns": [document]})
+        await self._take_downloads()
+
+    async def lend(self) -> None:
+        """Let the browser save as it always does, to the person's own folder, until
+        ``reclaim``: none of those is seen, limited, listed or recorded here.
+        """
+        self._lent = True
+        # Events stay on, for the ones of the agent that are still running.
+        behavior = {"behavior": "default", "eventsEnabled": True}
+        await self._cdp.send("Browser.setDownloadBehavior", behavior)
+
+    async def reclaim(self) -> None:
+        """Ours again, and until ``resume`` whatever starts is cancelled, without a word."""
+        await self._take_downloads()
+        self._returning = True  # after the answer: every event of theirs came before it
+
+    def resume(self) -> None:
+        self._lent = self._returning = False
+
+    async def _take_downloads(self) -> None:
         behavior = {"behavior": "allowAndName", "downloadPath": str(self._partial.resolve())}
-        await cdp.send("Browser.setDownloadBehavior", behavior | {"eventsEnabled": True})
+        await self._cdp.send("Browser.setDownloadBehavior", behavior | {"eventsEnabled": True})
 
     async def closed(self) -> None:
         """The browser is gone: give up on what was coming."""
@@ -377,7 +402,8 @@ class Downloads:
         method = "Fetch.continueRequest"
         if watched.forbidden(url):
             method, answer["errorReason"] = "Fetch.failRequest", "BlockedByClient"
-        self._requests[event["requestId"]] = (url, event.get("redirectedRequestId", ""))
+        if not self._lent:
+            self._requests[event["requestId"]] = (url, event.get("redirectedRequestId", ""))
         while len(self._requests) > _MAX_REQUESTS:
             self._requests.popitem(last=False)
         with contextlib.suppress(watched.error):
@@ -415,6 +441,12 @@ class Downloads:
 
     def _will_begin(self, watched: _Watched, event: Any) -> None:
         guid = str(event["guid"])
+        if self._lent:
+            if self._returning:  # a page on its way to being closed: nothing is kept of it
+                task = asyncio.ensure_future(self._cancel_unseen(watched, guid))
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+            return
         running = self._running[guid] = _Running()
         called = safe_name(str(event.get("suggestedFilename", "")))
         name = inert_name(called)
@@ -429,6 +461,10 @@ class Downloads:
         )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    async def _cancel_unseen(self, watched: _Watched, guid: str) -> None:
+        with contextlib.suppress(watched.error):
+            await watched.cdp.send("Browser.cancelDownload", {"guid": guid})
 
     def _progress(self, event: Any) -> None:
         running = self._running.get(event["guid"])
@@ -506,10 +542,9 @@ class Downloads:
         if self._confirm is None:
             return ""
         path = _free(_folder(self._workspace()), record.name)
-        host = urlsplit(url.removeprefix("blob:")).hostname or "data:"
         record.state = "waiting for the person"
         self._asking.clear()  # until what becomes of the file is known
-        question = self._question = asyncio.ensure_future(self._confirm(path, size, host))
+        question = self._question = asyncio.ensure_future(self._confirm(path, size, url))
         try:
             await asyncio.wait({question})
         finally:

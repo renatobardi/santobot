@@ -34,12 +34,15 @@ import math
 import os
 import re
 import sys
+import threading
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from santobot.audit import Audit
 from santobot.computer import elements
@@ -186,6 +189,21 @@ class _ForeignPointError(_Refused):
     """The window at a point is not the approved app's, or cannot be told."""
 
 
+class _PersonHasIt(_Refused):
+    """The person has the agent's browser: said as it is, whatever was asked."""
+
+
+_PERSON = "the person has the browser: the screen is not used meanwhile"
+# Whose tool call this task, and the threads it starts, are serving.
+_agent: ContextVar[str] = ContextVar("santobot_screen_agent", default="")
+_SETTLE_POLL_S = 0.05
+# How many takeovers had gone ahead without something of the agent's when this call began.
+_since: ContextVar[int] = ContextVar("santobot_screen_since", default=0)
+# What a takeover found: everything over; only looks under way, given up on; or input of the
+# agent's still on its way, which nothing can call back.
+Settled = Literal["done", "left", "busy"]
+
+
 def _identifier(text: str) -> str:
     if not APP_ID.fullmatch(text):
         raise ToolError("identificador de app inválido: não use caminho, URL nem argumentos")
@@ -203,6 +221,8 @@ def _generic(message: str) -> Iterator[None]:
     """One message for every refusal: it says nothing about what exists on the machine."""
     try:
         yield
+    except _PersonHasIt:
+        raise
     except ToolError as error:
         raise _Refused(message, getattr(error, "why", str(error))) from error
 
@@ -240,6 +260,8 @@ def _current(source: ElementSource, seen: _Seen) -> Element:
 
 
 class ComputerController:
+    settle_s = 30.0  # for what is under way to end before a takeover, as for browser actions
+
     def __init__(
         self,
         *,
@@ -250,11 +272,18 @@ class ComputerController:
         capture: Callable[..., bytes] = capture_png,
         forbidden: Callable[[], Sequence[Path]] = tuple,
         threaded_load: bool = sys.platform == "linux",
+        held: Callable[[str], bool] = lambda agent_id: False,
     ) -> None:
         """``forbidden`` lists the folders agents write in: nothing there is ever launched.
 
         ``threaded_load``: loading the backend opens the X display, which may hang.
+        ``held(agent_id)``: the person has that agent's browser, which may be on the screen.
         """
+        self.held = held
+        self._busy: Counter[str] = Counter()  # effects under way, by agent
+        self._inputs: Counter[str] = Counter()  # of those, the ones sending input right now
+        self._left: Counter[str] = Counter()  # takeovers that did not wait for all of them
+        self._giving_up = threading.Lock()  # input starts on threads: not while giving up
         self._threaded_load = threaded_load
         self._loading: asyncio.Future[InputBackend] | None = None
         self._forbidden = forbidden
@@ -282,6 +311,71 @@ class ComputerController:
         self._last_input: float | None = None
         self._sending = 0  # inputs still being posted
 
+    def generation(self, agent_id: str) -> int:
+        """What a call takes note of as it begins, to know whether it has been given up on."""
+        return self._left[agent_id]
+
+    async def settle(self, agent_id: str) -> Settled:
+        """Once nothing of the agent's is looking at the screen or using it, or after
+        ``settle_s``. Call with ``held`` already true. What is left behind then sends no input
+        when it wakes and its answer is thrown away; input already on its way is ``busy``.
+        """
+        loop = asyncio.get_running_loop()
+        end = loop.time() + self.settle_s
+        while self._busy[agent_id]:
+            if loop.time() >= end:
+                with self._giving_up:
+                    if self._inputs[agent_id]:
+                        return "busy"
+                    self._left[agent_id] += 1
+                return "left"
+            await asyncio.sleep(_SETTLE_POLL_S)
+        return "done"
+
+    def _refuse_if_abandoned(self) -> None:
+        if self._left[_agent.get()] != _since.get():
+            raise _PersonHasIt(_PERSON)
+
+    def _refuse_if_held(self) -> None:
+        if self.held(_agent.get()):
+            raise _PersonHasIt(_PERSON)
+        self._refuse_if_abandoned()
+
+    @contextlib.contextmanager
+    def _input(self, agent_id: str, since: int) -> Iterator[None]:
+        """Around input sent from a thread, which a takeover cannot call back."""
+        with self._giving_up:
+            if self._left[agent_id] != since:
+                raise _PersonHasIt(_PERSON)
+            self._inputs[agent_id] += 1
+        try:
+            yield
+        finally:
+            with self._giving_up:
+                self._inputs[agent_id] -= 1
+
+    def _begin(self) -> Callable[[], None]:
+        """Right before a look at the screen or an input, asked about however long ago: refused
+        if the person has the browser by now. Returns what says that it is over.
+        """
+        self._refuse_if_held()  # nothing awaited from here to the count
+        agent_id = _agent.get()
+        self._busy[agent_id] += 1
+
+        def end() -> None:
+            self._busy[agent_id] -= 1
+
+        return end
+
+    @contextlib.contextmanager
+    def _effect(self) -> Iterator[None]:
+        end = self._begin()
+        try:
+            yield
+            self._refuse_if_abandoned()  # what was seen for a call given up on goes nowhere
+        finally:
+            end()
+
     def forget_agent(self, agent_id: str) -> None:
         """Ask again from now on; call when an agent is removed or its permissions change."""
         self._approved.pop(agent_id, None)
@@ -298,19 +392,20 @@ class ComputerController:
         backend = await self._load()
         app = await self._authorize(agent_id, backend, "santo_screen_capture", {})
         try:
-            before = await self._ask_backend(backend, backend.screen_windows)
-            size = await self._ask_backend(backend, backend.screen_size)
-            view = WindowView(
-                _layers(before, app),
-                screen_width=size[0],
-                grab_size=size if backend.exact_capture else None,
-            )
-            self._record(agent_id, {"tool": "santo_screen_capture", "app": app.target})
-            png = await asyncio.to_thread(functools.partial(self._capture, view=view))
-            # A window that came up meanwhile may be in the picture.
-            after = await self._ask_backend(backend, backend.screen_windows)
-            if after != before or await self._ask_backend(backend, backend.screen_size) != size:
-                raise ToolError("a tela mudou durante a captura; tente de novo")
+            with self._effect():
+                before = await self._ask_backend(backend, backend.screen_windows)
+                size = await self._ask_backend(backend, backend.screen_size)
+                view = WindowView(
+                    _layers(before, app),
+                    screen_width=size[0],
+                    grab_size=size if backend.exact_capture else None,
+                )
+                self._record(agent_id, {"tool": "santo_screen_capture", "app": app.target})
+                png = await asyncio.to_thread(functools.partial(self._capture, view=view))
+                # A window that came up meanwhile may be in the picture.
+                after = await self._ask_backend(backend, backend.screen_windows)
+                if after != before or await self._ask_backend(backend, backend.screen_size) != size:
+                    raise ToolError("a tela mudou durante a captura; tente de novo")
         except ComputerUnavailable as error:
             raise ToolError(str(error)) from error
         width, height = png_size(png)
@@ -347,8 +442,9 @@ class ComputerController:
             found = {r: _Seen(n.handle, *_identity(n.element)) for r, n in refs.items()}
             return text, found
 
-        text, refs = await self._read_tree(agent_id, app, read)
-        await self._require_front(backend, app)
+        with self._effect():
+            text, refs = await self._read_tree(agent_id, app, read)
+            await self._require_front(backend, app)
         self._trees[agent_id] = _Tree(app, refs)
         return text
 
@@ -410,7 +506,10 @@ class ComputerController:
     async def _in_focus_thread(self, call: Callable[[], _T]) -> _T:
         """What typing and clicking by reference ask of the application."""
         loop = asyncio.get_running_loop()
-        return await self._answer(loop.run_in_executor(self._focus_threads, call))
+        end = self._begin()  # counted until the thread is done: it may move the focus
+        job = self._focus_threads.submit(call)
+        job.add_done_callback(lambda _: loop.call_soon_threadsafe(end))
+        return await self._answer(asyncio.wrap_future(job))
 
     async def _answer(self, job: asyncio.Future[_T]) -> _T:
         """Accessibility calls wait for the application, which may be hung."""
@@ -547,6 +646,7 @@ class ComputerController:
         return f"Dragged from ({x}, {y}) to ({to_x}, {to_y})."
 
     async def _verify(self, backend: InputBackend, app: AppInfo, point: tuple[int, int]) -> None:
+        self._refuse_if_held()  # a drag stops where it is
         await self._require_front(backend, app)
         await self._require_owner(backend, app, point, strict=True)
 
@@ -678,7 +778,8 @@ class ComputerController:
         """Windows of approved applications only; nobody is asked about the others."""
         backend = await self._load()
         try:
-            windows = await self._ask_backend(backend, backend.list_windows)
+            with self._effect():
+                windows = await self._ask_backend(backend, backend.list_windows)
         except ComputerUnavailable as error:
             raise ToolError(str(error)) from error
         approved = self._approved.get(agent_id, set())
@@ -775,9 +876,12 @@ class ComputerController:
         if seen.secure:
             raise _Refused(_SECURE)
 
+        since = _since.get()  # read here: the thread has no context of the call
+
         def focus() -> None:
             _current(source, seen)
-            source.focus(seen.handle)
+            with self._input(agent_id, since):  # not once the person has been let in
+                source.focus(seen.handle)
 
         self._last_input = time.monotonic()  # it moves the focus: input too
         await self._in_focus_thread(focus)
@@ -1032,9 +1136,16 @@ class ComputerController:
         self._audit.record("computer.action", agent_id=agent_id, payload=payload)
 
     async def _post(self, post: Callable[[], None]) -> None:
+        end = self._begin()
+        agent_id = _agent.get()
+        self._inputs[agent_id] += 1  # nothing awaited since ``_begin``
+
         def sent(_: asyncio.Future[None]) -> None:
             self._sending -= 1
             self._last_input = time.monotonic()
+            with self._giving_up:
+                self._inputs[agent_id] -= 1
+            end()
 
         self._sending += 1
         self._last_input = time.monotonic()
@@ -1068,6 +1179,8 @@ def _audited(controller: ComputerController, tool: str, handler: _Handler) -> _H
     """Every refused attempt leaves a trace, whoever refused it."""
 
     async def call(agent_id: str, arguments: JsonDict) -> str | ToolResult:
+        _agent.set(agent_id)  # each call has a task of its own, or is awaited to its end
+        _since.set(controller.generation(agent_id))
         try:
             return await handler(agent_id, arguments)
         except ToolError as error:

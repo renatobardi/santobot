@@ -1,5 +1,31 @@
 {% import "_macros.html" as ui %}
-<div id="aprovacoes" class="stack" {{ ui.refreshed("/approvals", "approval.requested approval.approved approval.rejected approval.expired") }}>
+<div id="aprovacoes" class="stack" {{ ui.refreshed("/approvals", "approval.requested approval.approved approval.rejected approval.expired " ~ TAKEOVER_EVENTS) }}>
+  {% if takeovers %}
+  {# Apart from the requests to approve: none of these is ever answered in a batch. #}
+  <section class="card" aria-labelledby="titulo-assumir">
+    <h2 id="titulo-assumir">Navegador</h2>
+    <ul class="rows">
+    {% for agent_id, reason, host in takeovers %}
+      {% set base = "/agents/" ~ agent_id ~ "/browser" %}
+      <li>
+        <span class="row-main"><a href="/agents/{{ agent_id }}">{{ names.get(agent_id, agent_id) }}</a> pede que você assuma o navegador:
+          <span class="text request">{{ reason | reveal }}</span></span>
+        <span class="row-foot">{{ ui.where(host) }}. <span class="muted">{{ CHECK_ADDRESS }}</span></span>
+        <span class="row-side actions">
+          <form {{ ui.posts(base ~ "/refuse", "aprovacoes") }}>
+            <input type="hidden" name="page" value="approvals">
+            <button aria-label="Recusar o pedido de {{ names.get(agent_id, agent_id) }}">Recusar</button>
+          </form>
+          <form {{ ui.posts(base ~ "/take", "aprovacoes") }}>
+            <input type="hidden" name="page" value="approvals">
+            <button class="primary" aria-label="Assumir o navegador de {{ names.get(agent_id, agent_id) }}">Assumir o navegador</button>
+          </form>
+        </span>
+      </li>
+    {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
   <section class="card" aria-labelledby="titulo-pendentes">
     <h2 id="titulo-pendentes">Pendentes</h2>
     {{ ui.problem(error) }}
@@ -65,8 +91,10 @@
     {% for approval, shown in pending if standing[approval.id] %}
     <form id="sempre-{{ approval.id }}" {{ ui.posts("/approvals/%d/always" % approval.id, "aprovacoes") }}></form>
     {% endfor %}
-    {% else %}
+    {% elif not takeovers %}
     <p class="empty">Nada esperando por você.</p>
+    {% else %}
+    <p class="empty">Nenhuma aprovação pendente.</p>
     {% endif %}
   </section>
 

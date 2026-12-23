@@ -130,7 +130,7 @@ página aprovada e de endereço (redirecionamentos incluídos) em site aprovado;
 de página aprovada. Um por vez, 100 MB por arquivo e 500 MB na pasta; cada um é auditado com
 endereço, tamanho e SHA-256 (`santo_browser_downloads` lista os últimos). O que ficar 60 s sem avançar é cancelado, e o agente
 cancela o seu com `santo_browser_download_cancel`. Vale também para o que
-você baixar na janela do agente. No macOS e no Windows o arquivo é marcado como vindo da internet;
+você baixar na janela do agente sem assumir o navegador. No macOS e no Windows o arquivo é marcado como vindo da internet;
 no Linux, não.
 
 **Uploads.** `santo_browser_upload` dá até 5 arquivos (20 MB cada, sem pastas) a um campo de arquivo
@@ -139,13 +139,42 @@ nunca dados do SantoBot. Enviar é saída de dados: pede sua aprovação em todo
 (perigoso)", mesmo com o site liberado, sem "Aprovar sempre"; o pedido mostra caminho, tamanho e
 site. Se o arquivo ou a página mudar enquanto você decide, nada é enviado. Depois de entregue, os
 scripts da página podem lê-lo e mandá-lo para onde quiserem, não só para aquele site. O seletor de
-arquivos nativo nunca abre na janela do agente: o que nenhuma ação dele pediu é cancelado. Vale
-também para quadros de outro site, a partir do momento em que carregam.
+arquivos nativo não abre na janela enquanto ela é do agente (o que nenhuma ação dele pediu é
+cancelado); vale também para quadros de outro site, a partir do momento em que carregam. Quando
+você assume o navegador, abre como em qualquer outro. As interfaces retiradas abaixo continuam
+fora também para você.
 
 Pedidos de localização, câmera, microfone, notificações, área de transferência e afins são sempre
 recusados. WebUSB, WebHID, Web Serial, Web Bluetooth e os seletores de arquivo/pasta do File System
 Access são retirados das páginas, e o acesso a armazenamento de terceiros é negado. No Chrome com
 janela, a flag usada para isso pode exibir um aviso de "flag não suportada".
+
+**Assumir o navegador.** A janela do agente é visível, a menos que você a esconda na página dele
+(mudar fecha o navegador; o perfil, com os logins que ele guarda, é o mesmo). Para um login, um
+segundo fator ou um CAPTCHA, use **Assumir o navegador** e depois **Devolver ao agente**; o agente
+também pode pedir (`santo_browser_request_takeover`, com o motivo nas palavras dele; aparece em
+Aprovações e nunca é aceito em lote). Um navegador escondido reabre com janela e recarrega as
+páginas (um download do agente em andamento, ou esperando a sua resposta, se perde aí; nos outros
+casos ele segue como do agente). Enquanto está com você:
+
+- as ferramentas de navegador daquele agente esperam, até 10 minutos (um lote pausa no próximo
+  passo), e as de tela são recusadas. Uma ação de tela presa num app que não responde é deixada
+  para trás depois de 30 s (o painel avisa), salvo se ainda estiver enviando teclas ou mouse. Outro
+  agente com controle de tela ainda poderia ver a janela;
+- você vai a qualquer site, menos o painel do SantoBot; pop-ups, diálogos e escolha de arquivos
+  funcionam como em qualquer navegador, e o que você baixar vai para a sua pasta de downloads;
+- nada do que você faz é registrado nem devolvido: a auditoria guarda só pedido, quem está com o
+  navegador e por quanto tempo.
+
+Na devolução, aba em site não aprovado é esvaziada (pop-up fora do escopo é fechado), os demais
+viram abas do agente, o histórico das abas é apagado, o que ainda carregava é interrompido e os
+sites que você visitou não ficam aprovados. O que ficou visível numa página de site aprovado, o
+agente pode ler depois: não deixe ali um código de segundo fator digitado. O mesmo vale para uma
+senha deixada visível ("mostrar senha") numa página que o agente ainda não tinha olhado: ela já é
+um campo de texto comum quando ele a vê. Envie ou apague antes de devolver. Os cookies de sessão se
+perdem quando o navegador fecha (mudar a opção, ou reabrir um escondido com janela). Pausar ou
+excluir o agente encerra o controle; o SantoBot só lembra você depois de 30 minutos, nunca devolve
+sozinho.
 
 **Senhas no navegador.** O agente nunca digita em campo de senha. Enquanto um campo de senha de um
 site aprovado está preenchido, a página fica lacrada: nenhuma ferramenta do navegador devolve nada

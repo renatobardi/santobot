@@ -102,6 +102,8 @@ PT-BR é só apresentação; identificadores, rotas e tipos de evento ficam em i
 | Memória | O que o agente guarda entre conversas. |
 | Captura | A tela inteira, na memória por no máximo 2 minutos enquanto você marca a área. |
 | Recorte | A área marcada de uma captura: a única parte que é guardada e enviada. |
+| Assumir o navegador | Você passa a usar o navegador do agente; ele espera. |
+| Devolver ao agente | O agente volta a ter o navegador. |
 | Aprovação | Sua decisão sobre uma ação que o agente quer fazer. |
 | Aviso | Notificação do navegador de que um agente precisa de você. Traz só o nome do agente e o tipo. |
 | Pasta de trabalho | Pasta em que o agente trabalha. |

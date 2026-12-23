@@ -31,6 +31,7 @@ class Web:
     # path -> how many more pieces of 64 KiB follow its body, one every so many seconds
     dripped: dict[str, tuple[int, float]] = field(default_factory=dict)
     released: threading.Event = field(default_factory=threading.Event)
+    slow: set[str] = field(default_factory=set)  # paths not answered until ``released``
 
     def ok(self, path: str = "/") -> str:
         return f"http://127.0.0.1:{self.port}{path}"
@@ -51,6 +52,8 @@ def serve() -> Iterator[Web]:
 
         def do_GET(self) -> None:
             web.hits.append(f"{self.headers['Host']}{self.path}")
+            if self.path in web.slow:
+                web.released.wait(60)
             page = web.pages.get(self.path, "")
             if isinstance(page, str):
                 page = (200, {"Content-Type": "text/html"}, web.filled(page).encode())

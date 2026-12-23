@@ -197,3 +197,10 @@ def test_agent_dir(store: AgentStore, home: Path) -> None:
 def test_agent_dir_rejects_non_slugs(store: AgentStore, bad: str) -> None:
     with pytest.raises(ValueError):
         store.agent_dir(bad)
+
+
+def test_the_browser_is_visible_until_the_person_hides_it(db: Database, tmp_path: Path) -> None:
+    agents = AgentStore(db, tmp_path / "home")
+    assert agents.create("Ana").browser_hidden is False
+    agents.set_browser_hidden("ana", True)
+    assert agents.get("ana").browser_hidden is True
