@@ -88,8 +88,6 @@ def run_turn(request_id: int, steps: list[dict[str, Any]]) -> None:
             update(step["update"], step.get("session"))
         elif "mcp_call" in step:
             content = call_mcp_tool(step["mcp_call"])
-            if not step.get("echo", True):
-                continue
             # Echoed back the two ways an agent may report it: as blocks, and spelled out as text.
             blocks = [*content, {"type": "text", "text": json.dumps(content)}]
             update(

@@ -36,7 +36,7 @@ async def test_over_the_real_bridge_the_agent_gets_the_picture_and_no_record_kee
         return ToolResult(f"saved to {path}", (Image(PNG, path),))
 
     call = {"name": "santo_picture", "arguments": {}}
-    step = {"mcp_call": call, "echo": False}
+    step = {"mcp_call": call}
     scenario.write_text(json.dumps({"record": str(record), "turns": [[step]]}))
 
     def factory(handlers: ClientHandlers, **options: Any) -> AcpProvider:
@@ -79,6 +79,8 @@ async def test_over_the_real_bridge_the_agent_gets_the_picture_and_no_record_kee
         "height": 720,
     }
     assert returned["payload"]["images"] == [summary]
+    (finished,) = [e for e in published if e["kind"] == "tool.result"]
+    assert "[imagem PNG]" in finished["payload"]["output"]  # what the agent spelled out as text
     kept = b"".join(file.read_bytes() for file in home.rglob("*") if file.is_file())
     kept += json.dumps(published).encode() + history.encode() + audit_page.encode()
     kept += caplog.text.encode()
