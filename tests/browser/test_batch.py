@@ -615,3 +615,40 @@ async def test_a_retry_of_the_task_does_not_carry_the_old_batch_on(
     await app.core.supervisor.wait_idle(app.agent)
     assert str(result).startswith("Stopped before step 3: the request was cancelled or is over.")
     assert "key Enter" not in app.world.log
+
+
+TOKEN = "ghp_" + "a1B2c3D4" * 5
+
+
+def straddling(limit: int) -> str:
+    """A token that a cut at ``limit`` characters would leave the start of."""
+    return f"{'x' * (limit - 12)} {TOKEN}"
+
+
+@pytest.mark.parametrize(
+    "where",
+    ["a failure", "a title", "a note", "a reading"],
+)
+async def test_a_secret_is_redacted_before_anything_is_cut(
+    app: App, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    async def reload(self: FakeSession) -> PageSnapshot:
+        if where == "a failure":
+            raise BrowserError(straddling(2000 - len("browser error: ")))
+        title = straddling(200 - len("Title: ")) if where == "a title" else "Title"
+        notes = (straddling(600 - 2),) if where == "a note" else ()
+        return PageSnapshot(self.url, title, "body", notes=notes)
+
+    async def read(self: FakeSession, selector: str | None = None) -> PageSnapshot:
+        # The room of the last reading ends inside the token, wherever that room is.
+        return PageSnapshot(self.url, "Title", f"{TOKEN} " * 1500)
+
+    monkeypatch.setattr(FakeSession, "reload", reload)
+    monkeypatch.setattr(FakeSession, "snapshot", read)
+    steps = [OPEN, step("reload")]
+    if where == "a reading":
+        steps = [OPEN, *[step("read")] * 3]
+    result, _ = await (await app.start(*steps))
+    assert "ghp_" not in str(result).replace(TOKEN, "")  # whole, as a call alone would give it
+    for event in app.core.audit.list(agent_id=app.agent, kind="tool.returned"):
+        assert "ghp_" not in event.payload["text"]

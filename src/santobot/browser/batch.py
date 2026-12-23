@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from santobot.approvals import waited
 from santobot.browser.driver import held_site, site_of
 from santobot.browser.refs import WAITS
+from santobot.redact import redact
 from santobot.tools import Image, JsonDict, Tool, ToolError, ToolRegistry, ToolResult
 
 if TYPE_CHECKING:  # it registers this tool: no import back
@@ -183,7 +184,7 @@ async def _run(
         images += result.images if isinstance(result, ToolResult) else ()
         heading = f"step {number} {tool}: {'failed' if failed else 'ok'}"
         if failed:
-            done.append(_Done(heading, text[:_MAX_REASON]))
+            done.append(_Done(heading, _cut(text, _MAX_REASON)))
             if seen.led_away:
                 done[-1].body = f"{done[-1].body}\n{seen.led_away}"
             sealed = WAITS in text
@@ -208,7 +209,7 @@ async def _run(
         result, failed = await registry.invoke(agent_id, _SNAPSHOT, {}, batch=last)
         text = result.text if isinstance(result, ToolResult) else result
         if failed:
-            closing = f"no snapshot of the selected tab: {text[:_MAX_REASON]}"
+            closing = f"no snapshot of the selected tab: {_cut(text, _MAX_REASON)}"
         else:
             closing = f"snapshot of the selected tab:\n{_indented(text)}"
 
@@ -232,13 +233,19 @@ def _stopped_before(number: int, total: int, why: str) -> str:
     return f"Stopped before step {number}: {why}. {total - number + 1} step(s) not run."
 
 
+def _cut(text: str, limit: int) -> str:
+    """``text`` up to ``limit``, redacted first: half a secret is no longer recognised."""
+    return text if len(text) <= limit else redact(text)[:limit]
+
+
 def _brief(text: str, news: str) -> str:
     """Where the page is, or that it wrote: what comes before the content, and the news."""
     head = text.removesuffix(news).replace(WAITS, "").partition("\n\n")[0]
-    head = "\n".join(line[:_MAX_LINE] for line in head.split("\n"))[:_MAX_BRIEF].rstrip("\n")
+    head = "\n".join(_cut(line, _MAX_LINE) for line in head.split("\n"))
+    head = _cut(head, _MAX_BRIEF).rstrip("\n")
     if WAITS in text:
         head = f"{head}\n{WAITS}".lstrip("\n")
-    return head + news[:_MAX_BRIEF]
+    return head + _cut(news, _MAX_BRIEF)
 
 
 def _indented(text: str) -> str:
@@ -257,7 +264,7 @@ def _assembled(summary: str, done: list[_Done], closing: str) -> str:
             whole = _indented(entry.full)
             spare = max(room + len(body), 0)
             if len(whole) > spare:
-                whole = f"{whole[: max(spare - len(_CUT) - 1, 0)]}\n{_CUT}"
+                whole = f"{_cut(whole, max(spare - len(_CUT) - 1, 0))}\n{_CUT}"
             room -= len(whole) - len(body)
             body = whole
         lines += [entry.heading, body]
