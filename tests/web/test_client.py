@@ -236,6 +236,23 @@ async def test_routines(site: Site, ana: None, santobot: Run) -> None:
     assert len(site.core.queue.list("ana")) == 1
 
 
+async def test_a_routine_that_fails_to_fire_is_not_a_success(
+    site: Site, ana: None, santobot: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(*args: object, **options: object) -> None:
+        raise OSError("disco cheio")
+
+    site.core.routines.create(
+        "ana", name="r", prompt="p", schedule_kind="interval", schedule_expr="1h"
+    )
+    monkeypatch.setattr(site.core.queue, "enqueue", full)
+    for flags in ((), ("--json",)):
+        code, out, err = await santobot("routine", "run", "1", *flags)
+        assert (code, out) == (1, "")
+        assert err == "A rotina falhou ao disparar: disco cheio\n"
+    assert site.core.queue.list("ana") == []
+
+
 async def test_approvals(site: Site, ana: None, santobot: Run) -> None:
     assert await santobot("approvals") == (0, "Nenhuma aprovação pendente.\n", "")
     asking = asyncio.create_task(

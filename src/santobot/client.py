@@ -67,8 +67,8 @@ class _Api:
                 response = connection.getresponse()
                 text = response.read().decode("utf-8", "replace")
                 if response.status >= 400:
-                    # 409 is "not now": the request itself is fine.
-                    raise _Failed(text, 1 if response.status == 409 else 2)
+                    # 409 is "not now" and 500 is a failure: the request itself was fine.
+                    raise _Failed(text, 1 if response.status in (409, 500) else 2)
                 answer: Data = json.loads(text)
             except (OSError, http.client.HTTPException, ValueError) as exc:
                 raise _Failed(f"O SantoBot parou de responder. {_START}") from exc

@@ -74,7 +74,8 @@ santobot routine run 3
 Com `--wait`, o progresso vai para a saída de erro (inclusive quando o pedido espera uma aprovação) e
 Ctrl+C para de esperar sem cancelar o pedido. Código de saída: `0` deu certo (no `status`, também
 enquanto o pedido está em andamento); `1` o pedido falhou ou foi cancelado (`run --wait` e
-`status`), ou o SantoBot não pôde atender agora (rotina em execução, entrada sintética recente);
+`status`), a rotina falhou ao disparar, ou o SantoBot não pôde atender agora (rotina em execução,
+entrada sintética recente);
 `2` uso errado ou SantoBot parado; `130` Ctrl+C.
 
 Antes de mandar a credencial, o comando exige que o servidor prove que a conhece

@@ -97,8 +97,10 @@ async def run_routine(request: Request, routine_id: str) -> Response:
         raise HTTPException(
             409, "A rotina não foi disparada: está desativada, em execução ou o agente pausado."
         )
-    # The run it has just opened; a one-off (print) run has no task.
-    return _json(core, {"fired": True, "task_id": core.routines.runs(number, 1)[0].task_id}, 202)
+    run = core.routines.runs(number, 1)[0]  # the one it has just recorded
+    if run.status == "failed":  # recorded, not raised: the clock and events have nobody to tell
+        raise HTTPException(500, f"A rotina falhou ao disparar: {run.output}")
+    return _json(core, {"fired": True, "task_id": run.task_id}, 202)  # a one-off run has no task
 
 
 @router.get("/approvals")
