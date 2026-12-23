@@ -438,8 +438,8 @@ class References:
                 interactive = role in _INTERACTIVE or _properties(node).get("focusable") is True
                 value = _value(node, "value")
                 if role == "StaticText":
-                    seen = " ".join(name.split()) in said
-                    line = "" if seen else f"- text {_quote(name)}"
+                    repeated = " ".join(name.split()) in said
+                    line = "" if repeated else f"- text {_quote(name)}"
                 elif role not in _HIDDEN and (interactive or name or role not in _PLAIN):
                     line = f"- {role}" + (f" {_quote(name)}" if name else "")
                     if interactive and backend:

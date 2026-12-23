@@ -12,12 +12,13 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from santobot.agents import AgentStore
-from santobot.browser import driver
+from santobot.browser import driver, refs
 from santobot.browser.channels import detect_channel
 from santobot.browser.driver import (
     BrowserError,
@@ -273,6 +274,7 @@ def site() -> Iterator[Site]:
             pages["/large/text"] = "<b>x</b>" * 30_000  # 30,000 elements, twice as many nodes
             pages["/large/half"] = "<b>x</b>" * 15_000
             pages["/large/halves"] = "<iframe src=/large/half></iframe>" * 2
+            pages["/paragraphs"] = "<p>words</p>" * 1000
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
@@ -2129,3 +2131,27 @@ async def test_the_size_of_a_page_is_counted_in_full_before_its_nodes_are_fetche
     with pytest.raises(BrowserError, match="page too large"):
         await session.goto(site.ok(path))
     assert not fetched
+
+
+# --- the long loops really do let the program breathe ------------------------------------------
+
+
+async def test_the_snapshot_of_a_long_page_yields_along_the_way(
+    site: Site, session: BrowserSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await session.goto(site.ok("/paragraphs"))
+    yields: list[float] = []
+    snapshot = session._refs.snapshot
+
+    async def counting(delay: float) -> None:
+        yields.append(delay)
+        await asyncio.sleep(delay)
+
+    async def watched(*args: Any) -> str:
+        with monkeypatch.context() as patch:
+            patch.setattr(refs, "asyncio", SimpleNamespace(sleep=counting, gather=asyncio.gather))
+            return await snapshot(*args)
+
+    session._refs.snapshot = watched  # type: ignore[method-assign]
+    lines = (await session.accessibility_tree()).text.splitlines()
+    assert len(lines) > 400 and len(yields) >= len(lines) // 200
