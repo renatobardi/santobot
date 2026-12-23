@@ -512,3 +512,14 @@ async def test_typing_is_refused_if_the_app_hangs_on_the_focus(
         await screen.call("santo_screen_type", {"text": "oi"})
     screen.ui.hang.set()
     assert screen.backend.events == []
+
+
+async def test_a_window_that_cannot_be_read_is_not_called_a_stale_reference(
+    screen: Screen,
+) -> None:
+    def broken(target: object) -> object:
+        raise ElementGone("window")
+
+    screen.ui.root = broken  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match="não foi possível ler os elementos"):
+        await screen.tree()

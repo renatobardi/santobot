@@ -14,6 +14,10 @@ Opening and focusing ask about the application named, never a path, URL or argum
 an action of its own, ``Open(<app>)``: it is asked on every call that no such rule allows, and
 neither it nor ``App(<app>)`` allows the other. Denying ``App(<app>)`` also denies opening it.
 
+Where the system has an accessibility tree, it can be read for the application in front, and its
+elements clicked and typed into by reference. A reference never stands for anything but the element
+it was given for. Nothing is ever typed into what the system marks as a password field.
+
 Approval of an app is not approval of what is on its screen: the SantoBot approvals panel must
 never be approvable by such a click, since an agent allowed to use a browser app could otherwise
 click its own requests through. The web layer refuses changes for a while after ``last_input_at``.
@@ -78,6 +82,7 @@ _LOOKUP_TIMEOUT_S = 3.0
 _TREE_THREADS = 4
 _FOCUS_TRIES, _FOCUS_WAIT_S = 5, 0.05  # focusing may take a moment to show
 _STALE = "referência velha ou desconhecida: leia de novo com santo_screen_elements"
+_UNREADABLE = "não foi possível ler os elementos da tela: tente de novo"
 _NOT_FOCUSED = "o foco não está no elemento pedido"
 _SECURE = "é um campo seguro (senha): quem digita nele é a pessoa"
 _SETTLE_S = 0.1  # after a tab or a newline, for the focus to show where it went
@@ -379,8 +384,8 @@ class ComputerController:
             return await asyncio.wait_for(job, elements.CALL_TIMEOUT_S)
         except TimeoutError as error:
             raise ToolError("o app não respondeu a tempo") from error
-        except ElementGone as error:
-            raise ToolError(_STALE) from error
+        except ElementGone as error:  # of a reference, ``_current`` has already said so
+            raise ToolError(_UNREADABLE) from error
         except ComputerUnavailable as error:
             raise ToolError(str(error)) from error
 
