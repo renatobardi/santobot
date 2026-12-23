@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any, cast
 
@@ -393,22 +394,44 @@ class WindowsNative:
         except (comtypes.COMError, ValueError, OSError) as error:
             raise ElementGone(str(error)) from error
 
+    def _automation(self, uia: Any) -> Any:
+        """An ``IUIAutomation2`` of this thread's: only that one lets calls be timed out."""
+        automation = getattr(self._com, "automation", None)
+        if automation is None:
+            import comtypes
+
+            module = uia.UIA_dll
+            automation = comtypes.CoCreateInstance(
+                module.CUIAutomation8._reg_clsid_,
+                interface=module.IUIAutomation2,
+                clsctx=comtypes.CLSCTX_INPROC_SERVER,
+            )
+            automation.ConnectionTimeout = UIA_TIMEOUT_MS
+            automation.TransactionTimeout = UIA_TIMEOUT_MS
+            self._com.automation = automation
+        return automation
+
     def uia_from_window(self, window: int) -> Any:
         with self._uia() as uia:
-            return uia.iuia.ElementFromHandle(window)
+            return self._automation(uia).ElementFromHandle(window)
 
     def uia_focused(self) -> Any:
         with self._uia() as uia:
-            return uia.iuia.GetFocusedElement() or None  # a null pointer is falsy
+            return self._automation(uia).GetFocusedElement() or None  # a null pointer is falsy
 
-    def uia_children(self, element: Any, limit: int) -> list[Any]:
+    def uia_children(self, element: Any, limit: int, deadline: float) -> list[Any]:
         with self._uia() as uia:
-            walker = uia.iuia.ControlViewWalker
+            walker = self._automation(uia).ControlViewWalker
             found: list[Any] = []
-            child = walker.GetFirstChildElement(element)
-            while child and len(found) < limit:
+            child = None
+            while len(found) < limit and time.monotonic() < deadline:
+                if child is None:
+                    child = walker.GetFirstChildElement(element)
+                else:
+                    child = walker.GetNextSiblingElement(child)
+                if not child:  # a null pointer is falsy
+                    break
                 found.append(child)
-                child = walker.GetNextSiblingElement(child)
             return found
 
     def uia_get(self, element: Any, name: str) -> Any:
@@ -435,7 +458,7 @@ class WindowsNative:
 
     def uia_same(self, one: Any, other: Any) -> bool:
         with self._uia() as uia:
-            return bool(uia.iuia.CompareElements(one, other))
+            return bool(self._automation(uia).CompareElements(one, other))
 
     def click(self, button: str, coords: tuple[int, int]) -> None:
         self._mouse.click(button=button, coords=coords)
@@ -655,6 +678,7 @@ def _require_exe_name(identifier: str) -> None:
         raise ValueError("no Windows, use o nome do executável, com .exe (ex.: notepad.exe)")
 
 
+UIA_TIMEOUT_MS = 1000  # how long UI Automation waits for the application
 _PRESSABLE = frozenset(
     [
         "Button",
@@ -713,8 +737,8 @@ class WindowsElements:
             owner=get("ProcessId"),
         )
 
-    def children(self, handle: object, limit: int) -> Sequence[object]:
-        found: list[object] = self._native.uia_children(handle, limit)
+    def children(self, handle: object, limit: int, deadline: float) -> Sequence[object]:
+        found: list[object] = self._native.uia_children(handle, limit, deadline)
         return found
 
     def focused(self, root: object) -> object | None:

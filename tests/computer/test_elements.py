@@ -15,11 +15,11 @@ from typing import Any
 
 import pytest
 
-from santobot.computer import elements
-from santobot.computer.backend import ComputerUnavailable, Element, ElementGone
+from santobot.computer import elements, tools
+from santobot.computer.backend import AppInfo, ComputerUnavailable, Element, ElementGone
 from santobot.tools import ToolError
 
-from .test_tools import NOT_HERE, TERMINAL, Rig
+from .test_tools import EDITOR, NOT_HERE, TERMINAL, Rig
 
 SECRET = "ghp_abcdefghijklmnopqrstuvwxyz012345"
 
@@ -47,6 +47,7 @@ class FakeElements:
         self.read_nodes: list[Node] = []
         self.focused_calls = 0
         self.focus_works = True
+        self.deadlines: list[float] = []
         self.hang: threading.Event | None = None
         self.on_read: Callable[[Node], None] = lambda n: None
 
@@ -66,8 +67,9 @@ class FakeElements:
         self.read_nodes.append(handle)
         return handle.element
 
-    def children(self, handle: object, limit: int) -> Sequence[object]:
+    def children(self, handle: object, limit: int, deadline: float) -> Sequence[object]:
         assert isinstance(handle, Node)
+        self.deadlines.append(deadline)
         return handle.children[:limit]
 
     def focused(self, root: object) -> object | None:
@@ -625,3 +627,78 @@ async def test_a_role_that_is_not_a_plain_word_is_not_printed(screen: Screen, ro
     screen.ui.save.element = Element(role, "Salvar", actionable=True, owner=100)
     text = await screen.tree()
     assert re.search(r'^    - \[s\d+\] elemento "Salvar"$', text, re.M), text
+
+
+# --- bounded work ------------------------------------------------------------
+
+
+async def test_the_deadline_reaches_the_listing_of_children(screen: Screen) -> None:
+    before = time.monotonic()
+    await screen.tree()
+    assert screen.ui.deadlines
+    assert all(before < d <= time.monotonic() + elements.WALK_SECONDS for d in screen.ui.deadlines)
+
+
+async def test_a_listing_cut_by_the_time_limit_is_announced(
+    screen: Screen, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(elements, "WALK_SECONDS", 0.05)
+
+    def slow(handle: object, limit: int, deadline: float) -> Sequence[object]:
+        time.sleep(0.1)
+        return []  # nothing was listed before the time ran out
+
+    screen.ui.children = slow  # type: ignore[method-assign]
+    text = await screen.tree()
+    assert "truncada" in text and "tempo" in text
+
+
+class Hang:
+    """The walk of one tree stops at the window until ``release`` is set."""
+
+    def __init__(self, screen: Screen) -> None:
+        self.entered, self.release = threading.Event(), threading.Event()
+        listed = screen.ui.children
+
+        def children(handle: object, limit: int, deadline: float) -> Sequence[object]:
+            if handle is screen.ui.window:
+                self.entered.set()
+                self.release.wait(5)
+            return listed(handle, limit, deadline)
+
+        screen.ui.children = children  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize(
+    ("agent", "app"), [("bot", TERMINAL), ("other", EDITOR)], ids=["same agent", "same app"]
+)
+async def test_one_tree_at_a_time_per_agent_and_per_app(
+    screen: Screen, monkeypatch: pytest.MonkeyPatch, agent: str, app: AppInfo
+) -> None:
+    monkeypatch.setattr(elements, "CALL_TIMEOUT_S", 0.2)
+    hang = Hang(screen)
+    with pytest.raises(ToolError, match="não respondeu a tempo"):
+        await screen.tree()
+    screen.backend.app = app
+    started = time.monotonic()
+    with pytest.raises(ToolError, match="em andamento"):
+        await screen.tree(agent=agent)  # the first one's thread is still stuck
+    assert time.monotonic() - started < 0.15
+    hang.release.set()
+    await asyncio.sleep(0.1)
+    await screen.tree(agent=agent)
+
+
+async def test_hung_reads_leave_room_for_the_focus_check(
+    screen: Screen, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tools, "_TREE_THREADS", 1)
+    screen = Screen(screen.shots.parent)
+    monkeypatch.setattr(elements, "CALL_TIMEOUT_S", 0.3)
+    hang = Hang(screen)
+    reading = asyncio.create_task(screen.tree())
+    await asyncio.to_thread(hang.entered.wait, 2)
+    await screen.call("santo_screen_type", {"text": "oi"})
+    assert screen.backend.events == [("type", "oi")]
+    hang.release.set()
+    await reading

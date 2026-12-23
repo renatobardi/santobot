@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
@@ -38,7 +39,7 @@ class UiaNative(FakeNative):
     def uia_focused(self) -> object | None:
         return self.focus_on
 
-    def uia_children(self, element: dict[str, Any], limit: int) -> list[object]:
+    def uia_children(self, element: dict[str, Any], limit: int, deadline: float) -> list[object]:
         return list(element.get("children", []))[:limit]
 
     def uia_get(self, element: dict[str, Any], name: str) -> Any:
@@ -108,7 +109,7 @@ def test_the_tree_the_focus_and_focusing() -> None:
     native.top["children"] = [1, 2, 3]
     root = source.root(source.target())
     assert root is native.top
-    assert source.children(root, 2) == [1, 2]
+    assert source.children(root, 2, time.monotonic() + 5) == [1, 2]
     assert source.focused(root) is None
     source.focus(root)
     assert native.focused_on == [root]
@@ -165,11 +166,22 @@ def native(monkeypatch: pytest.MonkeyPatch) -> windows.WindowsNative:
             raise NoPattern
         return SimpleNamespace(CurrentValue="v")
 
+    made: list[tuple[object, object]] = []
+
+    def create(clsid: object, *, interface: object, clsctx: int) -> Automation:
+        made.append((clsid, interface))
+        return automation
+
     comtypes: Any = ModuleType("comtypes")
+    comtypes.CoCreateInstance = create
+    comtypes.CLSCTX_INPROC_SERVER = 1
     comtypes.COMError = ComError
     comtypes.CoInitializeEx = initialised.append
     defines: Any = ModuleType("pywinauto.uia_defines")
-    defines.IUIA = lambda: SimpleNamespace(iuia=automation, known_control_type_ids={50004: "Edit"})
+    module = SimpleNamespace(
+        CUIAutomation8=SimpleNamespace(_reg_clsid_="clsid 8"), IUIAutomation2="version 2"
+    )
+    defines.IUIA = lambda: SimpleNamespace(UIA_dll=module, known_control_type_ids={50004: "Edit"})
     defines.get_elem_interface = pattern
     defines.NoPatternInterfaceError = NoPattern
     monkeypatch.setitem(sys.modules, "comtypes", comtypes)
@@ -178,14 +190,17 @@ def native(monkeypatch: pytest.MonkeyPatch) -> windows.WindowsNative:
     native = object.__new__(windows.WindowsNative)
     native._com = threading.local()
     native.initialised = initialised  # type: ignore[attr-defined]
+    native.made, native.automation = made, automation  # type: ignore[attr-defined]
     return native
 
 
 def test_the_system_calls(native: windows.WindowsNative) -> None:
     assert native.uia_from_window(7) == "window"
-    assert native.uia_children("window", 10) == ["a", "b", "c"]
-    assert native.uia_children("window", 2) == ["a", "b"]
-    assert native.uia_children("a", 10) == []
+    later = time.monotonic() + 5
+    assert native.uia_children("window", 10, later) == ["a", "b", "c"]
+    assert native.uia_children("window", 2, later) == ["a", "b"]
+    assert native.uia_children("a", 10, later) == []
+    assert native.uia_children("window", 10, time.monotonic()) == []
     assert native.uia_focused() == "focused"
     assert native.uia_same("a", "a") is True and native.uia_same("a", "b") is False
     element = SimpleNamespace(CurrentName="n", CurrentControlType=50004, set=[])
@@ -197,6 +212,14 @@ def test_the_system_calls(native: windows.WindowsNative) -> None:
     assert native.uia_value("edit") == "v"
     assert native.uia_value("text") is None
     assert native.initialised == [0]  # type: ignore[attr-defined]  # multithreaded, once
+
+
+def test_ui_automation_calls_have_a_timeout(native: Any) -> None:
+    native.uia_from_window(7)
+    native.uia_focused()
+    assert native.made == [("clsid 8", "version 2")]
+    assert native.automation.ConnectionTimeout == windows.UIA_TIMEOUT_MS
+    assert native.automation.TransactionTimeout == windows.UIA_TIMEOUT_MS
 
 
 def test_com_errors_are_a_vanished_element(native: windows.WindowsNative) -> None:

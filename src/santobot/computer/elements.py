@@ -58,7 +58,7 @@ def walk(source: ElementSource, top: object) -> tuple[list[Node], list[str]]:
             element = source.read(handle)
             children = []
             if not element.secure:  # what is inside one may mirror what was typed
-                children = list(source.children(handle, MAX_NODES - len(found)))
+                children = list(source.children(handle, MAX_NODES - len(found), deadline))
         except ElementGone:
             continue
         except ComputerUnavailable:
@@ -66,6 +66,8 @@ def walk(source: ElementSource, top: object) -> tuple[list[Node], list[str]]:
                 raise
             cut["o app parou de responder"] = None
             break
+        if time.monotonic() >= deadline:  # the listing may have stopped short
+            cut["limite de tempo"] = None
         found.append(Node(depth, handle, element, bool(children)))
         if children and depth >= MAX_DEPTH:
             cut["limite de profundidade"] = None

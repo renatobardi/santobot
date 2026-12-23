@@ -80,6 +80,7 @@ _VERSION = re.compile(r"(?:[0-9.-]|-preview|-beta|-insiders)+(?=(\.exe)?$)")
 _LOOKUP_THREADS = 4
 _LOOKUP_TIMEOUT_S = 3.0
 _TREE_THREADS = 4
+_FOCUS_THREADS = 4  # their own: trees of hung applications must not keep typing waiting
 _FOCUS_TRIES, _FOCUS_WAIT_S = 5, 0.05  # focusing may take a moment to show
 _STALE = "referência velha ou desconhecida: leia de novo com santo_screen_elements"
 _UNREADABLE = "não foi possível ler os elementos da tela: tente de novo"
@@ -274,6 +275,9 @@ class ComputerController:
         self._trees: dict[str, _Tree] = {}
         self._refs = itertools.count(1)
         self._tree_threads = ThreadPoolExecutor(_TREE_THREADS, thread_name_prefix="screen-tree")
+        self._focus_threads = ThreadPoolExecutor(_FOCUS_THREADS, thread_name_prefix="screen-focus")
+        # Agents and applications whose tree is being read, until the thread is done with it.
+        self._reading: set[tuple[str, str]] = set()
         self._last_input: float | None = None
         self._sending = 0  # inputs still being posted
 
@@ -322,7 +326,6 @@ class ComputerController:
             self._seen(agent_id, ref, await self._frontmost(backend))
         app = await self._authorize(agent_id, backend, "santo_screen_elements", {})
         seen = None if ref is None else self._seen(agent_id, ref, app)
-        self._trees.pop(agent_id, None)  # a new tree: the old references are gone
         self._record(agent_id, {"tool": "santo_screen_elements", "app": app.target})
         try:
             target = await self._ask_backend(backend, source.target)
@@ -336,7 +339,7 @@ class ComputerController:
             _current(source, seen)
             return elements.walk(source, seen.handle)
 
-        nodes, cut = await self._in_tree_thread(read)
+        nodes, cut = await self._read_tree(agent_id, app, read)
         await self._require_front(backend, app)
         return self._render(agent_id, app, nodes, cut)
 
@@ -387,9 +390,25 @@ class ComputerController:
             raise ToolError(_STALE)
         return tree.refs[ref]
 
-    async def _in_tree_thread(self, call: Callable[[], _T]) -> _T:
+    async def _read_tree(self, agent_id: str, app: AppInfo, read: Callable[[], _T]) -> _T:
+        """One tree at a time per agent and per application: neither can take every thread."""
+        keys = {("agent", agent_id), ("app", app.target.casefold())}
+        if keys & self._reading:
+            raise ToolError("há uma leitura de elementos em andamento; tente de novo")
+        self._trees.pop(agent_id, None)  # a new tree: the old references are gone
+        job = self._tree_threads.submit(read)
+        self._reading |= keys
+        # When the thread is done, which may be long after this call has given up.
+        job.add_done_callback(lambda _: self._reading.difference_update(keys))
+        return await self._answer(asyncio.wrap_future(job))
+
+    async def _in_focus_thread(self, call: Callable[[], _T]) -> _T:
+        """What typing and clicking by reference ask of the application."""
+        loop = asyncio.get_running_loop()
+        return await self._answer(loop.run_in_executor(self._focus_threads, call))
+
+    async def _answer(self, job: asyncio.Future[_T]) -> _T:
         """Accessibility calls wait for the application, which may be hung."""
-        job = asyncio.get_running_loop().run_in_executor(self._tree_threads, call)
         try:
             return await asyncio.wait_for(job, elements.CALL_TIMEOUT_S)
         except TimeoutError as error:
@@ -436,7 +455,7 @@ class ComputerController:
             await self._require_front(backend, app)
             # Looked up and read again here: approval and the lock both take time.
             seen = self._seen(agent_id, ref, app)
-            element = await self._in_tree_thread(functools.partial(_current, source, seen))
+            element = await self._in_focus_thread(functools.partial(_current, source, seen))
             if element.bounds is None or min(element.bounds[2:]) <= 0:
                 raise ToolError("o elemento não tem posição na tela: leia de novo")
             left, top, width, height = element.bounds
@@ -755,7 +774,7 @@ class ComputerController:
             source.focus(seen.handle)
 
         self._last_input = time.monotonic()  # it moves the focus: input too
-        await self._in_tree_thread(focus)
+        await self._in_focus_thread(focus)
         for attempt in range(_FOCUS_TRIES):
             try:
                 await self._check_focus(backend, seen)
@@ -795,7 +814,7 @@ class ComputerController:
             target = await self._ask_backend(backend, source.target)
         except ComputerUnavailable as error:
             raise _Refused(f"{_UNTOLD}: {error}") from error
-        await self._in_tree_thread(functools.partial(check, target))
+        await self._in_focus_thread(functools.partial(check, target))
 
     async def press_key(self, agent_id: str, arguments: JsonDict) -> str:
         backend = await self._load()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -143,8 +144,32 @@ def test_the_menu_bar_is_not_part_of_the_tree() -> None:
     source, native = reader()
     window, bar = {"AXRole": "AXWindow"}, {"AXRole": "AXMenuBar"}
     native.app_element["AXChildren"] = [bar, window]
-    assert source.children(source.root(source.target()), 10) == [window]
-    assert source.children({"AXRole": "AXGroup", "AXChildren": [window, bar]}, 1) == [window]
+    later = time.monotonic() + 5
+    assert source.children(source.root(source.target()), 10, later) == [window]
+    group = {"AXRole": "AXGroup", "AXChildren": [window, bar]}
+    assert source.children(group, 1, later) == [window]
+
+
+def test_children_are_cut_before_any_of_them_is_read() -> None:
+    source, native = reader()
+    native.app_element["AXChildren"] = [{"AXRole": "AXWindow"}] * 200_000
+    assert len(source.children(native.app_element, 10, time.monotonic() + 5)) == 10
+    assert native.asked.count("AXRole") <= 13
+
+
+def test_the_deadline_stops_the_reading_of_children() -> None:
+    source, native = reader()
+    native.app_element["AXChildren"] = [{"AXRole": "AXWindow"}] * 100
+    assert source.children(native.app_element, 100, time.monotonic()) == []
+    assert native.asked.count("AXRole") <= 1
+
+
+def test_only_the_application_itself_is_taken_for_one() -> None:
+    source, native = reader()
+    bar = {"AXRole": "AXMenuBar"}
+    impostor = {"AXRole": "AXApplication", "AXChildren": [bar] * 3}
+    assert source.children(impostor, 10, time.monotonic() + 5) == [bar] * 3
+    assert native.asked.count("AXRole") <= 1
 
 
 def test_the_focused_element_and_focusing() -> None:

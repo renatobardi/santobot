@@ -9,6 +9,7 @@ import math
 import os
 import posixpath
 import re
+import time
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import PurePosixPath
 from typing import Any, cast
@@ -508,13 +509,27 @@ class MacElements:
             return None
         return round(point[0]), round(point[1]), round(extent[0]), round(extent[1])
 
-    def children(self, handle: object, limit: int) -> Sequence[object]:
-        found = list(self._get(handle, "AXChildren") or ())
-        if found and self._get(handle, "AXRole") == "AXApplication":
-            # The menu bar: its Apple menu names other applications and their documents, and no
-            # click reaches it anyway.
-            found = [child for child in found if self._get(child, "AXRole") != "AXMenuBar"]
-        return found[:limit]
+    def children(self, handle: object, limit: int, deadline: float) -> Sequence[object]:
+        # Cut before anything else is asked: there may be any number of them.
+        found = list((self._get(handle, "AXChildren") or ())[: limit + 1])  # one may be left out
+        if not found or not self._is_application(handle):
+            return found[:limit]
+        # The menu bar: its Apple menu names other applications and their documents, and no click
+        # reaches it anyway.
+        kept: list[object] = []
+        for child in found:
+            if len(kept) >= limit or time.monotonic() >= deadline:
+                break
+            if self._get(child, "AXRole") != "AXMenuBar":
+                kept.append(child)
+        return kept
+
+    def _is_application(self, handle: object) -> bool:
+        """The application element itself, not one that merely says it is one."""
+        if self._get(handle, "AXRole") != "AXApplication":
+            return False
+        pid = self._native.ax_pid(handle)
+        return pid is not None and self.same(handle, self._native.ax_application(pid))
 
     def focused(self, root: object) -> object | None:
         """``None`` only if the application says nothing has the focus; else it raises."""
