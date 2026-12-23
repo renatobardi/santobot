@@ -848,11 +848,11 @@ class BrowserManager:
                 workspace=lambda: self._agents.get(agent_id).workspace,
                 record=record,
                 denied=lambda path: self._gate.denies(agent_id, Action(RuleKind.WRITE, str(path))),
-                confirm=lambda path, size, host: self._confirm_save(agent_id, path, size, host),
+                confirm=lambda path, size, url: self._confirm_save(agent_id, path, size, url),
             )
         return self._downloads[agent_id]
 
-    async def _confirm_save(self, agent_id: str, path: Path, size: int, host: str) -> str:
+    async def _confirm_save(self, agent_id: str, path: Path, size: int, url: str) -> str:
         """A download from an approved site is saved without asking, unless a rule says to ask."""
         action = Action(RuleKind.WRITE, str(path))
         if not self._gate.asks_by_rule(agent_id, action):
@@ -865,6 +865,7 @@ class BrowserManager:
         if asked >= _QUESTIONS:
             return f"it needs approval, and {_QUESTIONS} questions were asked in this request"
         self._questions[agent_id] = (turn, asked + 1)
+        host = _shown_host(url.removeprefix("blob:")) or "data:"
         try:
             await self._gate.require(
                 agent_id,

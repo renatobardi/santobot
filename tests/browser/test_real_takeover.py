@@ -420,7 +420,7 @@ async def test_a_download_of_the_agents_goes_on_as_the_agents_during_a_takeover(
     session, theirs, recorded = downloading(tmp_path)
     release = asyncio.Event()
 
-    async def approve(path: Path, size: int, host: str) -> str:
+    async def approve(path: Path, size: int, url: str) -> str:
         await release.wait()
         return ""
 

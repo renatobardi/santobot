@@ -267,7 +267,8 @@ async def test_an_ask_rule_on_the_folder_asks_before_a_download_is_kept(
         step("open", url=web.ok()), step("click", selector="#att"), step("downloads")
     )
     row = await whole.pending()
-    assert "report.txt" in row.title and "5 bytes" in row.title and "127.0.0.1" in row.title
+    assert "report.txt" in row.title and "5 bytes" in row.title
+    assert f"de 127.0.0.1:{web.port})" in row.title  # another service of the same name shows
     await asyncio.sleep(1)  # the listing waits for the answer: so the request goes on
     assert not task.done() and not (folder / "report.txt").exists()
     whole.answer(row, approve)

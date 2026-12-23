@@ -542,10 +542,9 @@ class Downloads:
         if self._confirm is None:
             return ""
         path = _free(_folder(self._workspace()), record.name)
-        host = urlsplit(url.removeprefix("blob:")).hostname or "data:"
         record.state = "waiting for the person"
         self._asking.clear()  # until what becomes of the file is known
-        question = self._question = asyncio.ensure_future(self._confirm(path, size, host))
+        question = self._question = asyncio.ensure_future(self._confirm(path, size, url))
         try:
             await asyncio.wait({question})
         finally:
