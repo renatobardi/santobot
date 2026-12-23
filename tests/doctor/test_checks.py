@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -359,12 +360,21 @@ async def test_screen_control_on_windows(tmp_path: Path, monkeypatch: pytest.Mon
 
 async def test_screen_control_on_linux_x11(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[Any] = []
-    monkeypatch.setattr(linux, "X11Native", lambda *, env: seen.append(env))
+
+    class Connection:
+        def __init__(self, *, env: Any) -> None:
+            seen.append(env)
+
+        def close(self) -> None:
+            seen.append("closed")
+
+    monkeypatch.setattr(linux, "X11Native", Connection)
     ctx = context(tmp_path, platform="linux", env={"DISPLAY": ":7"})
     status, detail = await checks.screen_control(ctx)
     assert status is Status.OK
     assert "X11" in detail and "libX11" in detail and "libXtst" in detail
     assert seen[0]["DISPLAY"] == ":7"
+    assert seen[1:] == ["closed"]  # one connection per report, and it does not stay open
 
 
 async def test_screen_control_on_wayland(tmp_path: Path) -> None:
@@ -377,7 +387,7 @@ async def test_screen_control_on_wayland(tmp_path: Path) -> None:
 async def test_screen_control_without_the_extra(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(linux, "X11Native", lambda *, env: None)
+    monkeypatch.setattr(linux, "X11Native", lambda *, env: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(checks, "find_spec", lambda name: None)
     status, detail = await checks.screen_control(context(tmp_path, platform="linux"))
     assert status is Status.WARN

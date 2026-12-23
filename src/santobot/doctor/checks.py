@@ -229,7 +229,7 @@ async def screen_control(ctx: Context) -> Outcome:
             load_backend("win32")
             detail = "backend Windows (pywinauto + Win32); o Windows não pede permissão"
         elif ctx.platform == "linux":
-            linux.X11Native(env=ctx.env)  # the session, the libraries and XTEST
+            linux.X11Native(env=ctx.env).close()  # the session, the libraries and XTEST
             detail = "backend X11: sessão X11, libX11, libXtst e XTEST encontrados"
         else:
             return Status.SKIP, "Controle de tela não existe neste sistema."

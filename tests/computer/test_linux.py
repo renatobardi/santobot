@@ -896,3 +896,27 @@ def test_an_old_libx11_without_the_exit_handler_still_loads(tmp_path: Path) -> N
 
 def test_where_lookups_run() -> None:
     assert linux.LinuxBackend.threaded_lookups is True
+
+
+def test_closing_releases_the_connection_once(tmp_path: Path) -> None:
+    server = Server()
+    native = server.native(tmp_path)
+    native.close()
+    native.close()
+    assert server.named("XCloseDisplay") == [(1234,)]
+    server.calls.clear()
+    with pytest.raises(ComputerUnavailable):
+        native.motion(1, 2)
+    assert server.calls == []  # a closed display is never touched
+
+
+def test_one_error_callback_outlives_every_connection(tmp_path: Path) -> None:
+    """Xlib keeps the last handler installed: a discarded instance must not own it."""
+    first, second = Server(), Server()
+    first.native(tmp_path)
+    second.native(tmp_path)
+    handlers = {
+        id(call[0])
+        for call in [*first.named("XSetErrorHandler"), *second.named("XSetErrorHandler")]
+    }
+    assert len(handlers) == 1

@@ -58,6 +58,7 @@ _X11: dict[str, tuple[Any, list[Any]]] = {
     "XOpenDisplay": (_Display, [ctypes.c_char_p]),
     "XSetErrorHandler": (ctypes.c_void_p, [_ErrorHandler]),
     "XSetIOErrorHandler": (ctypes.c_void_p, [ctypes.c_void_p]),
+    "XCloseDisplay": (_int, [_Display]),
     "XDefaultRootWindow": (_Window, [_Display]),
     "XDefaultScreen": (_int, [_Display]),
     "XDisplayWidth": (_int, [_Display, _int]),
@@ -100,6 +101,8 @@ _DISPLAY_LOST = "A conexão com o servidor X11 caiu: reinicie o SantoBot."
 _IOErrorHandler = ctypes.CFUNCTYPE(_int, ctypes.c_void_p)
 _IOExitHandler = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
 _lost: set[int] = set()  # displays whose connection is gone
+# Xlib's default handler ends the process, and windows vanish between two calls.
+_on_error = _ErrorHandler(lambda display, event: 0)
 _on_io_error = _IOErrorHandler(lambda display: 0)
 _on_io_exit = _IOExitHandler(lambda display, data: _lost.add(display))
 
@@ -150,9 +153,7 @@ class X11Native:
             raise ComputerUnavailable(_NO_LIBRARIES) from error
         self._proc = proc
         self._lock = threading.RLock()
-        # Xlib's default handler ends the process, and windows vanish between two calls.
-        self._ignore_errors = _ErrorHandler(lambda display, event: 0)
-        self._x11.XSetErrorHandler(self._ignore_errors)
+        self._x11.XSetErrorHandler(_on_error)
         self._x11.XSetIOErrorHandler(_on_io_error)
         self._display = self._x11.XOpenDisplay(env["DISPLAY"].encode())
         if not self._display:
@@ -175,13 +176,20 @@ class X11Native:
         with self._lock:
             # Again each time: the handler is global and screen capture installs its own.
             self._check_alive()
-            self._x11.XSetErrorHandler(self._ignore_errors)
+            self._x11.XSetErrorHandler(_on_error)
             yield self._display
             self._check_alive()
 
     def _check_alive(self) -> None:
-        if self._display in _lost:
+        if self._display is None or self._display in _lost:
             raise ComputerUnavailable(_DISPLAY_LOST)
+
+    def close(self) -> None:
+        with self._lock:
+            # A lost connection cannot be closed: Xlib would try to write to it.
+            if self._display is not None and self._display not in _lost:
+                self._x11.XCloseDisplay(self._display)
+            self._display = None
 
     def screen_size(self) -> tuple[int, int]:
         with self._locked() as display:
