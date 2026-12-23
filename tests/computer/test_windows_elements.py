@@ -36,6 +36,9 @@ class UiaNative(FakeNative):
         assert window == 7
         return self.process
 
+    def process_of(self, pid: int) -> str | None:
+        return {5: "notepad.exe", 6: "Code.exe", 8: "msedgewebview2.exe"}.get(pid)
+
     def uia_from_window(self, window: int) -> dict[str, Any]:
         assert window == 7
         return self.top
@@ -249,3 +252,12 @@ def test_telling_a_password_field_asks_for_nothing_else() -> None:
     assert native.asked == ["IsPassword", "IsPassword"]
     with pytest.raises(ElementGone):
         source.secure({"gone": True})
+
+
+def test_another_application_is_one_with_windows_of_its_own() -> None:
+    source, _ = reader()  # Code.exe and notepad.exe have windows
+    other = source.foreign(AppInfo("notepad.exe", None))
+    assert other(6) is True
+    assert other(5) is False
+    assert other(8) is False  # a helper: no window of its own
+    assert other(99) is False and other(None) is False

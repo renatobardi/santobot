@@ -56,6 +56,9 @@ class AXNative(FakeNative):
     def ax_focus(self, element: object) -> None:
         self.focused_on.append(element)
 
+    def application_of(self, pid: int) -> str | None:
+        return self.apps.get(pid)
+
     def ax_same(self, one: object, other: object) -> bool:
         return one is other
 
@@ -312,3 +315,42 @@ def test_telling_a_password_field_asks_for_nothing_else() -> None:
     native.errors["AXSubrole"] = FAILURE
     with pytest.raises(ElementGone):
         source.secure(field)
+
+
+@pytest.mark.parametrize(
+    ("identity", "foreign"),
+    [
+        ("com.apple.TextEdit", False),
+        ("com.apple.textedit.helper", False),
+        ("com.apple.appkit.xpc.openAndSavePanelService", False),
+        ("com.apple.WebKit.WebContent", False),
+        (None, False),  # not an application: a helper process
+        ("com.apple.Notes", True),
+        ("com.apple.TextEditor", True),
+    ],
+)
+def test_which_processes_are_another_application(identity: str | None, foreign: bool) -> None:
+    source, native = reader()
+    if identity is not None:
+        native.apps[7] = identity
+    other = source.foreign(AppInfo("TextEdit", "com.apple.TextEdit"))
+    assert other(7) is foreign
+    assert other(None) is False
+
+
+@pytest.mark.parametrize(("policy", "found"), [(0, "com.x"), (1, "com.x"), (2, None)])
+def test_only_what_a_person_would_call_an_application_counts(
+    policy: int, found: str | None
+) -> None:
+    running = SimpleNamespace(
+        activationPolicy=lambda: policy,
+        bundleIdentifier=lambda: "com.x",
+        localizedName=lambda: "X",
+    )
+    native = object.__new__(macos.PyObjCNative)
+    apps = SimpleNamespace(
+        runningApplicationWithProcessIdentifier_=lambda pid: running if pid == 7 else None
+    )
+    native._appkit = SimpleNamespace(NSRunningApplication=apps)
+    assert native.application_of(7) == found
+    assert native.application_of(8) is None

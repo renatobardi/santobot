@@ -134,8 +134,19 @@ def _own_process(window: int | None) -> str | None:
     from ctypes import wintypes
 
     user32 = ctypes.WinDLL("user32")
-    kernel32 = ctypes.WinDLL("kernel32")
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+    return _exe_name(pid.value)
+
+
+def _exe_name(pid: int) -> str | None:
+    """Exe name of the process ``pid``."""
+    if sys.platform != "win32":
+        return None
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32")
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.QueryFullProcessImageNameW.argtypes = [
@@ -146,9 +157,7 @@ def _own_process(window: int | None) -> str | None:
     ]
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 
-    pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
-    process = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    process = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not process:
         return None
     try:
@@ -517,6 +526,9 @@ class WindowsNative:
         user32.GetForegroundWindow.restype = wintypes.HWND
         return _process_name(user32.GetForegroundWindow())
 
+    def process_of(self, pid: int) -> str | None:
+        return _exe_name(pid)
+
     def window_process_name(self, window: int) -> str | None:
         return _process_name(window)
 
@@ -717,6 +729,22 @@ class WindowsElements:
 
     def root(self, target: object) -> object:
         return self._native.uia_from_window(target)
+
+    def foreign(self, app: AppInfo) -> Callable[[int | None], bool]:
+        """A process is another application if it has windows of its own: helpers that draw
+        inside the application's window, such as web views and renderers, have none."""
+        own = app.target.casefold()
+        applications: set[str] = set()
+
+        def other(pid: int | None) -> bool:
+            name = None if pid is None else self._native.process_of(pid)
+            if name is None or name.casefold() == own:
+                return False
+            if not applications:
+                applications.update(exe.casefold() for _, exe, _ in self._native.windows())
+            return name.casefold() in applications
+
+        return other
 
     def secure(self, handle: object) -> bool:
         return bool(self._native.uia_get(handle, "IsPassword"))

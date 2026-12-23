@@ -239,6 +239,9 @@ Ferramentas `santo_screen_capture`, `_elements`, `_click`, `_type`, `_key`, `_sc
   - A árvore mostra mais que a captura: conteúdo fora da área rolada, janelas cobertas ou
     minimizadas do mesmo app. A barra de menus (macOS) e, no Windows, janelas que não sejam a da
     frente (inclusive menus e diálogos soltos) ficam de fora.
+  - Conteúdo de outro app embutido na janela aparece só como "conteúdo de outro app omitido".
+    Processos auxiliares (conteúdo web, painéis de abrir/salvar do sistema, *renderers*) contam
+    como parte do app; um auxiliar de outro app sem janela própria também passa.
   - Apps que não expõem acessibilidade (desenho próprio, parte dos apps Electron) aparecem vazios
     ou pela metade.
   - **Senhas**: campo que o sistema marca como seguro aparece só como "campo seguro", sem valor, e

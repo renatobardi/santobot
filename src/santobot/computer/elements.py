@@ -44,9 +44,12 @@ class Node:
     handle: object
     element: Element
     parent: bool  # has children, shown or not
+    foreign: bool = False  # another application's: nothing of it is shown
 
 
-def walk(source: ElementSource, top: object) -> tuple[list[Node], list[str]]:
+def walk(
+    source: ElementSource, top: object, foreign: Callable[[int | None], bool]
+) -> tuple[list[Node], list[str]]:
     """The tree under ``top`` in reading order, and why it is incomplete, if it is."""
     deadline = time.monotonic() + WALK_SECONDS
     found: list[Node] = []
@@ -62,8 +65,9 @@ def walk(source: ElementSource, top: object) -> tuple[list[Node], list[str]]:
         depth, handle = pending.pop()
         try:
             element = source.read(handle)
+            other = foreign(element.owner)
             children = []
-            if not element.secure:  # what is inside one may mirror what was typed
+            if not (element.secure or other):  # what is inside one may mirror what was typed
                 children = list(source.children(handle, MAX_NODES - len(found), deadline))
         except ElementGone:
             continue
@@ -74,7 +78,7 @@ def walk(source: ElementSource, top: object) -> tuple[list[Node], list[str]]:
             break
         if time.monotonic() >= deadline:  # the listing may have stopped short
             cut["limite de tempo"] = None
-        found.append(Node(depth, handle, element, bool(children)))
+        found.append(Node(depth, handle, element, bool(children), other))
         if children and depth >= MAX_DEPTH:
             cut["limite de profundidade"] = None
             continue
@@ -129,10 +133,12 @@ def render(
     room = MAX_OUTPUT - len(_HEADER) - _NOTICE_ROOM
     for node in nodes:
         element, ref = node.element, ""
-        if element.actionable or node.parent:  # a parent's: to read just that part
+        # A parent's: to read just that part.
+        if not node.foreign and (element.actionable or node.parent):
             ref = f"s{next(numbers)}"
         label = f"[{ref}] " if ref else ""
-        line = f"{'  ' * node.depth}- {label}{describe(element, place)}"
+        shown = "conteúdo de outro app omitido" if node.foreign else describe(element, place)
+        line = f"{'  ' * node.depth}- {label}{shown}"
         room -= len(line) + 1
         if room < 0:
             cut = [*cut, "limite de texto"]

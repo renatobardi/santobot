@@ -58,6 +58,9 @@ class FakeElements:
     def root(self, target: object) -> object:
         return self.top
 
+    def foreign(self, app: AppInfo) -> Callable[[int | None], bool]:
+        return lambda owner: owner == 666
+
     def read(self, handle: object) -> Element:
         assert isinstance(handle, Node)
         if self.hang is not None:
@@ -802,3 +805,15 @@ async def test_the_focus_check_reads_no_value(screen: Screen) -> None:
     await screen.call("santo_screen_type", {"text": "a" * 100})
     assert screen.ui.read_nodes == []
     assert len(screen.backend.events) == 4
+
+
+async def test_content_of_another_application_is_left_out(screen: Screen) -> None:
+    inside = node("button", "Enviar do outro", actionable=True, owner=666)
+    screen.ui.window.children.append(
+        node("group", "Diário alheio", inside, value="segredo", actionable=True, owner=666)
+    )
+    text = await screen.tree()
+    assert "\n    - conteúdo de outro app omitido" in text
+    assert "alheio" not in text and "segredo" not in text and "Enviar" not in text
+    assert inside not in screen.ui.read_nodes
+    assert '"Salvar"' in text

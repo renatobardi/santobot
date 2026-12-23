@@ -340,7 +340,8 @@ class ComputerController:
             else:
                 _current(source, seen)
                 top = seen.handle
-            text, refs = elements.render(*elements.walk(source, top), place, self._refs)
+            walked = elements.walk(source, top, source.foreign(app))
+            text, refs = elements.render(*walked, place, self._refs)
             found = {r: _Seen(n.handle, *_identity(n.element)) for r, n in refs.items()}
             return text, found
 

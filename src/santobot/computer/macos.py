@@ -337,6 +337,14 @@ class PyObjCNative:
             return None
         return app.localizedName(), app.bundleIdentifier(), int(app.processIdentifier())
 
+    def application_of(self, pid: int) -> str | None:
+        """Bundle id or name of the application ``pid`` is; ``None`` if it is not one."""
+        app = self._appkit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if app is None or app.activationPolicy() == _PROHIBITED:
+            return None
+        found = app.bundleIdentifier() or app.localizedName()
+        return None if found is None else str(found)
+
     def ax_application(self, pid: int) -> Any:
         services = self._services
         # On the system-wide element, it holds for every element this process asks about.
@@ -414,6 +422,9 @@ AX_TIMEOUT_S = 1.0
 # AXError values (checked against ApplicationServices by the tests).
 _AX_OK, _AX_INVALID, _AX_CANNOT, _AX_UNSUPPORTED, _AX_NO_VALUE = 0, -25202, -25204, -25205, -25212
 _SECURE_FIELD = "AXSecureTextField"
+# Parts of the system that show inside an application's window: web content, open and save panels.
+_SYSTEM_HELPERS = ("com.apple.webkit.", "com.apple.appkit.xpc.")
+_PROHIBITED = 2  # NSApplicationActivationPolicy of what is not an application to a person
 _SILENT = "O app não respondeu à leitura de acessibilidade."
 _PRESSABLE = frozenset(
     [
@@ -477,6 +488,25 @@ class MacElements:
         # Strict: what cannot be told from a password field is not read at all.
         secure = _SECURE_FIELD in (role, self._get(handle, "AXSubrole", strict=True))
         return str(role), secure
+
+    def foreign(self, app: AppInfo) -> Callable[[int | None], bool]:
+        """A process is another application if the system lists it as one (in the Dock or as an
+        agent) under another identity: background helpers, such as web content processes and
+        XPC services, are not."""
+        own = app.target.casefold()
+        known: dict[int, bool] = {}
+
+        def other(pid: int | None) -> bool:
+            if pid is None:
+                return False
+            if pid not in known:
+                found = self._native.application_of(pid)
+                name = own if found is None else str(found).casefold()
+                part = name == own or name.startswith((f"{own}.", *_SYSTEM_HELPERS))
+                known[pid] = not part
+            return known[pid]
+
+        return other
 
     def secure(self, handle: object) -> bool:
         return self._kind(handle)[1]
