@@ -1188,3 +1188,16 @@ async def test_a_look_given_up_on_leaves_no_error_unheard(session: FakeSession) 
     await asyncio.sleep(0.01)
     gc.collect()
     assert unheard == []
+
+
+async def test_a_tab_still_loading_is_not_the_one_selected_for_the_agent(
+    session: FakeSession,
+) -> None:
+    await session.goto(OK)
+    await session.tab_open(OK + "two")
+    session.context.slow[OK + "slow"] = asyncio.Event()
+    session.popup_s = 0.01
+    await _popup(session, OK + "slow")
+    await session.snapshot()
+    result = await session.tab_close("t2")
+    assert result.text.splitlines()[0] == f't1 (selected): "Title" {OK}'

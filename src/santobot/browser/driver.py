@@ -397,7 +397,8 @@ class BrowserSession:
             spare = await self._new_tab() if alone else None
             await self._discard(closing)
             if closing is self._selected:
-                self._selected = spare or list(self._tabs.values())[-1]
+                settled = [t for t in self._tabs.values() if t.id not in self._unsettled]
+                self._selected = spare or settled[-1]  # never one that may yet go
                 await self._front()
             return await self._listing()
 
