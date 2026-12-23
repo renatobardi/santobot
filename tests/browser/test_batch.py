@@ -67,6 +67,20 @@ class App:
         self.core.send(self.agent, "vai")
         return await started
 
+    async def during_turn(self, call: Callable[[], Awaitable[Any]]) -> Any:
+        """``call`` while a turn of the agent is running, as the bridge takes calls."""
+        done: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+
+        async def script(provider: FakeProvider, prompt: str) -> None:
+            async with asyncio.timeout(20):
+                done.set_result(await call())
+
+        self.devin.script = script
+        self.core.send(self.agent, "vai")
+        result = await done
+        await self.core.supervisor.wait_idle(self.agent)
+        return result
+
     async def run(self, *steps: Any) -> str:
         result, is_error = await (await self.start(*steps))
         await self.core.supervisor.wait_idle(self.agent)

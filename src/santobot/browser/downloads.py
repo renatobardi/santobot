@@ -25,7 +25,7 @@ from typing import Any
 from urllib.parse import urldefrag, urlsplit
 
 from santobot.paths import ensure_private_dir
-from santobot.redact import redact_url
+from santobot.redact import redact, redact_url
 
 _MAX_FILE = 100 * 1024 * 1024
 _MAX_FOLDER = 500 * 1024 * 1024
@@ -56,6 +56,9 @@ def safe_name(suggested: str) -> str:
 
 
 def _cut(name: str) -> str:
+    if len(name.encode()) <= _MAX_NAME:
+        return name
+    name = redact(name)  # before it is cut: half a secret is no longer recognised
     if len(name.encode()) <= _MAX_NAME:
         return name
     stem, dot, extension = name.rpartition(".")
@@ -189,7 +192,7 @@ def _shown(url: str) -> str:
     if url.startswith("data:"):
         return "data:…"
     shown = redact_url(url)
-    return shown if len(shown) <= _MAX_SHOWN else shown[:_MAX_SHOWN] + "…"
+    return shown if len(shown) <= _MAX_SHOWN else redact(shown)[:_MAX_SHOWN] + "…"
 
 
 class Downloads:

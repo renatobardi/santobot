@@ -97,3 +97,10 @@ def test_a_download_is_marked_as_coming_from_the_internet(tmp_path: Path) -> Non
 
 def test_marking_is_not_claimed_where_it_is_not_done(tmp_path: Path) -> None:
     assert not mark_from_internet(_source(tmp_path), "linux")
+
+
+def test_a_secret_in_a_name_is_redacted_before_the_name_is_cut() -> None:
+    secret = "ghp_" + "a1B2" * 10
+    name = safe_name("x" * 180 + " " + secret + ".txt")
+    assert "ghp_" not in name and name.endswith(".txt")
+    assert safe_name("notes.txt") == "notes.txt"

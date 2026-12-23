@@ -14,6 +14,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from santobot.redact import redact
+
 _ANSWER_S = 30.0  # for the agent to answer, before it is dismissed
 _FLOOD = 5  # dialogs of one tab held in ``_FLOOD_S``: the further ones are dismissed
 _FLOOD_S = 60.0
@@ -28,8 +30,8 @@ class DialogError(Exception):
 def quoted(message: str) -> str:
     """What the page wrote, as one bounded line that cannot pass for anything else."""
     text = " ".join(message.split())
-    if len(text) > _MAX_MESSAGE:
-        text = text[:_MAX_MESSAGE] + "…"
+    if len(text) > _MAX_MESSAGE:  # redacted first: half a secret is no longer recognised
+        text = redact(text)[:_MAX_MESSAGE] + "…"
     shown = "".join(c if c.isprintable() else f"\\u{ord(c):04x}" for c in text)
     return json.dumps(shown, ensure_ascii=False)
 
@@ -109,14 +111,20 @@ class Dialogs:
             return f"{said}; accepting it leaves the page"
         return f"{said}: {quoted(current.message)}"
 
-    def take(self, accept: bool, text: str | None) -> Callable[[], Awaitable[None]]:
-        """The sending of this answer to the open dialog, which is no longer held from here on."""
+    def refusal(self, accept: bool, text: str | None) -> str:
+        """Why the open dialog cannot be given this answer, or nothing."""
         current = self._current
         assert current is not None
         if accept and current.withheld and current.kind in _ASKS:
-            raise DialogError(f"it can only be dismissed: {self.describe()}")
+            return f"it can only be dismissed: {self.describe()}"
         if text is not None and not (accept and current.kind == "prompt"):
-            raise DialogError("'text' only answers a prompt that is accepted")
+            return "'text' only answers a prompt that is accepted"
+        return ""
+
+    def take(self, accept: bool, text: str | None) -> Callable[[], Awaitable[None]]:
+        """The sending of this answer to the open dialog, which is no longer held from here on."""
+        if why := self.refusal(accept, text):
+            raise DialogError(why)
         self.closed()
 
         async def send() -> None:

@@ -189,3 +189,28 @@ async def test_a_batch_stops_at_a_step_on_a_page_with_a_dialog(web: Web, whole: 
     )
     assert text.startswith("Stopped at step 3."), text
     assert "a dialog is open" in text
+
+
+@pytest.mark.parametrize(
+    ("steps", "answer", "said"),
+    [
+        (0, {"accept": True}, "no dialog is open"),
+        (1, {"accept": False, "text": "Ada"}, "only answers a prompt"),
+    ],
+)
+async def test_a_dialog_answer_that_would_be_refused_asks_nobody(
+    web: Web, whole: App, steps: int, answer: dict[str, object], said: str
+) -> None:
+    web.pages["/"] = _BUTTONS
+    whole.core.add_rule(whole.agent, "ask", "Mcp(mcp__santobot__santo_browser_dialog)")
+    before = [step("open", url=web.ok()), step("click", selector="#confirm")][: steps + 1]
+
+    async def turn() -> tuple[str, bool]:
+        for one in before:
+            await whole.core.tools.invoke(whole.agent, one["tool"], one["arguments"])
+        result = await whole.core.tools.invoke(whole.agent, "santo_browser_dialog", dict(answer))
+        return str(result[0]), result[1]
+
+    text, failed = await whole.during_turn(turn)
+    assert failed and said in text, text
+    assert not whole.core.approvals.pending()

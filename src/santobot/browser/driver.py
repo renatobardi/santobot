@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
-from santobot.browser.dialogs import DialogError, Dialogs
+from santobot.browser.dialogs import Dialogs
 from santobot.browser.downloads import Downloads
 from santobot.browser.refs import WAITS, References, RefError, frames_of
 from santobot.browser.site_permissions import refuse_site_permissions
@@ -483,19 +483,24 @@ class BrowserSession:
 
         return await self._exclusive(action)
 
+    def dialog_refusal(self, accept: bool, text: str | None = None) -> str:
+        """Why ``dialog`` would be refused as things are, or nothing. Looks at no page."""
+        tab = self._selected
+        if tab is None or tab.page.is_closed() or not tab.dialogs.open:
+            waiting = [f"tab {t.id}" for t in self._live() if t.dialogs.open]
+            there = f": one is open on {', '.join(waiting)}" if waiting else ""
+            return _NO_DIALOG + there
+        return tab.dialogs.refusal(accept, text)
+
     async def dialog(self, accept: bool, text: str | None = None) -> PageSnapshot:
         """Answer the dialog open on the selected tab, then return the page."""
 
         async def action() -> PageSnapshot:
-            tab = self._selected
-            if tab is None or tab not in self._live() or not tab.dialogs.open:
-                waiting = [f"tab {t.id}" for t in self._live() if t.dialogs.open]
-                there = f": one is open on {', '.join(waiting)}" if waiting else ""
-                raise BrowserError(_NO_DIALOG + there)
-            try:
-                send = tab.dialogs.take(accept, text)
-            except DialogError as error:
-                raise BrowserError(str(error)) from error
+            self._check_site()
+            if why := self.dialog_refusal(accept, text):
+                raise BrowserError(why)
+            assert self._selected is not None
+            send = self._selected.dialogs.take(accept, text)
             # As leaving: nothing can be asked of the page before the answer is given.
             return await self._run(lambda page: _bounded(send()), leaving=True)
 

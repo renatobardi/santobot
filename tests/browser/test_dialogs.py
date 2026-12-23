@@ -112,3 +112,8 @@ async def test_a_page_with_a_password_field_gives_no_text_and_takes_no_yes(kind:
         tab.dialogs.take(True, None)
     await tab.dialogs.take(False, None)()
     assert tab.cdp.sent == [{"accept": False}]
+
+
+def test_a_secret_is_redacted_before_the_text_is_cut() -> None:
+    secret = "ghp_" + "a1B2" * 10
+    assert "ghp_" not in quoted("x" * 280 + " " + secret)

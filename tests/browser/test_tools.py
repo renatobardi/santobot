@@ -172,6 +172,9 @@ class FakeSession:
         self._load(self.world.links.get("screenshot", self.url))
         return PageSnapshot(self.url, "Title", "", png=PNG)
 
+    def dialog_refusal(self, accept: bool, text: str | None = None) -> str:
+        return ""
+
     async def dialog(self, accept: bool, text: str | None = None) -> PageSnapshot:
         self.world.log.append(f"dialog {accept} {text}")
         return PageSnapshot(self.url, "Title", "answered")
