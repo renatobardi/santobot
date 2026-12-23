@@ -85,11 +85,11 @@ permissões e não cria nem exclui nada. O `serve --scripts` grava a credencial 
 `~/.santobot/cli.json` (só o dono lê; no Windows vale a proteção da pasta) e a apaga ao sair; quem
 tem outro `SANTOBOT_HOME` ou usou `--home` precisa definir `SANTOBOT_HOME` também nos scripts.
 
-**Atenção:** um comando de agente que chama `santobot` (ou `python -m santobot`) sempre pede a sua
-aprovação, em qualquer modo, e nenhuma regra `allow` o libera. Isso não é uma barreira completa: um
-agente que roda comandos sem perguntar ainda pode falar em seu nome por um script que ele mesmo
-escreve e executa, ou lendo a credencial e chamando o servidor direto — sem a trava de quem pode
-acordar quem. É por isso que `--scripts` fica desligado.
+**Atenção:** um comando de agente que chama o SantoBot (`santobot …`, `python -m santobot`) pede a
+sua aprovação nas formas que o SantoBot reconhece, em qualquer modo, e nenhuma regra `allow` o
+libera. É uma ajuda, não uma barreira: um nome montado em variável, um script que o agente escreve e
+executa ou a leitura da credencial seguida de um pedido direto ao servidor passam — sem a trava de
+quem pode acordar quem. A proteção de verdade é `--scripts` ficar desligado, que é o padrão.
 
 ## Rotinas
 
@@ -150,8 +150,9 @@ Regras usam a sintaxe do Devin (`Exec(git status)`, `Read(docs/**)`, `Write(**)`
 
 Em `smart`, `full` e `full_sandbox` o SantoBot manda o Devin consultar o app a cada comando de
 shell, para que os deny e a proteção de `~/.santobot` valham de verdade; quem decide é o motor de
-permissões, sem interromper você quando nada proíbe. Comando que chama o próprio SantoBot
-(`santobot …`, `python -m santobot`) pergunta sempre, mesmo com regra `allow`. Apertar permissões (novo deny/ask, tirar
+permissões, sem interromper você quando nada proíbe. Comando que chama o próprio SantoBot pede
+aprovação nas formas que o SantoBot reconhece, mesmo com regra `allow` (ver
+[Uso por scripts](#uso-por-scripts)). Apertar permissões (novo deny/ask, tirar
 allow, baixar o modo) cancela o turno em andamento.
 
 **Aprovar sempre**: num pedido pendente, além de aprovar, dá para criar na hora a regra `allow`

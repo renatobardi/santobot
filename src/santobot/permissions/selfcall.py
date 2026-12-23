@@ -7,6 +7,7 @@ name is just a word.
 
 from __future__ import annotations
 
+import itertools
 import re
 import shlex
 from collections.abc import Iterator
@@ -28,7 +29,7 @@ _KEYWORDS = frozenset(
         "{",
         "}",
         "exec",
-        "eval",
+        "call",
         "command",
         "builtin",
         "coproc",
@@ -51,6 +52,12 @@ _WRAPPERS = frozenset(
         "parallel",
         "trap",
         "ssh",
+        "wsl",
+        "caffeinate",
+        "arch",
+        "watch",
+        "script",
+        "tmux",
     ]
 )
 _SHELLS = frozenset(["bash", "sh", "zsh", "dash", "ksh", "fish"])
@@ -63,8 +70,22 @@ _RUNNERS = {
     "pdm": "run",
     "hatch": "run",
     "rye": "run",
+    "conda": "run",
+    "coverage": "run",
 }
-_PYTHON = re.compile(r"python[0-9.]*w?|py")
+# Their arguments are a command line, as text.
+_TEXT_RUNNERS = frozenset(["eval", "iex", "invoke-expression"])
+_STARTERS = frozenset(["start", "start-process", "saps"])
+_CARRIERS = frozenset(["cmd", "forfiles", "powershell", "pwsh"])
+_PYTHON = re.compile(r"(python|pypy)[0-9.]*w?|py")
+_INTERPRETER = re.compile(rf"{_PYTHON.pattern}|node|nodejs|ruby|perl|php|bun|deno|osascript")
+_CODE_OPTION = re.compile(r"-[A-Za-z]*[ceEpr]|--eval")
+# SantoBot in the code given to an interpreter: imported, or named in a string as a module or as
+# the program to run.
+_IN_CODE = re.compile(
+    r"\b(import|from)\b[^;\n'\"]*(?<![\w.])santobot\b"
+    r"|['\"](santobot(\.[\w.]+)?|([^'\"\s]*[/\\])?santobot(\.exe)?)['\"\s]"
+)
 _MODULE = re.compile(r"santobot(\.[\w.]+)?")
 # What an argument must look like to be SantoBot when it may only be some option's value.
 _RUN_AS_SANTOBOT = re.compile(r"([\w-]+:|.*/(bin|scripts)/)?santobot(\.exe)?([@=<>~].*)?")
@@ -76,8 +97,11 @@ _NAMED = re.compile(
 
 def calls_santobot(line: str) -> bool:
     """Whether the command line runs SantoBot."""
-    # As a POSIX shell reads it, and with the backslashes of a Windows path.
-    return any(_line_runs(reading) for reading in {line, line.replace("\\", "/")})
+    # As a POSIX shell reads it, with the backslashes of a Windows path, and without the carets of
+    # cmd and the backticks of PowerShell, which may sit inside a name.
+    readings = {line, line.replace("\\", "/")}
+    readings |= {reading.replace("^", "").replace("`", "") for reading in readings}
+    return any(map(_line_runs, readings))
 
 
 def _line_runs(line: str) -> bool:
@@ -87,6 +111,9 @@ def _line_runs(line: str) -> bool:
         tokens = list(lexer)
     except ValueError:  # where each command starts cannot be told
         return _NAMED.search(line.casefold()) is not None
+    fed = "<<" in tokens and any(_INTERPRETER.fullmatch(_name(token)) for token in tokens)
+    if fed and _IN_CODE.search(line):  # a here-document is an interpreter's code
+        return True
     words: list[str] = []
     redirected = False
     for token in [*tokens, ";"]:
@@ -111,7 +138,7 @@ def _line_runs(line: str) -> bool:
 def _name(word: str) -> str:
     """The program a word stands for: no folder, extension, version or environment."""
     base = re.sub(r"^[\w-]+:", "", word.rsplit("/", 1)[-1].casefold())
-    return re.split(r"[@=<>~]", base)[0].removesuffix(".exe")
+    return re.sub(r"\.(exe|cmd|bat)$", "", re.split(r"[@=<>~]", base)[0])
 
 
 def _command_runs(words: list[str]) -> bool:
@@ -120,18 +147,24 @@ def _command_runs(words: list[str]) -> bool:
         words = words[1:]
     if not words:
         return False
-    program, arguments = _name(words[0]), words[1:]
+    program, arguments = _name(words[0].removeprefix("@")), words[1:]
     lowered = [word.casefold() for word in arguments]
-    # A glob may stand for the program.
-    if program == "santobot" or (set(program) & set("*?[") and fnmatchcase("santobot", program)):
+    if program == "santobot" or _may_expand_to_santobot(program) or _runs_the_module(arguments):
+        return True
+    if _INTERPRETER.fullmatch(program) and any(
+        _CODE_OPTION.fullmatch(word) and (_IN_CODE.search(code) or _line_runs(code))
+        for word, code in itertools.pairwise(arguments)
+    ):
         return True
     if _PYTHON.fullmatch(program):
         return _python_runs(arguments)
+    if program in _TEXT_RUNNERS:
+        return _line_runs(" ".join(arguments))
     if program in _SHELLS:
         for index, word in enumerate(lowered[:-1]):
             if re.fullmatch(r"-[a-z]*c", word):
                 return _line_runs(arguments[index + 1])
-    if program in ("cmd", "powershell", "pwsh"):
+    if program in _CARRIERS:
         for index, word in enumerate(lowered):
             if word in ("/c", "/k", "-c", "-command"):
                 return _line_runs(" ".join(arguments[index + 1 :]))
@@ -148,11 +181,30 @@ def _command_runs(words: list[str]) -> bool:
             for index, word in enumerate(lowered)
             if word in ("-exec", "-execdir", "-ok", "-okdir")
         )
-    if program == "start":
+    if program in _STARTERS:
         return any(_name(word) == "santobot" for word in arguments)
-    if program in _WRAPPERS | _SHELLS | {"cmd", "powershell", "pwsh"}:
+    if program == "tmux":  # its subcommand comes first, and names of sessions are not programs
+        named = ("-s", "-n", "-t")
+        pairs = itertools.pairwise(["", *arguments])
+        return _carried_runs([word for before, word in pairs if before not in named][1:])
+    if program in _WRAPPERS | _SHELLS | _CARRIERS:
         return _carried_runs(arguments)
     return False
+
+
+def _may_expand_to_santobot(program: str) -> bool:
+    """Whether a glob or a brace expansion in the program's place may stand for it."""
+    pattern = re.sub(r"\{[^}]*\}", "*", program)
+    return bool(set(pattern) & set("*?[")) and fnmatchcase("santobot", pattern)
+
+
+def _runs_the_module(arguments: list[str]) -> bool:
+    """``-m santobot``, whatever program is given it."""
+    return any(
+        (found := re.fullmatch(r"-[A-Za-z]*?m(santobot.*)?", word))
+        and _MODULE.fullmatch(found[1] or following)
+        for word, following in itertools.pairwise([*arguments, ""])
+    )
 
 
 def _python_runs(arguments: list[str]) -> bool:

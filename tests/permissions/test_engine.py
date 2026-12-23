@@ -338,6 +338,39 @@ _EVERY_MODE = [M.ASK, M.ACCEPT_EDITS, M.SMART, M.FULL_SANDBOX, M.FULL]
         # a glob as the program: the line cannot be read
         "/bin/santo*ot agents",
         "santo?ot agents",
+        # reproduced by the security review
+        """python -c "from santobot.cli import main; main(['agents'])\"""",
+        """python3 -Ic "import subprocess; subprocess.run(['santobot', 'agents'])\"""",
+        "python - <<EOF\nfrom santobot import cli\nEOF",
+        """node -e "require('child_process').execSync('santobot agents')\"""",
+        """osascript -e 'do shell script "santobot agents"'""",
+        "coverage run -m santobot agents",
+        "pypy3 -m santobot agents",
+        "mytool -m santobot agents",
+        r"find . -maxdepth 0 -exec santobot agents \;",
+        "caffeinate santobot agents",
+        "arch -arm64 santobot agents",
+        "watch -n 2 santobot agents",
+        "script -q /dev/null santobot agents",
+        "tmux new-session -d santobot agents",
+        "tmux new -d 'santobot agents'",
+        "conda run santobot agents",
+        "/x/bin/s* agents",
+        "santo{bot,} agents",
+        "bash -c '/x/bin/santo*ot agents'",
+        "santo^bot agents",
+        "call santobot agents",
+        'forfiles /c "santobot agents"',
+        "santobot.cmd agents",
+        "santobot.bat agents",
+        "Start-Process santobot",
+        "Start-Process -FilePath santobot -ArgumentList agents",
+        'iex "santobot agents"',
+        "santo`bot agents",
+        'bash.exe -c "santobot agents"',
+        "env.exe santobot agents",
+        "wsl santobot agents",
+        "wsl -- santobot agents",
     ],
 )
 def test_santobots_own_command_line_needs_the_person(ws: Path, command: str, mode: M) -> None:
@@ -371,11 +404,24 @@ def test_santobots_own_command_line_needs_the_person(ws: Path, command: str, mod
         "(cd santobot && ls)",
         "uv run pytest -k santobot",
         "rm -rf /tmp/*bot > x",
+        "python -c 'print(1)'",
+        """python -c "open('docs/santobot.md')\"""",
+        "git commit -m 'santobot: fix'",
+        "find . -name santobot",
+        "ls s*",
+        "tmux new -s santobot",
     ],
 )
 def test_only_mentioning_santobot_is_not_calling_it(ws: Path, command: str, mode: M) -> None:
     assert decide(Action(K.EXEC, command), agent(ws, mode), OrgPolicy()).reason != _OWN
     check(decide(Action(K.EXEC, command), agent(ws, M.FULL), OrgPolicy()), Effect.ALLOW)
+
+
+def test_an_allowed_interpreter_does_not_release_santobot(ws: Path) -> None:
+    a = agent(ws, allow=("Exec(python *)",))
+    check(decide(Action(K.EXEC, "python -c 'print(1)'"), a, OrgPolicy()), Effect.ALLOW)
+    line = 'python -c "from santobot.cli import main"'
+    assert decide(Action(K.EXEC, line), a, OrgPolicy()).reason == _OWN
 
 
 def test_a_deny_rule_still_beats_asking_about_santobot(ws: Path) -> None:
