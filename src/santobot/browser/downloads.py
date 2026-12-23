@@ -44,10 +44,11 @@ _FOLDER = "downloads"
 # Device names of Windows, with or without an extension.
 _RESERVED = re.compile(r"(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9¹²³]) *(\..*)?", re.I)
 # What a downloaded file may keep being: opened by a program a person chooses, run by none.
-# Everything else is renamed, so that no tool loads or runs it for what it is called.
+# Everything else is renamed, so that no tool loads or runs it for what it is called; JSON and
+# Markdown too, as the names that configure tools and instruct agents are without end.
 _PASSIVE = frozenset(
     (
-        *("pdf", "txt", "md", "csv", "tsv", "json", "log", "rtf", "epub", "ics", "vcf"),
+        *("pdf", "txt", "csv", "tsv", "log", "rtf", "epub", "ics", "vcf"),
         *("doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp"),
         *("png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif", "svg"),
         *("mp3", "wav", "m4a", "ogg", "flac", "aac", "opus"),
@@ -57,14 +58,8 @@ _PASSIVE = frozenset(
 )
 # Passive by their extension, and yet read by tools that act on what is in them.
 _LOADED = re.compile(
-    r"(package|package-lock|npm-shrinkwrap|composer|deno|turbo|nx|angular|project|vercel|now|"
-    r"firebase|app|bower|lerna|rush|biome|devcontainer|launch|tasks|settings|mcp|hooks|global|"
-    r"renovate|manifest)\.json"
-    r"|.*(config|rc)(\..*)?\.json"  # tsconfig.build.json, babel.config.json, eslintrc.json
-    r"|composer\.lock|cmakelists\.txt|cmake(user)?presets\.json"
-    r"|(requirements|constraints).*\.txt"
+    r"cmakelists\.txt|(requirements|constraints).*\.txt"
     r"|test.*\.txt"  # pytest runs the examples of these
-    r"|(agents|claude|claude\.local|gemini|skill|conventions|copilot-instructions)\.md"
 )
 _INERT = ".download"
 _LIMIT = "over the limit of {} MB of a file, or of {} MB in the folder"

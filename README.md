@@ -123,9 +123,9 @@ pedem aprovação para escrever (é a exceção documentada): um deny de `Write`
 de `Write`, sua ou da organização, pergunta antes de o arquivo entrar na pasta (se o pedido
 terminar sem resposta, ele é descartado; sem pedido em execução nem pergunta, e são no máximo 3
 perguntas por pedido). Além disso, o SantoBot nunca abre, executa nem descompacta. Só
-documentos, imagens, áudio, vídeo, compactados, `csv`, `json`, `txt` e afins mantêm o nome; o resto
-(sem extensão inclusive) e nomes que ferramentas carregam sozinhas (`package.json`,
-`requirements.txt`, `CLAUDE.md`…) ganham `.download` no fim. Só de
+documentos, imagens, áudio, vídeo, compactados, `csv`, `txt` e afins mantêm o nome; o resto
+(`json`, `md` e sem extensão inclusive) e `.txt` que ferramentas carregam sozinhas
+(`requirements.txt`, `CMakeLists.txt`, `test*.txt`) ganham `.download` no fim. Só de
 página aprovada e de endereço (redirecionamentos incluídos) em site aprovado; `blob:` e `data:` só
 de página aprovada. Um por vez, 100 MB por arquivo e 500 MB na pasta; cada um é auditado com
 endereço, tamanho e SHA-256 (`santo_browser_downloads` lista os últimos). O que ficar 60 s sem avançar é cancelado, e o agente
