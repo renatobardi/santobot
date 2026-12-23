@@ -20,7 +20,8 @@ uv venv && uv pip install -e '.[browser,computer]'
 ```
 
 Extras: `browser` (Playwright, usa o Edge/Chrome já instalado — não baixa navegador), `computer`
-(controle de tela: pyobjc no macOS, pywinauto no Windows), `dev` (pytest, ruff, mypy, pip-licenses).
+(controle de tela: pyobjc no macOS, pywinauto no Windows, libX11/libXtst do sistema no Linux),
+`dev` (pytest, ruff, mypy, pip-licenses).
 
 ## Uso
 
@@ -116,7 +117,7 @@ categorias > allow da org > perguntar.
 
 Regras usam a sintaxe do Devin (`Exec(git status)`, `Read(docs/**)`, `Write(**)`,
 `Fetch(domain:example.com)`, `Mcp(...)`) mais duas do SantoBot: `Browser(domain:…)` e
-`App(<bundle id no macOS | nome do .exe no Windows>)`.
+`App(<bundle id no macOS | nome do .exe no Windows | nome do programa no Linux>)`.
 
 Em `smart`, `full` e `full_sandbox` o SantoBot manda o Devin consultar o app a cada comando de
 shell, para que os deny e a proteção de `~/.santobot` valham de verdade; quem decide é o motor de
@@ -136,6 +137,24 @@ Política da organização: arquivo JSON no formato da config do Devin, mais `{"
 para proibir modos. Lido de `SANTOBOT_ORG_POLICY`, `/Library/Application Support/SantoBot/policy.json`,
 `%ProgramData%\SantoBot\policy.json` ou `/etc/santobot/policy.json`. **Arquivo ilegível bloqueia
 tudo** (falha fechada).
+
+## Controle de tela
+
+Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move`, `_drag`,
+`santo_app_open`, `santo_app_focus` e `santo_window_list`. Precisam do extra `computer`;
+`santobot doctor` diz qual backend está em uso e o que falta.
+
+- **Escopo**: capturar, clicar, digitar, teclar, rolar, mover e arrastar agem no app em primeiro
+  plano, liberado por regra `App(…)` ou por uma aprovação que vale a sessão. Rolar, mover e arrastar
+  exigem que cada ponto tocado seja comprovadamente desse app; arrasto que sai dele é recusado.
+  Atalhos de sistema e cantos da tela são recusados.
+- **Abrir e trocar de app**: só por identificador (bundle id, `.exe`, id de entrada `.desktop` ou
+  nome do programa), nunca caminho, URL ou argumentos. Sem regra, abrir pede aprovação **a cada
+  vez**, e essa aprovação não libera controlar o app.
+- **Listar janelas**: só de apps liberados; títulos passam pela redação de segredos.
+- **macOS**: exige Acessibilidade e Gravação de Tela. **Windows**: apps abertos vêm de *App Paths*
+  ou `System32`. **Linux**: só X11 (libX11, libXtst/XTEST, `gio` para abrir apps); **Wayland não é
+  suportado**; a captura cobre a tela X inteira, com todos os monitores.
 
 ## Desenvolvimento
 
@@ -166,8 +185,8 @@ Não verificado:
   perfil do usuário. Não há sandbox.
 - **Linux em máquina real** (inclusive o sandbox fora do macOS): passa no CI, nunca rodou com o
   Devin de verdade.
-- **Eventos reais de mouse/teclado** e a leitura da janela sob o ponteiro no macOS: testados só com
-  backends falsos. Exigem permissão de Acessibilidade e Gravação de Tela.
+- **Controle de tela em tela real** (macOS, Windows e Linux/X11): eventos de mouse/teclado, janela
+  sob o ponteiro, listar, abrir e trocar de app foram testados só com backends e bibliotecas falsas.
 - A **tabela de política da organização do Devin** não é exposta pelo CLI; o SantoBot aplica só o
   arquivo de política próprio e o que o Devin recusar em tempo de execução. Consequência: uma regra
   **ask de comando** que exista só na política do Devin (nuvem) é respondida automaticamente em modo
@@ -180,8 +199,13 @@ Segurança — riscos residuais aceitos nesta versão:
   teto de 20 turnos por origem, mas o conteúdo de uma mensagem ainda pode influenciar quem a lê.
 - **Navegador**: o escopo vale para navegação e sub-recursos HTTP; WebSockets e nomes DNS que
   resolvem para 127.0.0.1 não são interceptados.
-- **Tela**: o escopo é o app em primeiro plano e a janela sob o clique; atalhos de sistema são
-  recusados. Não há isolamento real — use `App(...)` com parcimônia.
+- **Tela**: o escopo é o app em primeiro plano e a janela sob o ponto; atalhos de sistema são
+  recusados (a lista não cobre os que você personalizou). Não há isolamento real — use `App(...)`
+  com parcimônia. Liberar terminal ou lançador de programas equivale a liberar o shell.
+- **Tela no Linux**: o dono de uma janela vem de `_NET_WM_PID`, que o próprio app declara — um app X11
+  hostil pode se passar por outro. Janela remota (`ssh -X`) pode ser atribuída a um processo local.
+  Apps Java, Flatpak, Snap ou Python aparecem pelo nome do executável (`java`, `python3`…), e
+  `App(python3)` libera todos eles. Digitar caracteres fora do layout remapeia uma tecla livre.
 - **Token da bridge** fica no ambiente do processo MCP: outro processo do mesmo usuário pode lê-lo.
   Ele é trocado a cada início, revogado ao parar e só vale enquanto o agente tem tarefa em execução.
 - **Regras de shell** são análise de texto: expansão de chaves (`{a,b}`), escapes `$'\x..'` e
