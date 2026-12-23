@@ -416,5 +416,7 @@ async def test_several_tabs_show_one_notice(watched: Site, context: Any) -> None
         await until(page, "window.shown.length === 1")
     tags = [await page.evaluate("window.shown[0].tag") for page in pages]
     assert tags[0] and tags[0] == tags[1]
-    assert await pages[0].evaluate("Object.keys(JSON.parse(localStorage['test.kept']))") == [tags[0]]
+    assert await pages[0].evaluate("Object.keys(JSON.parse(localStorage['test.kept']))") == [
+        tags[0]
+    ]
     asking.cancel()
