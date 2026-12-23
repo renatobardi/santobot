@@ -209,7 +209,8 @@ def site() -> Iterator[Site]:
             pages["/landed"] = (
                 "<style>body{margin:0}button{width:100vw;height:100vh}</style><button id=in>0"
                 "</button><script>for (const kind of ['mouseup','keydown']) addEventListener("
-                "kind, () => document.querySelector('#in').textContent++)</script>"
+                "kind, e => ['Control','Shift','Meta'].includes(e.key) ||"
+                " document.querySelector('#in').textContent++)</script>"  # presses, not keys held
             )
             pages["/flicker"] = (
                 "<title>Flicker</title><body style=margin:0>"
