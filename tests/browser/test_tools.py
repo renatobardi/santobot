@@ -1117,3 +1117,15 @@ async def test_an_agent_cannot_insist_on_the_person(world: World, agents: AgentS
         assert await ask(refuse=False) == "handed back"
     with pytest.raises(ToolError, match="at most 3"):
         await ask(refuse=False)
+
+
+async def test_the_setting_waits_its_turn_behind_a_takeover(manager: BrowserManager) -> None:
+    changed: list[str] = []
+    async with manager.control("alpha").switching:
+        switch = asyncio.create_task(
+            manager.while_the_agents("alpha", lambda: changed.append("stored"))
+        )
+        await asyncio.sleep(0.05)
+        assert not switch.done() and not changed
+    await switch
+    assert changed == ["stored"]

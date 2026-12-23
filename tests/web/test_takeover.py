@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -84,7 +85,7 @@ async def test_the_person_takes_the_browser_and_hands_it_back(ana: Site) -> None
     assert taken.status == 200 and taken.text.lstrip().startswith('<section id="navegador"')
     assert "Com você" in taken.text and "Devolver ao agente" in taken.text
     assert "Assumir o navegador" not in taken.text
-    back = await change(ana, "return")
+    back = await change(ana, "return", takeover="1")
     assert "Com o agente" in back.text and holder(ana) == "agent"
     # Without HTMX the page comes again.
     assert (await ana.post("/agents/ana/browser/take")).status == 303
@@ -118,7 +119,7 @@ async def test_the_panel_says_what_happened_to_the_pages(ana: Site) -> None:
     ana.core.agents.set_browser_hidden("ana", True)
     assert "reabre com janela" in (await ana.get("/agents/ana")).text
     assert "recarregadas" in (await change(ana, "take")).text
-    assert "espera até ela ser enviada ou limpa" in (await change(ana, "return")).text
+    assert "espera até ela ser enviada ou limpa" in (await change(ana, "return", takeover="1")).text
 
 
 async def test_a_long_wait_is_shown(ana: Site) -> None:
@@ -217,3 +218,21 @@ async def test_no_address_is_shown_once_the_person_has_the_browser(
         page = (await ana.get(path)).text
         assert "login.example.com" not in page and "O navegador está em" not in page
     assert CHECK in (await ana.get("/agents/ana")).text
+
+
+async def test_a_hand_back_of_an_earlier_takeover_does_nothing(ana: Site) -> None:
+    def number(reply: Reply) -> str:
+        found = re.search(r'name="takeover" value="(\d+)"', reply.text)
+        assert found, reply.text
+        return found[1]
+
+    first = number(await change(ana, "take"))
+    await change(ana, "return", takeover=first)
+    second = number(await change(ana, "take"))
+    assert second != first
+    for stale in ({"takeover": first}, {}):  # a form of an old page, in another tab
+        reply = await change(ana, "return", **stale)
+        assert reply.status == 200 and holder(ana) == "person"
+        assert number(reply) == second  # it is refreshed
+    await change(ana, "return", takeover=second)
+    assert holder(ana) == "agent"

@@ -176,11 +176,12 @@ class Core:
         )
 
     async def set_browser_hidden(self, agent_id: str, hidden: bool) -> None:
-        if not self.browser.control(agent_id).free:
-            raise ValueError("devolva o navegador ao agente antes de mudar a opção")
-        self.agents.set_browser_hidden(agent_id, hidden)
-        self.audit.record("agent.browser_changed", agent_id=agent_id, payload={"hidden": hidden})
-        await self.browser.restart(agent_id)
+        def store() -> None:
+            self.agents.set_browser_hidden(agent_id, hidden)
+            payload = {"hidden": hidden}
+            self.audit.record("agent.browser_changed", agent_id=agent_id, payload=payload)
+
+        await self.browser.while_the_agents(agent_id, store)
 
     def set_categories(self, agent_id: str, categories: Iterable[str]) -> None:
         chosen = sorted(set(categories))

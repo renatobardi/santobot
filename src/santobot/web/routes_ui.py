@@ -673,9 +673,11 @@ async def take_browser(request: Request, core: CoreDep, agent_id: str, page: Tex
 
 
 @router.post("/agents/{agent_id}/browser/return")
-async def return_browser(request: Request, core: CoreDep, agent_id: str) -> Response:
+async def return_browser(
+    request: Request, core: CoreDep, agent_id: str, takeover: Annotated[int, Form()] = 0
+) -> Response:
     _agent(core, agent_id)
-    await core.browser.hand_back(agent_id)
+    await core.browser.hand_back(agent_id, takeover)  # an old one only refreshes the panel
     return _browser_changed(request, core, agent_id, "")
 
 

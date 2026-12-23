@@ -103,6 +103,7 @@ class TakeoverState:
     reloaded: bool  # a hidden browser was opened again to be seen
     reminded: bool  # it has been long with the person
     sealed: bool  # handed back with a password filled in, which the agent waits out
+    number: int  # of the latest takeover: a hand-back names the one it means
     host: str  # where the tab of the waiting request is, said by us; none once the person has it
 
 
@@ -194,6 +195,7 @@ class BrowserManager:
         # agent_id -> the turn, how many requests it made in it, and whether one was refused
         self._asked: dict[str, tuple[object, int, bool]] = {}
         self._since: dict[str, float] = {}
+        self._takeovers: Counter[str] = Counter()  # never reset: an old page holds old numbers
         self._reminders: dict[str, asyncio.TimerHandle] = {}
         self._reloaded: set[str] = set()
         self._reminded: set[str] = set()
@@ -220,6 +222,7 @@ class BrowserManager:
             agent_id in self._reloaded,
             agent_id in self._reminded,
             agent_id in self._sealed,
+            self._takeovers[agent_id],
             self.request_host(agent_id),
         )
 
@@ -261,6 +264,7 @@ class BrowserManager:
                 control.release()
                 raise
             control.holder = "person"
+            self._takeovers[agent_id] += 1
             self._sealed.discard(agent_id)
             self._reminded.discard(agent_id)
             self._reloaded.discard(agent_id)
@@ -271,11 +275,14 @@ class BrowserManager:
             self._reminders[agent_id] = loop.call_later(self.remind_s, self._remind, agent_id)
             self._record("browser.taken", agent_id, {"asked": request is not None})
 
-    async def hand_back(self, agent_id: str) -> None:
-        """The agent has its browser again; whoever waited goes on."""
+    async def hand_back(self, agent_id: str, number: int | None = None) -> None:
+        """The agent has its browser again; whoever waited goes on. With the ``number`` of a
+        takeover that is over, nothing happens: it was asked from an old page.
+        """
         control = self.control(agent_id)
         async with control.switching:
-            if control.holder != "person":
+            stale = number is not None and number != self._takeovers[agent_id]
+            if control.holder != "person" or stale:
                 return
             control.holder = "returning"
             session = self._sessions.get(agent_id)
@@ -702,6 +709,17 @@ class BrowserManager:
         self._hosts.pop(agent_id, None)
         if interrupts:
             self._changes[agent_id] += 1
+
+    async def while_the_agents(self, agent_id: str, change: Callable[[], None]) -> None:
+        """Make a ``change`` that closes the agent's browser, never under a person's hands:
+        no takeover starts before it is done. ``ValueError`` if the agent does not have it.
+        """
+        control = self.control(agent_id)
+        async with control.switching:
+            if not control.free:
+                raise ValueError("devolva o navegador ao agente antes de mudar a opção")
+            change()
+            await self.restart(agent_id)
 
     async def restart(self, agent_id: str) -> None:
         """Close the agent's browser: the next one opens as the setting now says."""

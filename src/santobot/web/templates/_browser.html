@@ -28,6 +28,7 @@
   <p class="notice warn">Faz tempo que o navegador está com você. Devolva quando terminar.</p>
   {% endif %}
   <form {{ ui.posts(base ~ "/return", "navegador") }}>
+    <input type="hidden" name="takeover" value="{{ browser.number }}">
     <button class="primary">Devolver ao agente</button>
   </form>
   {% else %}
