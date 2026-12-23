@@ -10,6 +10,7 @@ from santobot.permissions.rules import (
     Rule,
     RuleKind,
     RuleSyntaxError,
+    narrowest_rule,
     parse_rule,
     rule_blocks,
     rule_matches,
@@ -342,3 +343,36 @@ def test_allow_does_not_get_wider_with_the_other_names(rule: str) -> None:
 
 def test_names_do_not_change_what_an_action_is() -> None:
     assert Action(RuleKind.APP, "com.apple.TextEdit") == TEXTEDIT
+
+
+# --- launching is not controlling ---------------------------------------------------------------
+
+
+def opening(target: str, *aliases: str) -> Action:
+    return Action(RuleKind.OPEN, target, aliases)
+
+
+def test_an_open_rule_is_understood() -> None:
+    assert parse_rule("Open(com.apple.Notes)").text == "Open(com.apple.Notes)"
+
+
+@pytest.mark.parametrize("rule", ["Open(com.apple.Notes)", "Open(*)"])
+def test_open_allows_launching_and_nothing_else(rule: str) -> None:
+    assert rule_matches(parse_rule(rule), opening("com.apple.Notes"))
+    assert not rule_matches(parse_rule(rule), Action(RuleKind.APP, "com.apple.Notes"))
+    assert not rule_blocks(parse_rule(rule), Action(RuleKind.APP, "com.apple.Notes"))
+
+
+@pytest.mark.parametrize("rule", ["App(com.apple.Notes)", "App(*)"])
+def test_allowing_control_never_allows_launching(rule: str) -> None:
+    assert not rule_matches(parse_rule(rule), opening("com.apple.Notes"))
+
+
+@pytest.mark.parametrize("rule", ["App(Notes)", "Open(Notes)", "App(*)"])
+def test_denying_the_app_or_its_launch_blocks_launching(rule: str) -> None:
+    assert rule_blocks(parse_rule(rule), opening("com.apple.Notes", "Notes"))
+
+
+def test_the_standing_rule_of_a_launch_is_an_open_rule() -> None:
+    rule = narrowest_rule(opening("com.apple.Notes", "Notes"))
+    assert rule is not None and rule.text == "Open(com.apple.Notes)"

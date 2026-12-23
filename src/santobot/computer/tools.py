@@ -10,8 +10,9 @@ window that is not the approved app's (Dock, menu bar, another app), whenever th
 tell. Moving, scrolling and dragging are stricter: every point they touch must be known to be the
 approved app's, and the screen corners are refused (hot corners act on the system).
 
-Opening and focusing ask about the application named, never a path, URL or argument. Opening asks
-on every call that no rule allows, and does not by itself approve controlling the application.
+Opening and focusing ask about the application named, never a path, URL or argument. Launching is
+an action of its own, ``Open(<app>)``: it is asked on every call that no such rule allows, and
+neither it nor ``App(<app>)`` allows the other. Denying ``App(<app>)`` also denies opening it.
 
 Approval of an app is not approval of what is on its screen: the SantoBot approvals panel must
 never be approvable by such a click, since an agent allowed to use a browser app could otherwise
@@ -60,9 +61,10 @@ _MAX_WINDOWS = 100
 _MAX_TITLE = 200
 _APP_NOTE = (
     " app is a bundle id on macOS, an exe name such as notepad.exe on Windows, a desktop entry "
-    "id or program name on Linux. Never a path, a URL, a document or arguments. Apps without "
-    "an App(...) permission rule wait for human approval."
+    "id or program name on Linux. Never a path, a URL, a document or arguments."
 )
+_OPEN_NOTE = " Apps without an Open(...) permission rule wait for human approval."
+_FOCUS_NOTE = " Apps without an App(...) permission rule wait for human approval."
 _SCOPE_NOTE = (
     " Acts on the application in front; apps without an App(...) permission rule (bundle id "
     "on macOS, exe name on Windows, program name on Linux) wait for human approval, once per "
@@ -71,8 +73,8 @@ _SCOPE_NOTE = (
 )
 
 
-def _app_action(app: AppInfo) -> Action:
-    return Action(RuleKind.APP, app.target, app.names)
+def _app_action(app: AppInfo, kind: RuleKind = RuleKind.APP) -> Action:
+    return Action(kind, app.target, app.names)
 
 
 class _ForeignPointError(ToolError):
@@ -201,7 +203,7 @@ class ComputerController:
         label = app.name if app.name == target else f"{app.name} ({target})"
         await self._gate.require(
             agent_id,
-            _app_action(app),
+            _app_action(app, RuleKind.OPEN),
             title=f"Abrir o app {label}",
             detail={"app": app.name, "bundle_id": app.bundle_id, "action": "santo_app_open"},
         )
@@ -520,13 +522,13 @@ def register_computer_tools(registry: ToolRegistry, controller: ComputerControll
     app_tools = (
         (
             "santo_app_open",
-            "Open an installed application.",
+            "Open an installed application." + _OPEN_NOTE,
             _schema({"app": identifier}, "app"),
             controller.open_app,
         ),
         (
             "santo_app_focus",
-            "Bring an application that is already open to the front.",
+            "Bring an application that is already open to the front." + _FOCUS_NOTE,
             _schema({"app": identifier}, "app"),
             controller.focus_app,
         ),

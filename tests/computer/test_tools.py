@@ -789,7 +789,8 @@ async def test_app_tools(rig: Rig, name: str, verb: str, title: str, result: str
     before = time.monotonic()
     assert await rig.call(name, {"app": "com.apple.Notes"}) == result
     [(_, action, asked, detail)] = rig.gate.calls
-    assert action == Action(RuleKind.APP, "com.apple.Notes")
+    kind = RuleKind.OPEN if verb == "open" else RuleKind.APP
+    assert action == Action(kind, "com.apple.Notes")
     assert asked == title
     assert detail["action"] == name and detail["app"] == "Notes"
     assert rig.backend.events == [(verb, "com.apple.Notes")]

@@ -27,6 +27,7 @@ class RuleKind(StrEnum):
     FETCH = "Fetch"
     BROWSER = "Browser"
     APP = "App"
+    OPEN = "Open"
     MCP = "Mcp"
 
 
@@ -407,7 +408,7 @@ def rule_matches(rule: Rule, action: Action, *, workspace: Path | None = None) -
         case RuleKind.FETCH | RuleKind.BROWSER:
             host = _host(target)
             return host is not None and _domain_matches(pattern, host)
-        case RuleKind.APP:
+        case RuleKind.APP | RuleKind.OPEN:
             return pattern == "*" or target.casefold() == pattern.casefold()
         case RuleKind.MCP:
             return fnmatchcase(target, pattern)
@@ -415,7 +416,9 @@ def rule_matches(rule: Rule, action: Action, *, workspace: Path | None = None) -
 
 def rule_blocks(rule: Rule, action: Action, *, workspace: Path | None = None) -> bool:
     """Fail-closed match for deny and ask rules."""
-    if rule.kind is not action.kind:
+    # Whoever denies an application denies launching it too; the reverse does not follow.
+    covers_launch = rule.kind is RuleKind.APP and action.kind is RuleKind.OPEN
+    if rule.kind is not action.kind and not covers_launch:
         return False
     pattern, target = rule.pattern, action.target
     match rule.kind:
@@ -426,7 +429,7 @@ def rule_blocks(rule: Rule, action: Action, *, workspace: Path | None = None) ->
         case RuleKind.FETCH | RuleKind.BROWSER:
             host = _host(target)
             return host is None or _domain_matches(pattern, host)
-        case RuleKind.APP:
+        case RuleKind.APP | RuleKind.OPEN:
             names = (target, *action.aliases)
             return pattern == "*" or _app_name(pattern) in {_app_name(name) for name in names}
         case RuleKind.MCP:

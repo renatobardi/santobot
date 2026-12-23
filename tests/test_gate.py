@@ -299,3 +299,18 @@ async def test_a_denial_by_name_holds_for_the_bundle_id_even_in_full_mode(world:
 async def test_an_allow_by_name_still_does_not_release_the_bundle_id(world: World) -> None:
     world.agents.add_rule("ana", "allow", "App(TextEdit)")
     assert not world.gate.allows("ana", Action(RuleKind.APP, "com.apple.TextEdit", ("TextEdit",)))
+
+
+async def test_control_and_launch_are_released_apart(world: World) -> None:
+    control = Action(RuleKind.APP, "com.apple.Notes")
+    launch = Action(RuleKind.OPEN, "com.apple.Notes")
+    world.agents.add_rule("ana", "allow", "App(com.apple.Notes)")
+    assert world.gate.allows("ana", control) and not world.gate.allows("ana", launch)
+
+
+async def test_approve_always_on_a_launch_offers_the_open_rule(world: World) -> None:
+    task = await start(world, Action(RuleKind.OPEN, "com.apple.Notes"))
+    [approval] = world.approvals.pending()
+    assert approval.rule == "Open(com.apple.Notes)"
+    assert world.approvals.standing_rule(approval.id) == "Open(com.apple.Notes)"
+    task.cancel()

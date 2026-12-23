@@ -170,8 +170,11 @@ Precedência: deny da org > deny do agente > ask da org > ask do agente > modo >
 categorias > allow da org > perguntar.
 
 Regras usam a sintaxe do Devin (`Exec(git status)`, `Read(docs/**)`, `Write(**)`,
-`Fetch(domain:example.com)`, `Mcp(...)`) mais duas do SantoBot: `Browser(domain:…)` e
-`App(<bundle id no macOS | nome do .exe no Windows | nome do programa no Linux>)`.
+`Fetch(domain:example.com)`, `Mcp(...)`) mais três do SantoBot: `Browser(domain:…)`,
+`App(<bundle id no macOS | nome do .exe no Windows | nome do programa no Linux>)` para controlar um
+app e `Open(<bundle id | nome do .exe | id da entrada .desktop>)` para abri-lo. Permitir um nunca
+permite o outro. Deny e ask casam com qualquer nome do app (nome, bundle id, arquivo, programa), e
+um deny/ask de `App(…)` vale também para abrir; allow exige o identificador exato.
 
 Em `smart`, `full` e `full_sandbox` o SantoBot manda o Devin consultar o app a cada comando de
 shell, para que os deny e a proteção de `~/.santobot` valham de verdade; quem decide é o motor de
@@ -205,8 +208,8 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
   exigem que cada ponto tocado seja comprovadamente desse app; arrasto que sai dele é recusado.
   Atalhos de sistema e cantos da tela são recusados.
 - **Abrir e trocar de app**: só por identificador (bundle id, `.exe`, id de entrada `.desktop` ou
-  nome do programa), nunca caminho, URL ou argumentos. Sem regra, abrir pede aprovação **a cada
-  vez**, e essa aprovação não libera controlar o app.
+  nome do programa), nunca caminho, URL ou argumentos. Sem regra `Open(…)`, abrir pede aprovação
+  **a cada vez**, e essa aprovação não libera controlar o app.
 - **Listar janelas**: só de apps liberados; títulos passam pela redação de segredos.
 - **macOS**: exige Acessibilidade e Gravação de Tela. **Windows**: apps abertos vêm de *App Paths*
   ou `System32`. **Linux**: só X11 (libX11, libXtst/XTEST, `gio` para abrir apps); **Wayland não é
