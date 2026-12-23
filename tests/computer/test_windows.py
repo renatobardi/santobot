@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import pytest
 
 from santobot.computer import windows
-from santobot.computer.backend import AppInfo, ComputerUnavailable
+from santobot.computer.backend import AppInfo, ComputerUnavailable, ScreenWindow, WindowInfo
 
 
 class FakeNative:
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []
+        self.environments: list[dict[str, str]] = []
+        self.released: list[int] = []  # how many calls had been made at each release
         self.process: str | None = "notepad.exe"
         self.under_pointer: str | None = "explorer.exe"
+        self.installed = {"notepad.exe": r"C:\Windows\System32\notepad.exe"}
+        self.window_list: list[tuple[int, str, str]] = [
+            (7, "Code.exe", "main.py"),
+            (9, "notepad.exe", "a.txt - Notepad"),
+        ]
+        self.may_activate = True
+        self.trusted = True
 
     def window_process_name_at(self, x: int, y: int) -> str | None:
         return self.under_pointer
@@ -24,6 +34,39 @@ class FakeNative:
 
     def double_click(self, button: str, coords: tuple[int, int]) -> None:
         self.calls.append(("double_click", button, coords))
+
+    def release_modifiers(self) -> None:
+        self.released.append(len(self.calls))
+
+    def move(self, coords: tuple[int, int]) -> None:
+        self.calls.append(("move", coords))
+
+    def press(self, coords: tuple[int, int]) -> None:
+        self.calls.append(("press", coords))
+
+    def release(self, coords: tuple[int, int]) -> None:
+        self.calls.append(("release", coords))
+
+    def wheel(self, delta: int, *, horizontal: bool) -> None:
+        self.calls.append(("wheel", delta, horizontal))
+
+    def executable(self, name: str) -> tuple[str, bool] | None:
+        path = self.installed.get(name.casefold())
+        return None if path is None else (path, self.trusted)
+
+    def start(self, path: str, environment: dict[str, str]) -> None:
+        self.calls.append(("start", path))
+        self.environments.append(environment)
+
+    def stacked(self) -> list[tuple[str | None, tuple[int, int, int, int] | None]]:
+        return [("Code.exe", (0, 0, 10, 10)), (None, (0, 0, 5, 5)), ("notepad.exe", None)]
+
+    def windows(self) -> list[tuple[int, str, str]]:
+        return self.window_list
+
+    def activate(self, window: int) -> bool:
+        self.calls.append(("activate", window))
+        return self.may_activate
 
     def send_keys(self, keys: str, *, vk_packet: bool) -> None:
         self.calls.append(("send_keys", keys, vk_packet))
@@ -145,3 +188,245 @@ def test_system_shortcuts(key: str, modifiers: list[str]) -> None:
 )
 def test_app_shortcuts(key: str, modifiers: list[str]) -> None:
     assert not windows.WindowsBackend(FakeNative()).is_system_shortcut(key, modifiers)
+
+
+@pytest.mark.parametrize(
+    ("direction", "delta", "horizontal"),
+    [("up", 360, False), ("down", -360, False), ("right", 360, True), ("left", -360, True)],
+)
+def test_scroll(direction: str, delta: int, horizontal: bool) -> None:
+    native = FakeNative()
+    windows.WindowsBackend(native).scroll(3, 4, direction, 3)
+    assert native.calls == [("move", (3, 4)), ("wheel", delta, horizontal)]
+
+
+def test_move_and_drag() -> None:
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    backend.move(1, 1)
+    backend.drag([(1, 2), (3, 4), (5, 6)], 0.0)
+    assert native.calls == [
+        ("move", (1, 1)),
+        ("press", (1, 2)),
+        ("move", (3, 4)),
+        ("move", (5, 6)),
+        ("release", (5, 6)),
+    ]
+
+
+def test_drag_releases_the_button_if_it_fails_midway() -> None:
+    native = FakeNative()
+
+    def failing(coords: tuple[int, int]) -> None:
+        raise RuntimeError("boom")
+
+    native.move = failing  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        windows.WindowsBackend(native).drag([(1, 2), (3, 4)], 0.0)
+    assert native.calls == [("press", (1, 2)), ("release", (1, 2))]
+
+
+def test_open_a_resolved_executable() -> None:
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    notepad = backend.resolve_app("NotePad.exe")
+    assert notepad.app == AppInfo("notepad.exe", None)
+    assert notepad.path == r"C:\Windows\System32\notepad.exe"
+    native.installed = {}  # nothing is looked up again
+    backend.launch_app(notepad)
+    assert native.calls == [("start", r"C:\Windows\System32\notepad.exe")]
+
+
+@pytest.mark.parametrize("identifier", ["notepad", "report.pdf", "run.bat", "a.exe.lnk", ".exe"])
+def test_only_executable_names(identifier: str) -> None:
+    backend = windows.WindowsBackend(FakeNative())
+    for find in (backend.resolve_app, backend.running_app):
+        with pytest.raises(ValueError, match=r"\.exe"):
+            find(identifier)
+
+
+def test_unknown_executable() -> None:
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    with pytest.raises(ValueError, match="não encontrado"):
+        backend.resolve_app("nope.exe")
+    with pytest.raises(ValueError, match="não está aberto"):
+        backend.running_app("nope.exe")
+    assert native.calls == []
+
+
+def test_focus_a_running_app() -> None:
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    notepad = backend.running_app("NOTEPAD.EXE")
+    assert notepad.app == AppInfo("notepad.exe", None)
+    backend.focus_app(notepad)
+    assert native.calls == [("activate", 9)]
+    native.may_activate = False
+    with pytest.raises(ComputerUnavailable, match="não deixou"):
+        backend.focus_app(notepad)
+
+
+def test_a_window_handle_reused_by_another_process_is_not_focused() -> None:
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    notepad = backend.running_app("notepad.exe")
+    native.window_list = [(9, "other.exe", "x"), (10, "notepad.exe", "y")]
+    with pytest.raises(ComputerUnavailable):
+        backend.focus_app(notepad)
+    assert native.calls == []
+
+
+def resolve(
+    name: str, *, machine: str | None = None, user: str | None = None, files: Sequence[str] = ()
+) -> tuple[str, bool] | None:
+    registered = {"HKLM": machine, "HKCU": user}
+    return windows.resolve_executable(
+        name,
+        lambda hive: registered[hive],
+        [r"C:\Windows\System32", r"C:\Windows"],
+        lambda path: path in files,
+    )
+
+
+def test_resolves_app_paths_and_system_directories_only() -> None:
+    system = r"C:\Windows\System32\app.exe"
+    installed = r"C:\Program Files\App\app.exe"
+    mine = r"C:\Users\me\app.exe"
+    assert resolve("app.exe", files=[system]) == (system, True)
+    machine = resolve("app.exe", machine=f'"{installed}"', files=[system, installed])
+    assert machine == (installed, True)
+    # What the user (or an agent) may write never shadows the system, and needs a person.
+    assert resolve("app.exe", user=mine, files=[system, mine]) == (system, True)
+    assert resolve("app.exe", user=mine, files=[mine]) == (mine, False)
+    assert resolve("app.exe") is None
+
+
+def test_an_entry_of_the_current_user_only_is_always_asked() -> None:
+    native = FakeNative()
+    native.trusted = False
+    resolved = windows.WindowsBackend(native).resolve_app("notepad.exe")
+    assert resolved.ask_reason is not None
+    assert resolved.files == (resolved.path,)
+
+
+@pytest.mark.parametrize(
+    "entry", [r"C:\tools\other.exe", r"app.exe", r"tools\app.exe", r"\\server\share\app.exe"]
+)
+def test_registered_path_must_be_local_absolute_and_of_that_name(entry: str) -> None:
+    assert resolve("app.exe", machine=entry, files=[entry]) is None
+
+
+def test_list_windows() -> None:
+    assert windows.WindowsBackend(FakeNative()).list_windows() == [
+        WindowInfo(AppInfo("Code.exe", None), "main.py"),
+        WindowInfo(AppInfo("notepad.exe", None), "a.txt - Notepad"),
+    ]
+
+
+def test_the_name_without_the_extension_is_an_alias() -> None:
+    backend = windows.WindowsBackend(FakeNative())
+    for app in (
+        backend.frontmost_app(),
+        backend.resolve_app("notepad.exe").app,
+        backend.running_app("notepad.exe").app,
+        backend.list_windows()[1].app,
+    ):
+        assert app.aliases == ("notepad",)
+
+
+def test_terminals_and_the_like_are_always_asked_about() -> None:
+    assert (
+        set(
+            (
+                "cmd.exe",
+                "powershell.exe",
+                "windowsterminal.exe",
+                "wscript.exe",
+                "logoff.exe",
+                "shutdown.exe",
+                "regedit.exe",
+            )
+        )
+        <= windows.WindowsBackend.always_ask
+    )
+    assert all(name == name.casefold() for name in windows.WindowsBackend.always_ask)
+
+
+def test_drag_stops_where_the_check_refuses() -> None:
+    posted: list[tuple[int, int]] = []
+
+    def check(point: tuple[int, int]) -> None:
+        posted.append(point)
+        if point == (3, 3):
+            raise LookupError(point)
+
+    with pytest.raises(LookupError):
+        windows.WindowsBackend(FakeNative()).drag([(1, 1), (2, 2), (3, 3)], 0.0, check)
+    assert (3, 3) in posted
+
+
+def test_where_lookups_run() -> None:
+    assert windows.WindowsBackend.threaded_lookups is False
+
+
+SYNTHETIC: list[Callable[[windows.WindowsBackend], None]] = [
+    lambda b: b.click(1, 1),
+    lambda b: b.click(1, 1, double=True),
+    lambda b: b.move(1, 1),
+    lambda b: b.scroll(1, 1, "up", 1),
+    lambda b: b.drag([(1, 1), (2, 2)], 0.0),
+    lambda b: b.type_text("a"),
+    lambda b: b.press_key("a", ["ctrl"]),
+]
+
+
+@pytest.mark.parametrize("act", SYNTHETIC)
+def test_held_modifiers_are_released_before_every_event(
+    act: Callable[[windows.WindowsBackend], None],
+) -> None:
+    native = FakeNative()
+    act(windows.WindowsBackend(native))
+    assert native.released[0] == 0
+
+
+def test_which_keys_are_released() -> None:
+    assert windows.modifier_releases(lambda key: False) == []
+    shift, ctrl, alt, win = 0xA0, 0xA3, 0xA4, 0x5B
+    assert windows.modifier_releases({shift, ctrl}.__contains__) == [(shift, False), (ctrl, False)]
+    # Letting Alt or Windows go alone opens a menu: an unassigned key in between prevents it.
+    assert windows.modifier_releases({alt, win}.__contains__) == [
+        (0xE8, True),
+        (0xE8, False),
+        (alt, False),
+        (win, False),
+    ]
+
+
+def test_apps_are_started_with_a_clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SANTOBOT_HOME", "/x")
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    backend.launch_app(backend.resolve_app("notepad.exe"))
+    [environment] = native.environments
+    assert environment and not {"SANTOBOT_HOME", "OPENAI_API_KEY"} & set(environment)
+
+
+def test_the_process_gets_no_arguments_and_only_that_environment() -> None:
+    seen: list[tuple[Any, dict[str, Any]]] = []
+    windows.spawn(
+        r"C:\Windows\notepad.exe", {"A": "1"}, popen=lambda argv, **kw: seen.append((argv, kw))
+    )
+    [(argv, options)] = seen
+    assert argv == [r"C:\Windows\notepad.exe"]
+    assert options["env"] == {"A": "1"} and options["cwd"] == r"C:\Windows"
+    assert options.get("shell", False) is False
+
+
+def test_screen_windows() -> None:
+    assert windows.WindowsBackend(FakeNative()).screen_windows() == [
+        ScreenWindow("Code.exe", (0, 0, 10, 10)),
+        ScreenWindow(None, (0, 0, 5, 5)),
+        ScreenWindow("notepad.exe", None),
+    ]

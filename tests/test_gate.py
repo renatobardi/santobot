@@ -256,7 +256,7 @@ async def test_an_ask_rule_for_a_tool_holds_in_full_mode(world: World, by_org: b
 
 
 async def test_tools_that_ask_by_themselves_are_not_asked_twice(world: World) -> None:
-    for tool in ("santo_browser_open", "santo_screen_click"):
+    for tool in ("santo_browser_open", "santo_screen_click", "santo_app_open"):
         await (await call(world, f"mcp__santobot__{tool}"))
     assert world.approvals.recent() == []
 
@@ -275,3 +275,67 @@ async def test_a_request_can_become_a_rule_unless_something_else_asks(world: Wor
     [approval] = world.approvals.pending()
     assert world.approvals.standing_rule(approval.id) is None
     task.cancel()
+
+
+def test_allows_is_what_passes_without_asking(world: World) -> None:
+    action = Action(RuleKind.APP, "com.apple.Notes")
+    assert not world.gate.allows("ana", action)
+    world.agents.add_rule("ana", "allow", "App(com.apple.Notes)")
+    assert world.gate.allows("ana", action)
+    world.org = OrgPolicy(deny=(parse_rule("App(com.apple.Notes)"),))
+    assert not world.gate.allows("ana", action)
+    assert world.approvals.recent() == []
+
+
+async def test_a_denial_by_name_holds_for_the_bundle_id_even_in_full_mode(world: World) -> None:
+    world.mode = PermissionMode.FULL
+    world.agents.add_rule("ana", "deny", "App(TextEdit)")
+    action = Action(RuleKind.APP, "com.apple.TextEdit", ("TextEdit",))
+    assert world.gate.denies("ana", action)
+    with pytest.raises(ToolError):
+        await world.gate.require("ana", action, title="t")
+
+
+async def test_an_allow_by_name_still_does_not_release_the_bundle_id(world: World) -> None:
+    world.agents.add_rule("ana", "allow", "App(TextEdit)")
+    assert not world.gate.allows("ana", Action(RuleKind.APP, "com.apple.TextEdit", ("TextEdit",)))
+
+
+async def test_control_and_launch_are_released_apart(world: World) -> None:
+    control = Action(RuleKind.APP, "com.apple.Notes")
+    launch = Action(RuleKind.OPEN, "com.apple.Notes")
+    world.agents.add_rule("ana", "allow", "App(com.apple.Notes)")
+    assert world.gate.allows("ana", control) and not world.gate.allows("ana", launch)
+
+
+async def test_approve_always_on_a_launch_offers_the_open_rule(world: World) -> None:
+    task = await start(world, Action(RuleKind.OPEN, "com.apple.Notes"))
+    [approval] = world.approvals.pending()
+    assert approval.rule == "Open(com.apple.Notes)"
+    assert world.approvals.standing_rule(approval.id) == "Open(com.apple.Notes)"
+    task.cancel()
+
+
+@pytest.mark.parametrize("mode", [PermissionMode.ASK, PermissionMode.FULL])
+async def test_ask_always_beats_modes_and_allow_rules(world: World, mode: PermissionMode) -> None:
+    world.mode = mode
+    action = Action(RuleKind.APP, "com.apple.Terminal")
+    world.agents.add_rule("ana", "allow", "App(com.apple.Terminal)")
+    task = asyncio.create_task(
+        world.gate.require("ana", action, title="t", detail={"x": 1}, ask_always=True)
+    )
+    await asyncio.sleep(0)
+    [approval] = world.approvals.pending()
+    assert world.approvals.standing_rule(approval.id) is None  # no rule would spare this
+    assert not world.approvals.covers(approval.id, parse_rule("App(*)"))
+    world.approvals.decide([approval.id], approve=True)
+    await task
+
+
+async def test_ask_always_does_not_revive_a_denied_app(world: World) -> None:
+    world.agents.add_rule("ana", "deny", "App(com.apple.Terminal)")
+    with pytest.raises(ToolError):
+        await world.gate.require(
+            "ana", Action(RuleKind.APP, "com.apple.Terminal"), title="t", ask_always=True
+        )
+    assert world.approvals.recent() == []

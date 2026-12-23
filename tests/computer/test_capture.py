@@ -10,6 +10,7 @@ import pytest
 from santobot.computer import capture
 from santobot.computer.backend import ComputerUnavailable
 from santobot.computer.capture import (
+    WindowView,
     capture_png,
     downscale_bgra,
     png_size,
@@ -85,7 +86,7 @@ def fake_mss(
 ) -> list[dict[str, object]]:
     mss = pytest.importorskip("mss")
     # Never consult the real permission of the machine running the tests.
-    monkeypatch.setattr(capture, "_screen_access_granted", lambda: True)
+    monkeypatch.setattr(capture, "screen_access_granted", lambda: True)
     grabbed: list[dict[str, object]] = []
 
     class Screen:
@@ -107,8 +108,17 @@ def fake_mss(
     return grabbed
 
 
+def test_on_linux_the_image_covers_the_whole_x_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """X11 pointer coordinates span every monitor: a crop would put clicks elsewhere."""
+    grabbed = fake_mss(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "linux")
+    capture_png()
+    assert grabbed == [{"n": 0}]
+
+
 def test_grabs_the_primary_monitor(monkeypatch: pytest.MonkeyPatch) -> None:
     grabbed = fake_mss(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "darwin")
     assert png_size(capture_png()) == (2, 1)
     assert grabbed == [{"n": 2, "is_primary": True}]
 
@@ -129,7 +139,7 @@ def test_without_screen_recording_permission_nothing_is_grabbed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     grabbed = fake_mss(monkeypatch)
-    monkeypatch.setattr(capture, "_screen_access_granted", lambda: False)
+    monkeypatch.setattr(capture, "screen_access_granted", lambda: False)
     with pytest.raises(ComputerUnavailable, match="Gravação de Tela"):
         capture_png()
     assert grabbed == []
@@ -141,4 +151,85 @@ def test_macos_permission_is_only_queried(monkeypatch: pytest.MonkeyPatch, grant
     quartz = SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: granted)
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
     monkeypatch.setattr(sys, "platform", "darwin")
-    assert capture._screen_access_granted() is granted
+    assert capture.screen_access_granted() is granted
+
+
+# --- only the approved application is in the picture ---------------------------------------------
+
+BLACK = (0, 0, 0)
+
+
+def shown(view: WindowView, width: int, height: int) -> tuple[int, int, list[list[object]]]:
+    """(width, height, RGB rows) of a capture of a synthetic screen."""
+    png = capture_png(grab=lambda: (synthetic(width, height), width, height), view=view)
+    return decode(png)
+
+
+def pixel(x: int, y: int) -> tuple[int, int, int]:
+    return (x, y, 7)  # what ``synthetic`` has at x, y, as RGB
+
+
+def test_the_picture_is_cropped_to_the_windows() -> None:
+    view = WindowView([((2, 1, 3, 2), True)], screen_width=8)
+    width, height, rows = shown(view, 8, 6)
+    assert (width, height) == (3, 2)
+    assert rows == [[pixel(x, y) for x in (2, 3, 4)] for y in (1, 2)]
+    assert view.origin == (2, 1) and view.points_per_pixel(width) == 1.0
+
+
+def test_what_is_on_top_is_black_and_what_is_below_is_not_seen() -> None:
+    layers = [
+        ((0, 0, 2, 2), False),  # on top of the first window
+        ((0, 0, 4, 2), True),
+        ((6, 0, 2, 2), True),  # a second window of the same application
+        ((0, 0, 8, 6), False),  # everything behind: it shows only through the gap
+    ]
+    width, height, rows = shown(WindowView(layers, screen_width=8), 8, 6)
+    assert (width, height) == (8, 2)
+    expected = [
+        [BLACK, BLACK, pixel(2, y), pixel(3, y), BLACK, BLACK, pixel(6, y), pixel(7, y)]
+        for y in (0, 1)
+    ]
+    assert rows == expected
+
+
+def test_windows_are_clipped_to_the_screen() -> None:
+    view = WindowView([((-5, -5, 7, 7), True)], screen_width=8)
+    width, height, _ = shown(view, 8, 6)
+    assert (width, height) == (2, 2) and view.origin == (0, 0)
+
+
+def test_retina_pixels_are_mapped_from_points() -> None:
+    view = WindowView([((1, 1, 2, 2), True)], screen_width=4)  # 2 pixels per point
+    width, height, rows = shown(view, 8, 6)
+    assert (width, height) == (4, 4)
+    assert rows[0][0] == pixel(2, 2)
+    assert view.origin == (1, 1) and view.points_per_pixel(width) == 0.5
+
+
+def test_edges_that_fall_between_pixels_hide_rather_than_show() -> None:
+    layers = [((1, 0, 1, 4), False), ((0, 0, 4, 4), True)]
+    width, height, rows = shown(WindowView(layers, screen_width=8), 12, 12)  # 1.5 per point
+    assert (width, height) == (6, 6)
+    assert [p == BLACK for p in rows[0]] == [False, True, True, False, False, False]
+
+
+def test_the_size_limit_holds_after_the_crop() -> None:
+    view = WindowView([((0, 0, 10, 4), True)], screen_width=30)
+    png = capture_png(max_width=8, grab=lambda: (synthetic(30, 6), 30, 6), view=view)
+    assert png_size(png) == (5, 2)
+    assert view.points_per_pixel(5) == 2.0
+
+
+@pytest.mark.parametrize(
+    "layers",
+    [
+        [],
+        [((0, 0, 8, 6), False)],
+        [((0, 0, 8, 6), False), ((0, 0, 4, 4), True)],  # wholly covered
+        [((100, 100, 5, 5), True)],  # off the screen
+    ],
+)
+def test_nothing_of_the_app_to_see(layers: list[tuple[tuple[int, int, int, int], bool]]) -> None:
+    with pytest.raises(ComputerUnavailable, match="Nenhuma janela"):
+        shown(WindowView(layers, screen_width=8), 8, 6)

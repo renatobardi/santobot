@@ -4,22 +4,53 @@ from __future__ import annotations
 
 import ctypes
 import ntpath
+import os
+import re
+import subprocess
 import sys
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Callable, Sequence
+from typing import Any, cast
 
 from santobot.computer.backend import (
     MISSING_EXTRA,
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    Resolved,
+    ScreenWindow,
+    WindowInfo,
+    launch_environment,
     matches_shortcut,
+    perform_drag,
     validate_button,
+    validate_direction,
     validate_key,
 )
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _GA_ROOT = 2
+_SW_RESTORE = 9
+_DWMWA_EXTENDED_FRAME_BOUNDS, _DWMWA_CLOAKED = 9, 14
+LAUNCH_ENVIRONMENT = (
+    "SystemRoot", "SystemDrive", "windir", "ComSpec", "PATH", "PATHEXT", "TEMP", "TMP",
+    "USERPROFILE", "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH", "APPDATA",
+    "LOCALAPPDATA", "ProgramData", "ALLUSERSPROFILE", "PUBLIC", "ProgramFiles",
+    "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "CommonProgramFiles(x86)",
+    "CommonProgramW6432", "COMPUTERNAME", "SESSIONNAME", "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE", "OS",
+)  # fmt: skip
+# Shift, Ctrl, Alt and Windows, left and right.
+_MODIFIER_KEYS = (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C)
+_MENU_KEYS = (0xA4, 0xA5, 0x5B, 0x5C)  # released alone, they open a menu
+_EXTENDED_KEYS = (0xA3, 0xA5, 0x5B, 0x5C)
+_MASK_KEY = 0xE8  # assigned to nothing
+_KEYEVENTF_EXTENDEDKEY, _KEYEVENTF_KEYUP = 0x1, 0x2
+_APP_PATHS = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+_EXE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\.exe", re.IGNORECASE)
+_MOUSEEVENTF_WHEEL, _MOUSEEVENTF_HWHEEL = 0x0800, 0x1000
+_WHEEL_DELTA = 120  # one notch
+# Notches as (horizontal, sign): positive is up and right.
+_WHEEL = {"up": (False, 1), "down": (False, -1), "left": (True, -1), "right": (True, 1)}
 
 # Task switching, Start menu, task manager and the security screen; "cmd" (Win) is always one.
 _SYSTEM_SHORTCUTS = (
@@ -88,6 +119,99 @@ def _process_name(window: int | None) -> str | None:
         kernel32.CloseHandle(process)
 
 
+# Programs that run commands, by casefolded exe name.
+_ALWAYS_ASK = frozenset(
+    [
+        # terminals and shells
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "windowsterminal.exe",
+        "wt.exe",
+        "openconsole.exe",
+        "conhost.exe",
+        "wsl.exe",
+        "bash.exe",
+        "mintty.exe",
+        # scripts and automation
+        "powershell_ise.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "rundll32.exe",
+        "msiexec.exe",
+        # launchers, Explorer included: it opens any application or script
+        "explorer.exe",
+        "searchhost.exe",
+        "powertoys.powerlauncher.exe",
+        # settings and credentials
+        "systemsettings.exe",
+        "control.exe",
+        "regedit.exe",
+        "mmc.exe",
+        "taskmgr.exe",
+        "credentialuibroker.exe",
+        "1password.exe",
+        "bitwarden.exe",
+        "keepass.exe",
+        "keepassxc.exe",
+        # end the session with no argument
+        "logoff.exe",
+        "shutdown.exe",
+        "tsdiscon.exe",
+    ]
+)
+
+
+def resolve_executable(
+    name: str,
+    registered: Callable[[str], str | None],
+    directories: Sequence[str],
+    isfile: Callable[[str], bool],
+) -> tuple[str, bool] | None:
+    """Full path of the program ``name`` and whether only an administrator could put it there.
+
+    Never the current directory or ``PATH``, where a file dropped by anyone would be found.
+    ``registered`` reads the "App Paths" entry of a registry hive.
+    """
+
+    def app_path(hive: str) -> str | None:
+        path = ntpath.expandvars((registered(hive) or "").strip('"'))
+        local = re.match(r"[A-Za-z]:\\", path) is not None
+        same = ntpath.basename(path).casefold() == name.casefold()
+        return path if local and same and isfile(path) else None
+
+    if found := app_path("HKLM"):
+        return found, True
+    for directory in directories:
+        if isfile(path := ntpath.join(directory, name)):
+            return path, True
+    mine = app_path("HKCU")
+    return None if mine is None else (mine, False)
+
+
+def modifier_releases(held: Callable[[int], bool]) -> list[tuple[int, bool]]:
+    """(virtual key, down) events that let go of every modifier ``held`` reports."""
+    down = [key for key in _MODIFIER_KEYS if held(key)]
+    events = [(key, False) for key in down]
+    if any(key in _MENU_KEYS for key in down):
+        events = [(_MASK_KEY, True), (_MASK_KEY, False), *events]
+    return events
+
+
+def spawn(path: str, environment: dict[str, str], *, popen: Any = None) -> None:
+    """Start the program itself: no shell, no arguments and no environment but this one.
+
+    ``ShellExecute`` would hand it every variable of this process.
+    """
+    (popen or subprocess.Popen)(
+        [path],
+        env=environment,
+        cwd=ntpath.dirname(path),
+        creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+    )
+
+
 class WindowsNative:
     """The real system calls, one method each."""
 
@@ -105,6 +229,44 @@ class WindowsNative:
 
     def double_click(self, button: str, coords: tuple[int, int]) -> None:
         self._mouse.double_click(button=button, coords=coords)
+
+    def release_modifiers(self) -> None:
+        if sys.platform != "win32":
+            return
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32")
+        user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        user32.GetAsyncKeyState.restype = ctypes.c_short
+        byte, dword = wintypes.BYTE, wintypes.DWORD
+        user32.keybd_event.argtypes = [byte, byte, dword, ctypes.c_void_p]
+        user32.keybd_event.restype = None
+        for key, down in modifier_releases(lambda k: bool(user32.GetAsyncKeyState(k) & 0x8000)):
+            flags = 0 if down else _KEYEVENTF_KEYUP
+            if key in _EXTENDED_KEYS:
+                flags |= _KEYEVENTF_EXTENDEDKEY
+            user32.keybd_event(key, 0, flags, None)
+
+    def move(self, coords: tuple[int, int]) -> None:
+        self._mouse.move(coords=coords)
+
+    def press(self, coords: tuple[int, int]) -> None:
+        self._mouse.press(button="left", coords=coords)
+
+    def release(self, coords: tuple[int, int]) -> None:
+        self._mouse.release(button="left", coords=coords)
+
+    def wheel(self, delta: int, *, horizontal: bool) -> None:
+        if sys.platform != "win32":
+            return
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32")
+        dword = wintypes.DWORD
+        user32.mouse_event.argtypes = [dword, dword, dword, wintypes.LONG, ctypes.c_void_p]
+        user32.mouse_event.restype = None
+        flag = _MOUSEEVENTF_HWHEEL if horizontal else _MOUSEEVENTF_WHEEL
+        user32.mouse_event(flag, 0, 0, delta, None)
 
     def send_keys(self, keys: str, *, vk_packet: bool) -> None:
         self._keyboard.send_keys(keys, pause=0.01, vk_packet=vk_packet)
@@ -132,6 +294,111 @@ class WindowsNative:
         window = user32.WindowFromPoint(wintypes.POINT(x, y))
         return _process_name(user32.GetAncestor(window, _GA_ROOT) if window else None)
 
+    def executable(self, name: str) -> tuple[str, bool] | None:
+        if sys.platform != "win32":
+            return None
+        import winreg
+
+        hives = {"HKLM": winreg.HKEY_LOCAL_MACHINE, "HKCU": winreg.HKEY_CURRENT_USER}
+
+        def registered(hive: str) -> str | None:
+            try:
+                return winreg.QueryValue(hives[hive], f"{_APP_PATHS}\\{name}") or None
+            except OSError:
+                return None
+
+        root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+        directories = [ntpath.join(root, "System32"), root]
+        return resolve_executable(name, registered, directories, os.path.isfile)
+
+    def start(self, path: str, environment: dict[str, str]) -> None:
+        if sys.platform != "win32":
+            return
+        spawn(path, environment)
+
+    def windows(self) -> list[tuple[int, str, str]]:
+        """Visible titled windows, front to back: (handle, exe name, title)."""
+        if sys.platform != "win32":
+            return []
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32")
+        visitor = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [visitor, wintypes.LPARAM]
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        found: list[tuple[int, str, str]] = []
+
+        def visit(window: int, _: int) -> bool:
+            length = user32.GetWindowTextLengthW(window)
+            if length and user32.IsWindowVisible(window):
+                title = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(window, title, length + 1)
+                if process := _process_name(window):
+                    found.append((window, process, title.value))
+            return True
+
+        user32.EnumWindows(visitor(visit), 0)
+        return found
+
+    def stacked(self) -> list[tuple[str | None, tuple[int, int, int, int] | None]]:
+        """Every window that shows, front to back: (exe name, bounds in physical pixels)."""
+        if sys.platform != "win32":
+            raise ComputerUnavailable(MISSING_EXTRA)
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32")
+        dwmapi = ctypes.WinDLL("dwmapi")
+        visitor = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [visitor, wintypes.LPARAM]
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        dwmapi.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        found: list[tuple[str | None, tuple[int, int, int, int] | None]] = []
+
+        def visit(window: int, _: int) -> bool:
+            if not user32.IsWindowVisible(window) or user32.IsIconic(window):
+                return True
+            cloaked = wintypes.DWORD()  # other virtual desktops, suspended Store apps
+            dwmapi.DwmGetWindowAttribute(window, _DWMWA_CLOAKED, ctypes.byref(cloaked), 4)
+            if cloaked.value:
+                return True
+            # Without the invisible resize border that GetWindowRect includes.
+            rect = wintypes.RECT()
+            size = ctypes.sizeof(rect)
+            failed = dwmapi.DwmGetWindowAttribute(
+                window, _DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), size
+            )
+            width, height = rect.right - rect.left, rect.bottom - rect.top
+            if failed:
+                found.append((_process_name(window), None))
+            elif width > 0 and height > 0:
+                found.append((_process_name(window), (rect.left, rect.top, width, height)))
+            return True
+
+        if not user32.EnumWindows(visitor(visit), 0):
+            raise ComputerUnavailable("Não foi possível listar as janelas da tela.")
+        return found
+
+    def activate(self, window: int) -> bool:
+        if sys.platform != "win32":
+            return False
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32")
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        if user32.IsIconic(window):
+            user32.ShowWindow(window, _SW_RESTORE)
+        return bool(user32.SetForegroundWindow(window))
+
     def screen_size(self) -> tuple[int, int]:
         if sys.platform != "win32":
             raise ComputerUnavailable(MISSING_EXTRA)
@@ -139,7 +406,19 @@ class WindowsNative:
         return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)  # SM_CXSCREEN, SM_CYSCREEN
 
 
+def _app(process: str) -> AppInfo:
+    return AppInfo(process, None, aliases=(ntpath.splitext(process)[0],))
+
+
+def _require_exe_name(identifier: str) -> None:
+    if not _EXE_NAME.fullmatch(identifier):
+        raise ValueError("no Windows, use o nome do executável, com .exe (ex.: notepad.exe)")
+
+
 class WindowsBackend:
+    threaded_lookups = False
+    always_ask = _ALWAYS_ASK
+
     def __init__(self, native: Any = None) -> None:
         self._native: Any = native if native is not None else WindowsNative()
 
@@ -147,7 +426,7 @@ class WindowsBackend:
         name = self._native.foreground_process_name()
         if not name:
             raise ComputerUnavailable("Não foi possível identificar o app em primeiro plano.")
-        return AppInfo(str(name), None)
+        return _app(str(name))
 
     def accessibility_granted(self) -> bool:
         return True
@@ -160,17 +439,94 @@ class WindowsBackend:
         name = self._native.window_process_name_at(x, y)
         return None if name is None else str(name)
 
+    def screen_windows(self) -> list[ScreenWindow]:
+        return [ScreenWindow(owner, bounds) for owner, bounds in self._native.stacked()]
+
+    def list_windows(self) -> list[WindowInfo]:
+        return [
+            WindowInfo(_app(str(name)), str(title)) for _, name, title in self._native.windows()
+        ]
+
     def is_system_shortcut(self, key: str, modifiers: Sequence[str] = ()) -> bool:
         return "cmd" in modifiers or matches_shortcut(_SYSTEM_SHORTCUTS, key, modifiers)
 
     def click(self, x: int, y: int, *, button: str = "left", double: bool = False) -> None:
         validate_button(button)
+        self._native.release_modifiers()
         action = self._native.double_click if double else self._native.click
         action(button, (x, y))
 
+    def resolve_app(self, identifier: str) -> Resolved:
+        _require_exe_name(identifier)
+        found = self._native.executable(identifier)
+        if found is None:
+            raise ValueError(f"app não encontrado: {identifier}")
+        path, trusted = found
+        reason = None
+        if not trusted:
+            reason = "Só o registro do seu usuário aponta este programa: confira o caminho."
+        app = _app(ntpath.basename(path))
+        return Resolved(app, path=path, ask_reason=reason, files=(path,))
+
+    def launch_app(self, resolved: Resolved) -> None:
+        try:
+            environment = launch_environment(os.environ, LAUNCH_ENVIRONMENT)
+            self._native.start(resolved.path, environment)
+        except OSError as error:
+            raise ComputerUnavailable(f"O Windows não abriu {resolved.app.name}.") from error
+
+    def running_app(self, identifier: str) -> Resolved:
+        _require_exe_name(identifier)
+        for window, name, _ in self._native.windows():
+            if name.casefold() == identifier.casefold():
+                return Resolved(_app(str(name)), handle=(window, name))
+        raise ValueError(f"o app não está aberto: {identifier}")
+
+    def focus_app(self, resolved: Resolved) -> None:
+        window, name = cast("tuple[int, str]", resolved.handle)
+        # Handles are reused: the window approved must still be the same program's.
+        mine = any(w == window and n == name for w, n, _ in self._native.windows())
+        if not (mine and self._native.activate(window)):
+            raise ComputerUnavailable(f"O Windows não deixou trazer {name} para a frente.")
+
+    def move(self, x: int, y: int) -> None:
+        self._native.release_modifiers()
+        self._native.move((x, y))
+
+    def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
+        validate_direction(direction)
+        horizontal, sign = _WHEEL[direction]
+        self.move(x, y)  # the wheel turns whatever is under the pointer
+        self._native.wheel(sign * amount * _WHEEL_DELTA, horizontal=horizontal)
+
+    def drag(
+        self,
+        path: Sequence[tuple[int, int]],
+        duration: float,
+        check: Callable[[tuple[int, int]], None] = lambda point: None,
+    ) -> None:
+        def clean(post: Callable[[tuple[int, int]], None]) -> Callable[[tuple[int, int]], None]:
+            def send(point: tuple[int, int]) -> None:
+                self._native.release_modifiers()
+                post(point)
+
+            return send
+
+        perform_drag(
+            path,
+            duration,
+            check=check,
+            press=clean(self._native.press),
+            move=clean(self._native.move),
+            release=self._native.release,
+        )
+
     def type_text(self, text: str) -> None:
+        self._native.release_modifiers()
         self._native.send_keys(escape_send_keys(text), vk_packet=True)
 
     def press_key(self, key: str, modifiers: Sequence[str] = ()) -> None:
         # Virtual keys, not unicode packets: shortcuts are only recognised this way.
-        self._native.send_keys(send_keys_sequence(key, modifiers), vk_packet=False)
+        keys = send_keys_sequence(key, modifiers)
+        self._native.release_modifiers()
+        self._native.send_keys(keys, vk_packet=False)

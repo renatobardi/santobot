@@ -5,7 +5,10 @@ Every system call goes through ``PyObjCNative``, so tests inject a fake and noth
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+import os
+import posixpath
+import re
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 from santobot.computer.backend import (
@@ -13,8 +16,14 @@ from santobot.computer.backend import (
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    Resolved,
+    ScreenWindow,
+    WindowInfo,
+    launch_environment,
     matches_shortcut,
+    perform_drag,
     validate_button,
+    validate_direction,
     validate_key,
 )
 
@@ -27,6 +36,18 @@ ACCESSIBILITY_HELP = (
 
 # CoreGraphics constants (checked against Quartz by the tests).
 _MOUSE = {"left": (1, 2, 0), "right": (3, 4, 1)}  # down event, up event, button number
+_MOVED, _DRAGGED = 5, 6
+LAUNCH_ENVIRONMENT = ("HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "LANG", "LC_*")
+# Where applications are launched from. Safari is a link into the sealed cryptexes.
+_APP_DIRS = (
+    "/Applications",
+    "/System/Applications",
+    "/System/Library/CoreServices",
+    "/System/Cryptexes",
+)
+_BUNDLE_ID = re.compile(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
+# Wheel notches as (vertical, horizontal): positive is up and left.
+_WHEEL = {"up": (1, 0), "down": (-1, 0), "left": (0, 1), "right": (0, -1)}
 _FLAGS = {"shift": 0x20000, "ctrl": 0x40000, "alt": 0x80000, "cmd": 0x100000}
 _UNICODE_CHUNK = 20  # UTF-16 units a single keyboard event reliably carries
 _CURSOR_LAYER = 2_147_483_000  # the pointer and above: never what receives a click
@@ -58,6 +79,41 @@ _KEYCODES = {
     "=": 24, "-": 27, "]": 30, "[": 33, "'": 39, ";": 41, "\\": 42, ",": 43, "/": 44,
     ".": 47, "`": 50,
 }  # fmt: skip
+
+
+# Applications that run commands, by casefolded bundle id.
+_ALWAYS_ASK = frozenset(
+    [
+        # terminals
+        "com.apple.terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.warp-stable",
+        "net.kovidgoyal.kitty",
+        "org.alacritty",
+        "com.github.wez.wezterm",
+        "com.mitchellh.ghostty",
+        "co.zeit.hyper",
+        # scripts and automation
+        "com.apple.scripteditor2",
+        "com.apple.automator",
+        "com.apple.shortcuts",
+        # launchers, Finder included: it opens any application or script
+        "com.apple.finder",
+        "com.apple.spotlight",
+        "com.apple.launchpad.launcher",
+        "com.apple.apps.launcher",
+        "com.runningwithcrayons.alfred",
+        "com.raycast.macos",
+        # settings, credentials and the session
+        "com.apple.systempreferences",
+        "com.apple.keychainaccess",
+        "com.apple.passwords",
+        "com.1password.1password",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "com.apple.loginwindow",
+    ]
+)
 
 
 class PyObjCNative:
@@ -94,6 +150,52 @@ class PyObjCNative:
             int(self._quartz.CGDisplayPixelsHigh(display)),
         )
 
+    def application(self, bundle_id: str) -> tuple[str, str, Any] | None:
+        """(name, bundle id as installed, URL) of an installed application."""
+        workspace = self._appkit.NSWorkspace.sharedWorkspace()
+        url = workspace.URLForApplicationWithBundleIdentifier_(bundle_id)
+        if url is None:
+            return None
+        bundle = self._appkit.NSBundle.bundleWithURL_(url)
+        installed = None if bundle is None else bundle.bundleIdentifier()
+        name = str(url.lastPathComponent()).removesuffix(".app")
+        return name, str(installed or bundle_id), url
+
+    def running(self, bundle_id: str) -> tuple[str, str, Any] | None:
+        self._quartz.CFRunLoopRunInMode(self._quartz.kCFRunLoopDefaultMode, 0.01, False)
+        running = self._appkit.NSRunningApplication
+        apps = running.runningApplicationsWithBundleIdentifier_(bundle_id)
+        if not apps:
+            return None
+        app = apps[0]
+        return str(app.localizedName()), str(app.bundleIdentifier()), app.bundleURL()
+
+    def other_names(self, bundle_id: str) -> tuple[str, ...]:
+        """File names of a running application: what a person may have written in a rule."""
+        running = self._appkit.NSRunningApplication
+        apps = running.runningApplicationsWithBundleIdentifier_(bundle_id)
+        if not apps:
+            return ()
+        urls = (apps[0].bundleURL(), apps[0].executableURL())
+        return tuple(str(u.lastPathComponent()).removesuffix(".app") for u in urls if u is not None)
+
+    def real_path(self, path: str) -> str:
+        return os.path.realpath(path)
+
+    def home(self) -> str:
+        return os.path.expanduser("~")
+
+    def path_of(self, url: Any) -> str:
+        return str(url.path())
+
+    def launch(self, url: Any, environment: dict[str, str]) -> None:
+        """Open the application bundle, which also brings an open one to the front."""
+        appkit = self._appkit
+        configuration = appkit.NSWorkspaceOpenConfiguration.configuration()
+        configuration.setEnvironment_(environment)
+        workspace = appkit.NSWorkspace.sharedWorkspace()
+        workspace.openApplicationAtURL_configuration_completionHandler_(url, configuration, None)
+
     def windows(self) -> list[dict[str, Any]]:
         """On-screen windows, front to back, in the coordinates that clicks use."""
         quartz = self._quartz
@@ -109,7 +211,10 @@ class PyObjCNative:
                     "owner": str(info.get(quartz.kCGWindowOwnerName) or ""),
                     "layer": int(info[quartz.kCGWindowLayer]),
                     "alpha": float(info.get(quartz.kCGWindowAlpha, 1.0)),
+                    # Absent without the Screen Recording permission.
+                    "title": str(info.get(quartz.kCGWindowName) or ""),
                     "bounds": tuple(int(bounds.get(k, 0)) for k in ("X", "Y", "Width", "Height")),
+                    "placed": bool(bounds),
                 }
             )
         return result
@@ -135,6 +240,10 @@ class PyObjCNative:
     def mouse_event(self, kind: int, x: int, y: int, button: int) -> Any:
         return self._quartz.CGEventCreateMouseEvent(None, kind, (x, y), button)
 
+    def scroll_event(self, vertical: int, horizontal: int) -> Any:
+        unit = self._quartz.kCGScrollEventUnitLine
+        return self._quartz.CGEventCreateScrollWheelEvent(None, unit, 2, vertical, horizontal)
+
     def set_click_state(self, event: Any, count: int) -> None:
         self._quartz.CGEventSetIntegerValueField(event, self._quartz.kCGMouseEventClickState, count)
 
@@ -157,6 +266,10 @@ def _contains(bounds: tuple[int, int, int, int], x: int, y: int) -> bool:
     return left <= x < left + width and top <= y < top + height
 
 
+def _inside(path: str, folder: str) -> bool:
+    return path.casefold().startswith(folder.casefold() + "/")
+
+
 def _chunks(text: str) -> Iterator[str]:
     """Split by UTF-16 length without breaking a surrogate pair."""
     chunk, units = "", 0
@@ -171,6 +284,9 @@ def _chunks(text: str) -> Iterator[str]:
 
 
 class MacBackend:
+    threaded_lookups = False
+    always_ask = _ALWAYS_ASK
+
     def __init__(self, native: Any = None) -> None:
         self._native: Any = native if native is not None else PyObjCNative()
 
@@ -178,7 +294,11 @@ class MacBackend:
         name, bundle_id = self._native.frontmost_application()
         if not (name or bundle_id):
             raise ComputerUnavailable("Não foi possível identificar o app em primeiro plano.")
-        return AppInfo(str(name or bundle_id), None if bundle_id is None else str(bundle_id))
+        return self._app(str(name or bundle_id), None if bundle_id is None else str(bundle_id))
+
+    def _app(self, name: str, bundle_id: str | None) -> AppInfo:
+        aliases = () if bundle_id is None else self._native.other_names(bundle_id)
+        return AppInfo(name, bundle_id, aliases=tuple(aliases))
 
     def accessibility_granted(self) -> bool:
         return bool(self._native.is_trusted())
@@ -202,6 +322,36 @@ class MacBackend:
             return self._native.bundle_id_of(window["pid"]) or str(window["owner"])
         return None
 
+    def screen_windows(self) -> list[ScreenWindow]:
+        width, height = self._native.display_size()
+        found = []
+        for window in self._native.windows():
+            bounds, layer = window["bounds"], window["layer"]
+            if window["alpha"] <= 0 or layer >= _CURSOR_LAYER:
+                continue
+            owner = self._native.bundle_id_of(window["pid"]) or str(window["owner"])
+            if not window.get("placed", True):
+                found.append(ScreenWindow(owner, None))
+                continue
+            full_screen = _contains(bounds, 0, 0) and _contains(bounds, width - 1, height - 1)
+            # Only these are known to be invisible: anyone else's full screen layer is hidden.
+            unseen = layer > 0 and full_screen and window["owner"] in ("Dock", "Window Server")
+            if unseen or bounds[2] <= 0 or bounds[3] <= 0:
+                continue
+            # A translucent window shows what is behind it, so it never counts as the app's.
+            found.append(ScreenWindow(owner if window["alpha"] >= 1 else None, bounds))
+        return found
+
+    def list_windows(self) -> list[WindowInfo]:
+        found = []
+        for window in self._native.windows():
+            # Layer 0 is where application windows live: no menu bar, Dock or overlays.
+            if window["layer"] != 0 or window["alpha"] <= 0:
+                continue
+            app = self._app(str(window["owner"]), self._native.bundle_id_of(window["pid"]))
+            found.append(WindowInfo(app, str(window["title"])))
+        return found
+
     def is_system_shortcut(self, key: str, modifiers: Sequence[str] = ()) -> bool:
         return matches_shortcut(_SYSTEM_SHORTCUTS, key, modifiers)
 
@@ -212,8 +362,93 @@ class MacBackend:
         for count in (1, 2) if double else (1,):
             for kind in (down, up):
                 event = self._native.mouse_event(kind, x, y, number)
+                self._native.set_flags(event, 0)  # not what the person happens to hold down
                 self._native.set_click_state(event, count)
                 self._native.post(event)
+
+    def resolve_app(self, identifier: str) -> Resolved:
+        return self._installed(self._native.application, identifier, "encontrado")
+
+    def running_app(self, identifier: str) -> Resolved:
+        return self._installed(self._native.running, identifier, "está aberto")
+
+    def launch_app(self, resolved: Resolved) -> None:
+        self._start(resolved.handle)
+
+    def _start(self, url: Any) -> None:
+        self._native.launch(url, launch_environment(os.environ, LAUNCH_ENVIRONMENT))
+
+    def focus_app(self, resolved: Resolved) -> None:
+        # Opening the bundle of one that has quit would start it: focusing never does.
+        app = resolved.app
+        if self._native.running(app.target) is None:
+            raise ComputerUnavailable(f"O app {app.name} não está mais aberto.")
+        self._start(resolved.handle)
+
+    def _installed(
+        self, find: Callable[[str], tuple[str, str, Any] | None], identifier: str, state: str
+    ) -> Resolved:
+        if not _BUNDLE_ID.fullmatch(identifier):
+            raise ValueError("no macOS, use o bundle id do app (ex.: com.apple.TextEdit)")
+        found = find(identifier)
+        if found is None:
+            raise ValueError(f"app não {state}: {identifier}")
+        name, bundle_id, url = found
+        path = self._native.path_of(url)
+        real = self._native.real_path(path)
+        return Resolved(
+            self._app(name, bundle_id),
+            path=path,
+            handle=url,
+            ask_reason=self._location(path, real),
+            files=(real,),
+        )
+
+    def _location(self, path: str, real: str) -> str | None:
+        """Why a person has to look at where this bundle is; raises if it is never launched."""
+        own = posixpath.join(self._native.home(), "Applications")
+        reason = None
+        for place in map(posixpath.normpath, (path, real)):
+            if any(_inside(place, folder) for folder in _APP_DIRS):
+                continue
+            if not _inside(place, own):
+                raise ValueError("o app está fora das pastas padrão de aplicativos")
+            reason = "O app está na sua pasta Aplicativos, que pode ser alterada: confira."
+        return reason
+
+    def move(self, x: int, y: int) -> None:
+        self._require_accessibility()
+        self._pointer(_MOVED, x, y)
+
+    def scroll(self, x: int, y: int, direction: str, amount: int) -> None:
+        validate_direction(direction)
+        self.move(x, y)  # the wheel turns whatever is under the pointer
+        vertical, horizontal = _WHEEL[direction]
+        event = self._native.scroll_event(vertical * amount, horizontal * amount)
+        self._native.set_flags(event, 0)  # ctrl held by the person would zoom the screen
+        self._native.post(event)
+
+    def drag(
+        self,
+        path: Sequence[tuple[int, int]],
+        duration: float,
+        check: Callable[[tuple[int, int]], None] = lambda point: None,
+    ) -> None:
+        self._require_accessibility()
+        down, up, _ = _MOUSE["left"]
+
+        def press(point: tuple[int, int]) -> None:
+            self._pointer(_MOVED, *point)
+            self._pointer(down, *point)
+
+        perform_drag(
+            path,
+            duration,
+            check=check,
+            press=press,
+            move=lambda point: self._pointer(_DRAGGED, *point),
+            release=lambda point: self._pointer(up, *point),
+        )
 
     def type_text(self, text: str) -> None:
         self._require_accessibility()
@@ -241,6 +476,11 @@ class MacBackend:
             raise ValueError(f"key {key!r} cannot be combined with modifiers")
         self._require_accessibility()
         self._tap(keycode, flags=flags, text=text)
+
+    def _pointer(self, kind: int, x: int, y: int) -> None:
+        event = self._native.mouse_event(kind, x, y, 0)
+        self._native.set_flags(event, 0)
+        self._native.post(event)
 
     def _require_accessibility(self) -> None:
         # Without it macOS drops the events silently.
