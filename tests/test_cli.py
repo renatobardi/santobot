@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import socket
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -77,8 +78,14 @@ def test_serve_prints_the_link(
     calls: list[tuple[Path, bool, bool]] = []
 
     async def fake_serve(
-        home: Path, *, open_browser: bool, ready: Callable[[Running], None], scripts: bool = False
+        home: Path,
+        *,
+        port: int,
+        open_browser: bool,
+        ready: Callable[[Running], None],
+        scripts: bool = False,
     ) -> None:
+        assert port == 0
         calls.append((home, open_browser, scripts))
         ready(Running("http://127.0.0.1:5/?token=abc", "abc", 5, scripts))
         raise KeyboardInterrupt
@@ -97,3 +104,58 @@ def test_serve_prints_the_link(
     assert calls[-1] == (tmp_path / "padrao", False, True)
     warning = capsys.readouterr().out.splitlines()[2]
     assert "em seu nome" in warning and "Total (perigoso)" in warning
+
+
+@pytest.mark.parametrize(
+    ("flags", "port"),
+    [
+        ([], 0),
+        (["--port", "0"], 0),
+        (["--port", "1024"], 1024),
+        (["--port", "65535"], 65535),
+    ],
+)
+def test_serve_takes_a_port(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flags: list[str], port: int
+) -> None:
+    asked: list[object] = []
+
+    async def fake_serve(home: Path, **options: object) -> None:
+        asked.append(options["port"])
+
+    monkeypatch.setattr(cli, "serve", fake_serve)
+    assert cli.main(["serve", "--home", str(tmp_path), *flags]) == 0
+    assert asked == [port]
+
+
+@pytest.mark.parametrize("value", ["1", "80", "1023", "65536", "-1", "abc", "8.5", ""])
+def test_serve_refuses_other_ports(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    value: str,
+) -> None:
+    async def fake_serve(home: Path, **options: object) -> None:
+        pass
+
+    monkeypatch.setattr(cli, "serve", fake_serve)
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["serve", "--home", str(tmp_path), f"--port={value}"])
+    assert exit_.value.code == 2
+    assert "1024 a 65535" in capsys.readouterr().err
+
+
+def test_serve_with_the_port_taken_says_so_and_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    def started(running: Running) -> None:
+        raise KeyboardInterrupt  # it did start, somewhere: end it at once
+
+    monkeypatch.setattr(cli, "_announce", started)
+    with socket.create_server(("127.0.0.1", 0)) as other:
+        port = other.getsockname()[1]
+        assert cli.main(["serve", "--home", str(tmp_path / "home"), "--port", str(port)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"porta {port}" in captured.err and "--port" in captured.err
+    assert "Traceback" not in captured.err

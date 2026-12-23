@@ -13,7 +13,7 @@ from pathlib import Path
 from santobot import __version__, client
 from santobot.doctor import exit_code, render, run_doctor
 from santobot.paths import santobot_home
-from santobot.web.server import Running, serve
+from santobot.web.server import PortUnavailable, Running, serve
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -26,7 +26,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return client.execute(args)
     with _termination_as_ctrl_c(), contextlib.suppress(KeyboardInterrupt):
         home = args.home or santobot_home()
-        asyncio.run(serve(home, open_browser=args.open, scripts=args.scripts, ready=_announce))
+        try:
+            asyncio.run(
+                serve(
+                    home,
+                    port=args.port,
+                    open_browser=args.open,
+                    scripts=args.scripts,
+                    ready=_announce,
+                )
+            )
+        except PortUnavailable as exc:
+            print(exc, file=sys.stderr)
+            return 1
     return 0
 
 
@@ -42,6 +54,13 @@ def _parser() -> argparse.ArgumentParser:
     serve_ = commands.add_parser("serve", help="inicia o SantoBot nesta máquina")
     serve_.add_argument(
         "--home", type=Path, metavar="PASTA", help="onde ficam os dados (padrão: ~/.santobot)"
+    )
+    serve_.add_argument(
+        "--port",
+        type=_port,
+        default=0,
+        metavar="N",
+        help="porta em 127.0.0.1, de 1024 a 65535 (padrão: 0, que sorteia uma a cada vez)",
     )
     serve_.add_argument("--open", action="store_true", help="abre o link no navegador")
     serve_.add_argument(
@@ -60,6 +79,14 @@ def _parser() -> argparse.ArgumentParser:
     doctor.add_argument("--no-color", action="store_true", help="não usa cores")
     _client_commands(commands)
     return parser
+
+
+def _port(text: str) -> int:
+    with contextlib.suppress(ValueError):
+        port = int(text)
+        if port == 0 or 1024 <= port <= 65535:
+            return port
+    raise argparse.ArgumentTypeError(f"porta inválida: {text!r} (0 ou de 1024 a 65535)")
 
 
 def _client_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
