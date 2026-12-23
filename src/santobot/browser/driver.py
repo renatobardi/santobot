@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -65,6 +64,8 @@ _NO_FRAMES = (
     "element's reference"
 )
 _WRITTEN = "written"  # all that typing says: what a field holds is not read back
+# Said instead of what Playwright says, which quotes the selector.
+_BAD_SELECTOR = "the selector is not valid"
 # Playwright's own engines, which are not public syntax: several take selectors inside strings,
 # however escaped, and match attributes their own way.
 _INTERNAL = "internal:"
@@ -338,7 +339,7 @@ class BrowserSession:
         shortcut = name in _SHORTCUTS and bool(held & {"Control", "Meta"})
         cuts = name == "Delete" and "Shift" in held
         if not known or not (name in _KEYS or shortcut) or cuts:
-            raise BrowserError(f"key not allowed: {key!r}")
+            raise BrowserError("key not allowed: see the tool's list")
 
         async def act(page: Any) -> None:
             context = self._browser_context()
@@ -379,7 +380,7 @@ class BrowserSession:
 
         Stops at the first field that fails, with a ``BrowserError`` that also says it.
         """
-        filled: list[str] = []
+        filled: list[int] = []
         failure = ""
 
         async def act(page: Any) -> None:
@@ -391,7 +392,6 @@ class BrowserSession:
                     failure = f"stopped at field {number}: refused: {WAITS}"
                     return
                 ref, selector = field.get("ref", ""), field.get("selector", "")
-                name = f"ref {ref}" if ref else f"selector {json.dumps(selector)}"
                 try:
                     if ref:
                         await _bounded(self._refs.type(ref, field["text"]))
@@ -399,12 +399,12 @@ class BrowserSession:
                         await self._fill(page, selector, field["text"])
                 except (self._browser.error, RefError, BrowserError, TimeoutError) as error:
                     reason = str(error).partition("\n")[0] or "the page did not answer in time"
-                    failure = f"stopped at field {number} ({name}): refused: {reason}"
+                    failure = f"stopped at field {number}: refused: {reason}"
                     return
-                filled.append(name)
+                filled.append(number)
 
         async def report(page: Any) -> str:
-            lines = [f"{number}. {name}: {_WRITTEN}" for number, name in enumerate(filled, 1)]
+            lines = [f"field {number}: {_WRITTEN}" for number in filled]
             if failure:
                 earlier = "\n".join(["Filled before it:", *lines]) if lines else "Nothing filled."
                 raise BrowserError(f"{failure}\n{earlier}")
@@ -517,13 +517,13 @@ class BrowserSession:
         assert self._browser is not None
         wanted = " ".join(text.split())
         if selector:
-            await _locate(page, selector).count()  # a malformed selector fails at once
+            await self._count(page, selector)  # a malformed selector fails at once
         while self._blocked is None:
             try:
                 if ref:
                     found = await self._refs.visible(ref)
                 elif selector:
-                    found = bool(await _locate(page, selector).count()) and bool(
+                    found = bool(await self._count(page, selector)) and bool(
                         await self._on_element(page, selector, "is_visible")
                     )
                 elif text:
@@ -656,10 +656,23 @@ class BrowserSession:
 
         The element is found once, checked, and then that same element is used.
         """
-        element = await _locate(page, selector).first.element_handle()
+        assert self._browser is not None
+        try:
+            element = await _locate(page, selector).first.element_handle()
+        except self._browser.error as error:
+            timed_out = "Timeout" in str(error)
+            reason = "no element matched the selector in time" if timed_out else _BAD_SELECTOR
+            raise BrowserError(reason) from error
         if await element.owner_frame() is not page.main_frame:  # a way in we do not know of
             raise BrowserError(_NO_FRAMES)
         return element
+
+    async def _count(self, page: Any, selector: str) -> int:
+        assert self._browser is not None
+        try:
+            return int(await _locate(page, selector).count())
+        except self._browser.error as error:
+            raise BrowserError(_BAD_SELECTOR) from error
 
     def _browser_context(self) -> Any:
         assert self._browser is not None

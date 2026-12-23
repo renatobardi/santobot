@@ -931,8 +931,8 @@ async def test_fill_several_fields_and_report_what_stayed(
         [{"ref": ref, "text": "ada"}, {"selector": "[aria-label=Notes]", "text": 'a"b'}]
     )
     assert page.text.splitlines() == [  # what was typed is never said back
-        f"1. ref {ref}: written",
-        '2. selector "[aria-label=Notes]": written',
+        "field 1: written",
+        "field 2: written",
     ]
 
 
@@ -950,7 +950,7 @@ async def test_fill_stops_at_the_first_error_and_reports_the_earlier_fields(
     message = str(error.value)
     assert "field 2" in message and _PASSWORD in message
     assert f"refused: {_PASSWORD}" in message
-    assert '1. selector "#user": written' in message and "ada" not in message
+    assert "field 1: written" in message and "ada" not in message
     assert "guess" not in message
     assert await _values(session) == ["ada", "", ""]
 
@@ -2155,3 +2155,33 @@ async def test_the_snapshot_of_a_long_page_yields_along_the_way(
     session._refs.snapshot = watched  # type: ignore[method-assign]
     lines = (await session.accessibility_tree()).text.splitlines()
     assert len(lines) > 400 and len(yields) >= len(lines) // 200
+
+
+# --- nothing the agent wrote is said back ------------------------------------------------------
+
+_MARKER = "zq9marker"
+
+
+@pytest.mark.parametrize(
+    "attempt",
+    [
+        lambda s: s.snapshot(f"div[{_MARKER}"),
+        lambda s: s.click(f"!!{_MARKER}"),
+        lambda s: s.wait(selector=f"!!{_MARKER}", timeout_s=1),
+        lambda s: s.accessibility_tree(f"#{_MARKER}"),
+        lambda s: s.accessibility_tree(f"<<{_MARKER}"),
+        lambda s: s.click(f"#{_MARKER}"),
+        lambda s: s.click_ref(_MARKER),
+        lambda s: s.type_ref(_MARKER, _MARKER),
+        lambda s: s.press_key(_MARKER),
+        lambda s: s.fill([{"selector": f"!!{_MARKER}", "text": _MARKER}]),
+        lambda s: s.fill([{"ref": _MARKER, "text": _MARKER}]),
+    ],
+)
+async def test_an_error_names_no_selector_reference_or_text_of_the_agents(
+    site: Site, session: BrowserSession, attempt: Callable[[BrowserSession], Awaitable[object]]
+) -> None:
+    await session.goto(site.ok("/form"))
+    with pytest.raises(BrowserError) as refused:
+        await attempt(session)
+    assert _MARKER not in str(refused.value)

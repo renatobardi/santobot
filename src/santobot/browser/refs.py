@@ -11,6 +11,7 @@ import base64
 import contextlib
 import itertools
 import json
+import re
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -215,8 +216,9 @@ class RefError(Exception):
 
 
 def _stale(ref: str) -> RefError:
+    named = f" {ref}" if re.fullmatch(r"e[0-9]+", ref) else ""  # anything else is not quoted
     return RefError(
-        f"stale or unknown reference {ref}: the page changed; take a new santo_browser_snapshot"
+        f"stale or unknown reference{named}: the page changed; take a new santo_browser_snapshot"
     )
 
 
@@ -478,7 +480,7 @@ class References:
             "DOM.querySelector", {"nodeId": document["root"]["nodeId"], "selector": selector}
         )
         if not found["nodeId"]:
-            raise RefError(f"no element matches the CSS selector {selector!r}")
+            raise RefError("no element matches the CSS selector")
         described = await cdp.send("DOM.describeNode", {"nodeId": found["nodeId"]})
         wanted = described["node"]["backendNodeId"]
         nodes = await _nodes(cdp)  # node ids are new from here on
