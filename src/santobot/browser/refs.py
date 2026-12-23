@@ -61,6 +61,18 @@ TYPED_BY_PERSON = "password fields are typed by the person, not by the agent"
 OUTSIDE = "a frame outside the approved sites"
 # While the person signs in the agent only watches: whatever it could do or ask with the
 # password on the page is a way to learn it.
+_DOUBT = (
+    "an earlier press may have landed elsewhere than on its element: take a new "
+    "santo_browser_snapshot first"
+)
+# What a press reached, as the document it was meant for saw it. Pointer events, as a page may
+# cancel the mouse ones; they are not heard if the press went into a frame.
+_HEAR_PRESS = """function () {
+  const heard = globalThis.santoPress = {};
+  const options = {capture: true, once: true};
+  addEventListener('pointerdown', event => { heard.down = event.composedPath()[0]; }, options);
+  addEventListener('pointerup', () => { heard.up = true; }, options);
+}"""
 WAITS = (
     "a password is filled in on this page: the person finishes signing in. You can only look "
     "(santo_browser_snapshot without a selector) or leave the page (santo_browser_open, back, "
@@ -324,6 +336,7 @@ class References:
         self._flooded: set[str] = set()  # loaders of top documents with more than fit
         self.shows = False  # whether the page, at the last look, held one of ``_values``
         self._typed = 0  # characters written since a password was first seen
+        self._doubtful = False  # a press may have landed elsewhere since the last snapshot
         self._sessions: list[Any] = []  # one per out-of-process frame
 
     def redact(self, text: str) -> str:
@@ -373,6 +386,7 @@ class References:
         self._last.clear()
         self._flooded.clear()
         self._typed = 0
+        self._doubtful = False
         self._mask = None
         self.shows = False
 
@@ -389,6 +403,7 @@ class References:
     async def snapshot(self, context: Any, page: Any, cdp: Any, selector: str | None) -> str:
         """Render the tree and replace the reference table with its elements."""
         self.clear()
+        self._doubtful = False
         sessions, self._sessions = self._sessions, []
         await _detach(sessions)
         self._main = cdp
@@ -836,7 +851,11 @@ class References:
         """Press the mouse on the middle of the element, only if it is what is there.
 
         Never on a frame, or an element owning one: the press would go to the frame's document.
+        The hit test is the last thing before the press, with nothing awaited in between, and
+        what the press reached is checked after it.
         """
+        if self._doubtful:
+            raise RefError(_DOUBT)
         cdp = target.cdp
         node = {"backendNodeId": target.node}
         if await self._is_frame(target, target.node):
@@ -846,29 +865,53 @@ class References:
             quad = (await cdp.send("DOM.getContentQuads", node))["quads"]
             x, y = sum(quad[0][0::2]) / 4, sum(quad[0][1::2]) / 4
             view = (await cdp.send("Page.getLayoutMetrics"))["cssVisualViewport"]
-            hit = await cdp.send(
-                "DOM.getNodeForLocation",
-                {"x": int(x + view["pageX"]), "y": int(y + view["pageY"])},
-            )
-            covered = (
-                hit["frameId"] != target.frame
-                or await self._is_frame(target, hit["backendNodeId"])
-                or not await self._call(
-                    target,
-                    element,
-                    _CONTAINS,
-                    await self._object(target, hit["backendNodeId"], world),
-                )
-            )
+            point = {"x": int(x + view["pageX"]), "y": int(y + view["pageY"])}
+            within = await self._within(target)
+            await self._call(target, element, _HEAR_PRESS)
+            hit = await cdp.send("DOM.getNodeForLocation", point)
         except Exception as error:
             raise RefError(f"{name} is not visible on the page") from error
-        if covered:
+        if hit["frameId"] != target.frame or hit["backendNodeId"] not in within:
             raise RefError(f"{name} is covered by another element")
-        for kind in ("mousePressed", "mouseReleased"):
-            await cdp.send(
-                "Input.dispatchMouseEvent",
-                {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1},
+        click = {"x": x, "y": y, "button": "left", "clickCount": 1}
+        await asyncio.gather(  # both sent at once
+            cdp.send("Input.dispatchMouseEvent", {"type": "mousePressed", **click}),
+            cdp.send("Input.dispatchMouseEvent", {"type": "mouseReleased", **click}),
+        )
+        await self._require_heard(
+            target,
+            element,
+            "function () { const heard = globalThis.santoPress; "
+            f"return heard.up === true && ({_CONTAINS}).call(this, heard.down); }}",
+            name,
+        )
+
+    async def _require_heard(self, target: _Target, element: str, script: str, name: str) -> None:
+        try:
+            heard = await self._call(target, element, script)
+        except Exception:  # the press took the page somewhere else, its documents with it
+            return
+        if heard is False:
+            self._doubtful = True
+            raise RefError(
+                f"the press may have landed elsewhere than on {name}: nothing more is pressed "
+                "until a new santo_browser_snapshot"
             )
+
+    async def _within(self, target: _Target) -> set[int]:
+        """The element and what is inside it, frames and what hangs from them left out."""
+        nodes = await _nodes(target.cdp)
+        parents = _parents(nodes)
+        start = next(node["nodeId"] for node in nodes if node["backendNodeId"] == target.node)
+        under = {start: True}
+        within: set[int] = set()
+        for node in nodes:
+            if _nearest(node["nodeId"], parents, under, False) and not _holds_frame(
+                node, target.frame
+            ):
+                inner = [node, *node.get("pseudoElements", [])]
+                within.update(one["backendNodeId"] for one in inner)
+        return within
 
     async def _is_frame(self, target: _Target, node: int) -> bool:
         described = await target.cdp.send("DOM.describeNode", {"backendNodeId": node})

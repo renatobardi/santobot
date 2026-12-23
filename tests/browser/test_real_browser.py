@@ -204,6 +204,24 @@ def site() -> Iterator[Site]:
             pages["/shows"] = "<p>Your password is hunter2</p>" + buttons
             pages["/shows-split"] = "<p><b>hun</b><b hidden>ter2</b></p>" + buttons
             pages["/shows-attribute"] = "<p data-was=hunter2>x</p>" + buttons
+            frame = f"<iframe id=f src='{state.other('/landed')}' style='position:absolute;"
+            frame += "left:0;top:0;width:300px;height:100px;border:0;display:none'></iframe>"
+            pages["/landed"] = (
+                "<style>body{margin:0}button{width:100vw;height:100vh}</style><button id=in>0"
+                "</button><script>for (const kind of ['mouseup','keydown']) addEventListener("
+                "kind, () => document.querySelector('#in').textContent++)</script>"
+            )
+            pages["/flicker"] = (
+                "<title>Flicker</title><body style=margin:0>"
+                "<button id=b style=width:300px;height:100px>Go</button>"
+                + frame
+                + "<script>setInterval(()=>f.style.display="
+                "f.style.display=='none'?'block':'none', 4)</script>"
+            )
+            pages["/jumps"] = (
+                "<title>Jumps</title><body style=margin:0>"
+                "<button id=b style=width:300px;height:100px>Go</button>" + frame
+            )
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
@@ -1804,3 +1822,66 @@ async def test_typing_is_capped_once_a_password_was_seen(
     await session.close()
     await session.goto(site.ok("/form"))
     await session.type("#name", "n" * 600)  # a new browser remembers nothing
+
+
+# --- a press that may have gone elsewhere is reported -----------------------------------------
+
+_ELSEWHERE = "may have landed elsewhere"
+
+
+async def _received(session: BrowserSession) -> int:
+    """How many presses reached the frame."""
+    assert session._page is not None
+    return int(await session._page.frames[1].locator("#in").inner_text())
+
+
+def _after_the_hit_test(session: BrowserSession, script: str) -> None:
+    """Run ``script`` between the next hit test and its press: the race, won every time."""
+    assert session._cdp is not None
+    send = session._cdp.send
+
+    async def racing(method: str, params: Any = None) -> Any:
+        answer = await send(method, params)
+        if method == "DOM.getNodeForLocation":
+            session._cdp.send = send
+            assert session._page is not None
+            await session._page.evaluate(f"() => {{ {script} }}")
+            await session._page.wait_for_timeout(300)
+        return answer
+
+    session._cdp.send = racing
+
+
+async def test_a_press_that_lands_in_a_frame_is_reported_and_stops_the_next_ones(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/jumps"))
+    _after_the_hit_test(session, "f.style.display = 'block'")
+    with pytest.raises(BrowserError, match=_ELSEWHERE):
+        await session.click("#b")
+    assert await _received(session) == 1  # it cannot be undone, only told
+    assert session._page is not None
+    await session._page.evaluate("() => { f.style.display = 'none' }")
+    with pytest.raises(BrowserError, match="new santo_browser_snapshot"):
+        await session.click("#b")
+    tree = (await session.accessibility_tree()).text
+    await session.click_ref(_ref(tree, "button", "Go"))  # a fresh look allows it again
+    await session.click("#b")
+
+
+@pytest.mark.parametrize("by", ["selector", "ref"])
+async def test_no_press_reaches_a_flickering_frame_unreported(
+    site: Site, session: BrowserSession, by: str
+) -> None:
+    await session.goto(site.ok("/flicker"))
+    reported = 0
+    for _ in range(15):
+        tree = (await session.accessibility_tree()).text  # a fresh look each time
+        try:
+            if by == "selector":
+                await session.click("#b")
+            else:
+                await session.click_ref(_ref(tree, "button", "Go"))
+        except BrowserError as error:
+            reported += _ELSEWHERE in str(error)
+    assert await _received(session) <= reported
