@@ -83,6 +83,8 @@ def _scope(url: str) -> str:
 class BrowserManager:
     """One browser session per agent, plus the hosts each one was let into."""
 
+    batch_budget_s = 120.0  # of work: what a person takes to answer is not counted
+
     def __init__(
         self,
         *,

@@ -6,12 +6,14 @@ so it is checked, approved and recorded as that one would be.
 
 from __future__ import annotations
 
+import asyncio
 import textwrap
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from santobot.approvals import waited
 from santobot.browser.refs import WAITS
 from santobot.tools import Image, JsonDict, Tool, ToolError, ToolRegistry, ToolResult
 
@@ -47,6 +49,19 @@ class _Done:
     full: str = ""  # what a reading step answered, if there is room for it
 
 
+class _Clock:
+    """The time of work of a batch, from now on: what it waited for a person is not work."""
+
+    def __init__(self, budget: float, waits: list[float]) -> None:
+        self.budget = budget
+        self._waits = waits
+        self._began = asyncio.get_running_loop().time()
+
+    def spent(self) -> bool:
+        worked = asyncio.get_running_loop().time() - self._began - sum(self._waits)
+        return worked >= self.budget
+
+
 def register_batch(
     registry: ToolRegistry,
     manager: BrowserManager,
@@ -59,7 +74,14 @@ def register_batch(
     async def handler(agent_id: str, arguments: JsonDict) -> str | ToolResult:
         steps = _checked(registry, checks, arguments["steps"])
         with manager.batching(agent_id):
-            return await _run(registry, manager.watch(agent_id), agent_id, steps)
+            interrupted = manager.watch(agent_id)
+            waits: list[float] = []
+            token = waited.set(waits)
+            try:
+                work = _Clock(manager.batch_budget_s, waits)
+                return await _run(registry, interrupted, work, agent_id, steps)
+            finally:
+                waited.reset(token)
 
     step: JsonDict = {
         "type": "object",
@@ -106,6 +128,7 @@ def _checked(
 async def _run(
     registry: ToolRegistry,
     interrupted: Callable[[], str | None],
+    work: _Clock,
     agent_id: str,
     steps: list[tuple[str, JsonDict]],
 ) -> str | ToolResult:
@@ -118,6 +141,10 @@ async def _run(
     for number, (tool, arguments) in enumerate(steps, 1):
         if stopped := interrupted():
             summary = _stopped_before(number, total, stopped)
+            break
+        # Looked at between steps only: each has its own deadline, and none is cut short.
+        if work.spent():
+            summary = _stopped_before(number, total, f"the batch had worked for {work.budget:g} s")
             break
         news: list[str] = []
         token = news_of_step.set(news)

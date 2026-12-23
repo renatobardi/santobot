@@ -528,3 +528,28 @@ async def test_another_agent_is_not_held_by_a_batch(app: App) -> None:
     assert (await beside.run(OPEN)).startswith("All 1 steps ran.")
     app.answer(row)
     await call
+
+
+async def test_the_work_of_a_batch_has_a_time_budget(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert app.core.browser.batch_budget_s == 120
+    app.core.browser.batch_budget_s = 0.1
+    during_reload(monkeypatch, lambda: asyncio.sleep(0.2))
+    result, _ = await (await app.start(OPEN, step("reload"), OPEN, OPEN))
+    text = str(result)
+    assert text.startswith(
+        "Stopped before step 3: the batch had worked for 0.1 s. 2 step(s) not run."
+    )
+    assert "step 2 santo_browser_reload: ok" in text  # a step under way is not cut short
+    assert "snapshot of the selected tab:" in text
+
+
+async def test_waiting_for_the_person_is_not_work(app: App) -> None:
+    app.core.browser.batch_budget_s = 0.3
+    call = await app.start(OPEN, step("open", url=B), step("reload"))
+    row = await app.pending()
+    await asyncio.sleep(0.5)
+    app.answer(row)
+    result, _ = await call
+    assert str(result).startswith("All 3 steps ran.")
