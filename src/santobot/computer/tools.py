@@ -436,6 +436,7 @@ class ComputerController:
                 if not (0 <= x < screen[0] and 0 <= y < screen[1]):
                     raise ToolError("o elemento está fora da tela: role até ele e leia de novo")
                 await self._require_owner(backend, app, (x, y), strict=False)
+                await self._require_front(backend, app)
                 record = {"tool": "santo_screen_click", "app": app.target, **detail}
                 self._record(agent_id, {**record, "x": x, "y": y})
                 await self._post(lambda: backend.click(x, y, button=button, double=double))
@@ -714,6 +715,8 @@ class ComputerController:
                 for piece in pieces:
                     await self._require_front(backend, app)
                     await self._check_focus(backend, field)
+                    # Last: the focus check waits for the application, and another may have come.
+                    await self._require_front(backend, app)
                     sending = len(piece)
                     await self._post(functools.partial(backend.type_text, piece))
                     typed, sending = typed + sending, 0
@@ -959,6 +962,7 @@ class ComputerController:
             try:
                 for point in points:
                     await self._require_owner(backend, app, point, strict=strict)
+                await self._require_front(backend, app)  # last: the checks above take time
                 if record is not None:
                     self._record(*record)
                 await self._post(post)

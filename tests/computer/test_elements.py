@@ -534,3 +534,46 @@ def test_every_backend_imports_without_any_platform_library() -> None:
         f"import santobot.computer.{name}\n" for name in modules
     )
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+# --- the front application, to the last moment --------------------------------
+
+
+def _terminal_comes_forward_on_the_focus_check(screen: Screen) -> None:
+    def focused(root: object) -> object | None:
+        screen.backend.app = TERMINAL
+        return screen.ui.focus_on
+
+    screen.ui.focused = focused  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("santo_screen_type", {"text": "rm -rf x\n"}),
+        ("santo_screen_key", {"key": "a"}),
+        ("santo_screen_key", {"key": "space"}),
+    ],
+)
+async def test_nothing_is_sent_to_an_app_that_came_forward_during_the_focus_check(
+    screen: Screen, name: str, arguments: dict[str, Any]
+) -> None:
+    screen.ui.focus_on = screen.ui.field
+    await screen.call("santo_screen_move", {"x": 10, "y": 40})  # approved
+    screen.backend.events.clear()
+    _terminal_comes_forward_on_the_focus_check(screen)
+    with pytest.raises(ToolError, match="o app em primeiro plano mudou"):
+        await screen.call(name, arguments)
+    assert screen.backend.events == []
+
+
+async def test_the_front_is_checked_after_the_focus_of_every_chunk(screen: Screen) -> None:
+    screen.ui.focus_on = screen.ui.field
+
+    def later() -> None:
+        _terminal_comes_forward_on_the_focus_check(screen)
+
+    screen.backend.on_type = later
+    with pytest.raises(ToolError, match="interrompida após 32 de 40"):
+        await screen.call("santo_screen_type", {"text": "a" * 40})
+    assert screen.backend.events == [("type", "a" * 32)]
