@@ -173,6 +173,11 @@ def site() -> Iterator[Site]:
                 "<input name=parentNode style=position:absolute;left:-900px></form></div>"
                 "<p id=out></p>"
             )
+            pages["/frozen"] = (
+                "<input id=off aria-label=Off disabled>"
+                "<fieldset disabled><input id=set aria-label=Set></fieldset>"
+                "<input id=ro aria-label=Ro readonly value=x>"
+            )
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
@@ -1499,3 +1504,18 @@ async def test_a_form_that_hides_its_parent_is_still_clickable(
     else:
         page = await session.click_ref(_ref(tree, "button", "Wrap"))
     assert "pressed" in page.text
+
+
+# --- why a field takes no text ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("selector", "why"),
+    [("#off", "disabled"), ("#set", "disabled"), ("#ro", "read-only")],
+)
+async def test_the_error_says_what_is_wrong_with_the_field(
+    site: Site, session: BrowserSession, selector: str, why: str
+) -> None:
+    await session.goto(site.ok("/frozen"))
+    with pytest.raises(BrowserError, match=f"the field is {why}$"):
+        await session.type(selector, "x")

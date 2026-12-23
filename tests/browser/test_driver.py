@@ -169,7 +169,7 @@ class FakePage(Emitter):
     async def wait_for_timeout(self, ms: float) -> None:
         pass
 
-    async def wait_for_load_state(self, state: str, timeout: float = 0) -> None:
+    async def wait_for_load_state(self, state: str, **options: float) -> None:
         pass
 
     def set_default_timeout(self, ms: float) -> None:

@@ -125,7 +125,8 @@ _WRITE = (
     "function (text) {"
     + _ONLY_THEIRS
     + """
-  if (this.matches(':disabled') || this.readOnly) return 'the element is disabled or read-only';
+  if (this.matches(':disabled')) return 'the field is disabled';
+  if (this.readOnly) return 'the field is read-only';
   const types = ['text', 'search', 'email', 'url', 'tel', 'password', 'number',
     'date', 'time', 'datetime-local', 'month', 'week', 'color', 'range'];
   const field = this instanceof HTMLTextAreaElement
