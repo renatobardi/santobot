@@ -490,19 +490,23 @@ class ComputerController:
         """Typing takes seconds and the focus may move meanwhile: look again before each piece."""
         pieces = list(_pieces(text))
         total = sum(map(len, pieces))
-        typed = 0
+        typed = sending = 0
         async with self._input_lock:
             await self._require_front(backend, app)
             self._record(*record)
             try:
                 for piece in pieces:
                     await self._require_front(backend, app)
+                    sending = len(piece)
                     await self._post(functools.partial(backend.type_text, piece))
-                    typed += len(piece)
+                    typed, sending = typed + sending, 0
             except (ToolError, ComputerUnavailable, ValueError) as error:
                 stopped = f"digitação interrompida após {typed} de {total} caracteres: "
                 why = getattr(error, "why", str(error))
-                raise _Refused(f"{stopped}{error}", f"{stopped}{why}") from error
+                partial = ""  # the backend failed inside a piece: how far in is not known
+                if sending:
+                    partial = f"; até {sending} caracteres deste trecho podem ter sido enviados"
+                raise _Refused(f"{stopped}{error}{partial}", f"{stopped}{why}{partial}") from error
 
     async def press_key(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()

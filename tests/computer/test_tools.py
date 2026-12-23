@@ -1460,8 +1460,13 @@ async def test_typing_reports_how_far_it_got_when_the_backend_fails(rig: Rig) ->
         post(*event)
 
     rig.backend._post = fail_later  # type: ignore[method-assign]
-    with pytest.raises(ToolError, match="após 32 de 40 caracteres: teclado sumiu"):
+    with pytest.raises(ToolError) as error:
         await rig.call("santo_screen_type", {"text": "b" * 40})
+    assert str(error.value) == (
+        "digitação interrompida após 32 de 40 caracteres: teclado sumiu; até 8 caracteres "
+        "deste trecho podem ter sido enviados"
+    )
+    assert "até 8 caracteres" in rig.audit.events[-1][2]["reason"]
 
 
 async def test_a_cancelled_text_stops_after_the_piece_in_flight(rig: Rig) -> None:
@@ -1621,3 +1626,12 @@ async def test_versions_and_channels_do_not_leave_the_list(
     rig.backend.owner = name
     await rig.call("santo_screen_type", {"text": "oi"})
     assert rig.gate.asked_always == [listed]
+
+
+async def test_a_first_piece_that_fails_midway_is_not_said_to_be_untyped(rig: Rig) -> None:
+    def fail(*event: Any) -> None:
+        raise ComputerUnavailable("teclado sumiu")
+
+    rig.backend._post = fail  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match=r"após 0 de 2 caracteres.*até 2 caracteres deste trecho"):
+        await rig.call("santo_screen_type", {"text": "oi"})
