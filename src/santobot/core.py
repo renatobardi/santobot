@@ -21,6 +21,7 @@ from santobot.browser.tools import BrowserManager, register_browser_tools
 from santobot.bus import EventBus
 from santobot.computer.tools import ComputerController, register_computer_tools
 from santobot.db import Database
+from santobot.followups import register_followup_tools
 from santobot.gate import PolicyGate, ToolGrants
 from santobot.memory import MemoryStore
 from santobot.memory_tools import register_memory_tools
@@ -153,6 +154,12 @@ class Core:
         self.agents.set_permission_mode(agent_id, PermissionMode(mode))
         self.supervisor.mode_requested(agent_id, PermissionMode(mode))
         self._permissions_changed(agent_id, {"mode": mode})
+
+    def set_proactive(self, agent_id: str, proactive: bool) -> None:
+        self.agents.set_proactive(agent_id, proactive)
+        self.audit.record(
+            "agent.proactivity_changed", agent_id=agent_id, payload={"proactive": proactive}
+        )
 
     def set_categories(self, agent_id: str, categories: Iterable[str]) -> None:
         chosen = sorted(set(categories))
@@ -328,6 +335,9 @@ def build_core(
     register_computer_tools(tools, computer)
 
     routines = RoutineStore(db, tz=local_tz(env))
+    register_followup_tools(
+        tools, routines=routines, agents=agents, messaging=messaging, audit=audit
+    )
     scheduler = Scheduler(
         store=routines,
         agents=agents,

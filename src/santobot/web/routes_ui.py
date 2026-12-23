@@ -340,6 +340,7 @@ def _agent_context(core: Core, agent_id: str, *, q: str = "", **extra: Any) -> d
         "q": q,
         "memory_form": {"content": "", "tags": ""},
         "memory_error": "",
+        "followups": core.routines.pending_followups(agent_id),
         **extra,
     }
 
@@ -425,6 +426,32 @@ async def delete_agent(request: Request, core: CoreDep, agent_id: str) -> Respon
     if "hx-request" in request.headers:
         return Response(status_code=204, headers={"HX-Redirect": "/"})
     return RedirectResponse("/", 303)
+
+
+# --- proactivity ---------------------------------------------------------------------------------
+
+
+@router.post("/agents/{agent_id}/proactivity")
+async def set_proactivity(
+    request: Request,
+    core: CoreDep,
+    agent_id: str,
+    proactive: Annotated[Literal["on", "off"], Form()],
+) -> Response:
+    _agent(core, agent_id)
+    core.set_proactive(agent_id, proactive == "on")
+    return _agent_changed(request, core, agent_id, "_followups.html")
+
+
+@router.post("/agents/{agent_id}/followups/{routine_id}/cancel")
+async def cancel_followup(
+    request: Request, core: CoreDep, agent_id: str, routine_id: int
+) -> Response:
+    _agent(core, agent_id)
+    if routine_id not in [r.id for r in core.routines.pending_followups(agent_id)]:
+        raise NotFound("Este retorno não está mais pendente.")
+    core.routines.delete(routine_id)
+    return _agent_changed(request, core, agent_id, "_followups.html")
 
 
 # --- permissions ---------------------------------------------------------------------------------
@@ -642,7 +669,11 @@ def _routines_context(core: Core, **extra: Any) -> dict[str, Any]:
         # Keyed by text, which is how a routine stores what it follows or listens to.
         "routine_names": {str(r.id): r.name for r in routines},
         "sources": {"": "Qualquer outra rotina do agente"}
-        | {str(r.id): f"{r.name} · {names.get(r.agent_id, r.agent_id)}" for r in routines},
+        | {
+            str(r.id): f"{r.name} · {names.get(r.agent_id, r.agent_id)}"
+            for r in routines
+            if r.origin is None
+        },
         "channels": {str(c.id): c.name for c in core.messaging.channels()},
         "hook": None,  # the address and token of a webhook routine, right after it is created
         "form": {
