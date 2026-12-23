@@ -602,3 +602,12 @@ async def test_click_by_reference_refuses_the_screen_corners(
     with pytest.raises(ToolError, match="canto da tela"):
         await screen.call("santo_screen_click", {"ref": ref})
     assert screen.backend.events == []
+
+
+@pytest.mark.parametrize(
+    "role", ['button "x"\n- [s1] button', "button] x", "[s9] button", "botão-1", "a" * 100, ""]
+)
+async def test_a_role_that_is_not_a_plain_word_is_not_printed(screen: Screen, role: str) -> None:
+    screen.ui.save.element = Element(role, "Salvar", actionable=True, owner=100)
+    text = await screen.tree()
+    assert re.search(r'^    - \[s\d+\] elemento "Salvar"$', text, re.M), text

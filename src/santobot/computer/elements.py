@@ -6,6 +6,7 @@ Everything here comes from the application: it is redacted, escaped and cut befo
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -24,7 +25,7 @@ MAX_DEPTH = 25
 MAX_TEXT = 200  # of each name and value
 WALK_SECONDS = 5.0  # for a whole tree
 CALL_TIMEOUT_S = 8.0  # for one job in a thread, whatever it is stuck on
-_MAX_ROLE = 40
+_ROLE = re.compile(r"[A-Za-z]{1,40}")  # the application picks it, and it is printed bare
 _SCANNED = 10_000  # characters the redaction looks at: far more than are shown
 
 # (left, top, width, height) as clicks take it, in the coordinates the agent uses.
@@ -79,7 +80,7 @@ def quoted(text: str, limit: int = MAX_TEXT) -> str:
 
 
 def role_of(element: Element) -> str:
-    return clean_name(_cut(element.role, _MAX_ROLE))
+    return element.role if _ROLE.fullmatch(element.role) else "elemento"
 
 
 def _cut(text: str, limit: int) -> str:
