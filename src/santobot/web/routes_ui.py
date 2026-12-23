@@ -20,6 +20,7 @@ from santobot.audit import Event
 from santobot.core import Core
 from santobot.doctor import run_doctor
 from santobot.messaging import MessagingError
+from santobot.notices import KINDS
 from santobot.permissions.categories import CATEGORIES
 from santobot.permissions.modes import MODE_LABELS_PT
 from santobot.routines import Routine
@@ -548,6 +549,9 @@ def _approvals_context(core: Core, **extra: Any) -> dict[str, Any]:
         "names": _names(core),
         "notes": [],
         "error": "",
+        "notices_on": core.notices.enabled(),
+        "notices_note": "",
+        "notices_error": "",
         **extra,
     }
 
@@ -625,6 +629,24 @@ def _decide(core: Core, chosen: set[int], *, approve: bool) -> list[str]:
             _count(late, "pedido já não estava pendente", "pedidos já não estavam pendentes") + "."
         )
     return notes
+
+
+@router.post("/notices/preferences")
+async def save_notices(request: Request, core: CoreDep, kinds: Many = None) -> Response:
+    context: dict[str, Any] = {}
+    if set(kinds or ()) <= set(KINDS):
+        core.set_notices(kinds or ())
+        context["notices_note"] = "Preferências salvas."
+    else:
+        context["notices_error"] = "Tipo de aviso desconhecido."
+    return changed(
+        request,
+        page="approvals.html",
+        part="_notices.html",
+        context=_approvals_context(core, **context),
+        back_to="/approvals",
+        status=422 if "notices_error" in context else 200,
+    )
 
 
 def _count(number: int, one: str, many: str) -> str:

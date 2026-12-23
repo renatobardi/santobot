@@ -1,0 +1,21 @@
+{% import "_macros.html" as ui %}
+<form id="preferencias-avisos" {{ ui.posts("/notices/preferences", "preferencias-avisos") }}>
+  {{ ui.problem(notices_error) }}
+  {% if notices_note %}
+  <p class="notice" role="status">{{ notices_note }}</p>
+  {% endif %}
+  <fieldset>
+    <legend>Avisar sobre</legend>
+    {% for kind, label, hint in [
+      ("approvals", "Aprovações", "um agente pede aprovação"),
+      ("requests", "Pedidos", "um pedido seu termina ou falha"),
+      ("routines", "Rotinas", "uma rotina falha"),
+    ] %}
+    <label class="check">
+      <input type="checkbox" name="kinds" value="{{ kind }}"{% if kind in notices_on %} checked{% endif %}>
+      <span>{{ label }} <span class="hint">{{ hint }}</span></span>
+    </label>
+    {% endfor %}
+  </fieldset>
+  <button>Salvar preferências</button>
+</form>

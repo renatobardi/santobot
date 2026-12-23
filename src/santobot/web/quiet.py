@@ -1,7 +1,8 @@
 """Changes in the UI while an agent may be the one clicking.
 
-They wait, except those that can only take power away from the agents: an agent that never stops
-clicking must not keep its owner from stopping it. What is not listed here waits.
+They wait, except those that can only take power away from the agents, so that one that never stops
+clicking cannot keep its owner from stopping it, and turning notices off, which grants nothing.
+What is not listed here waits.
 """
 
 from __future__ import annotations
@@ -48,6 +49,11 @@ def _only_removes_categories(request: Request, form: FormData) -> bool:
     return current.issuperset(form.getlist("categories"))
 
 
+def _only_turns_notices_off(request: Request, form: FormData) -> bool:
+    core: Core = request.app.state.core
+    return core.notices.enabled().issuperset(form.getlist("kinds"))
+
+
 # By the function that serves the route. Each looks at what will really be done, in full: a field
 # sent twice, for one, never passes.
 _ONLY_REDUCES: dict[object, Callable[[Request, FormData], bool]] = {
@@ -59,6 +65,9 @@ _ONLY_REDUCES: dict[object, Callable[[Request, FormData], bool]] = {
     routes_ui.add_rule: _restricts,
     routes_ui.remove_rule: _removes_allow_rule,
     routes_ui.set_categories: _only_removes_categories,
+    # It grants nothing and hides no approval from the panel: the title and the badge have no
+    # switch. Stopping the pop-ups must not wait for an agent that keeps clicking.
+    routes_ui.save_notices: _only_turns_notices_off,
 }
 
 

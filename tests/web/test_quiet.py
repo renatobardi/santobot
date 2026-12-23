@@ -215,3 +215,16 @@ async def test_a_new_route_waits_until_it_is_listed(site: Site, clock: Clock) ->
         assert is_busy(await during_input(site, clock, path)), path
         clock.last = None
         assert (await site.post(path)).status == 200
+
+
+# --- notices: turning them off only asks less of the person ------------------------------------
+
+
+async def test_turning_notices_off_always_works(site: Site, clock: Clock) -> None:
+    path = "/notices/preferences"
+    for kinds in (["requests", "routines"], ["routines"], []):
+        reply = await during_input(site, clock, path, {"kinds": kinds})
+        assert reply.status == 200, kinds
+    for more in (["approvals"], ["routines"]):
+        assert is_busy(await during_input(site, clock, path, {"kinds": more})), more
+    assert site.core.notices.enabled() == set()

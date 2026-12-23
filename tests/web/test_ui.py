@@ -283,7 +283,8 @@ async def test_batch_approval_of_two_agents(site: Site) -> None:
     for text in ("touch x", "touch y", "Exec(touch)", "Precisa da sua aprovação.", "Ana", "Bia"):
         assert text in page
     assert re.search(r'id="pendentes"[^>]*>3<', page)
-    assert " checked" not in page
+    requests, _, notices = page.partition('<section id="avisos"')
+    assert notices and " checked" not in requests  # no request comes ticked
 
     ids = {approval.agent_id: approval.id for approval in site.core.approvals.pending()}
     form = {"ids": [ids["ana"], ids["bia"]], "decision": "approve"}

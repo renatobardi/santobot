@@ -9,7 +9,7 @@ import asyncio
 import contextlib
 import os
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -25,6 +25,7 @@ from santobot.gate import PolicyGate, ToolGrants
 from santobot.memory import MemoryStore
 from santobot.memory_tools import register_memory_tools
 from santobot.messaging import Messaging, register_messaging_tools
+from santobot.notices import Notices
 from santobot.paths import ensure_private_dir
 from santobot.permissions.categories import CATEGORIES
 from santobot.permissions.modes import (
@@ -65,12 +66,17 @@ class Core:
     scheduler: Scheduler
     browser: BrowserManager
     computer: ComputerController
+    notices: Notices
     # Read on every call, so an admin's change applies without a restart. Raises
     # ``PolicyError`` for a broken file: callers must fail closed.
     org_policy: Callable[[], OrgPolicy]
     # The chosen mode as far as the org allows it, whether or not the agent is running.
     effective_mode_of: Callable[[str], PermissionMode]
     _scheduler_task: asyncio.Task[None] | None = None
+
+    def set_notices(self, kinds: Collection[str]) -> None:
+        self.notices.keep(kinds)
+        self.audit.record("notices.changed", payload={"on": sorted(self.notices.enabled())})
 
     async def start(self) -> None:
         await self.supervisor.start()
@@ -357,6 +363,7 @@ def build_core(
         scheduler=scheduler,
         browser=browser,
         computer=computer,
+        notices=Notices(db),
         org_policy=org_policy,
         effective_mode_of=effective_mode_of,
     )
