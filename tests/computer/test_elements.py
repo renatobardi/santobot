@@ -881,3 +881,52 @@ async def test_a_secret_cut_by_the_scan_limit_does_not_show(screen: Screen, wher
 async def test_a_long_word_cut_by_the_scan_limit_is_dropped(screen: Screen) -> None:
     screen.ui.field.element = Element("textfield", "t", value="y" * (elements._SCANNED + 1))
     assert 'value="…"' in await screen.tree()
+
+
+async def hung_typing(screen: Screen, monkeypatch: pytest.MonkeyPatch, wait: float) -> Any:
+    """A call typing by reference whose application stops answering before the focus moves."""
+    monkeypatch.setattr(elements, "CALL_TIMEOUT_S", wait)
+    screen.controller.settle_s = 0.2
+    ref = await screen.ref_of("Título")
+    screen.ui.hang = threading.Event()
+    call = asyncio.create_task(screen.call("santo_screen_type", {"text": "oi", "ref": ref}))
+    await asyncio.sleep(0.1)
+    return call
+
+
+@pytest.mark.parametrize("wait", [0.1, 5.0], ids=["the call gave up", "the call still waits"])
+async def test_a_hung_app_does_not_keep_the_browser_from_the_person(
+    screen: Screen, monkeypatch: pytest.MonkeyPatch, wait: float
+) -> None:
+    taken: list[bool] = []
+    screen.controller.held = lambda agent_id: bool(taken)
+    call = await hung_typing(screen, monkeypatch, wait)
+    taken.append(True)
+    assert await screen.controller.settle("bot") == "left"
+    screen.ui.hang.set()  # the application wakes, with the person at the browser
+    with pytest.raises(ToolError):
+        await call
+    await asyncio.sleep(0.2)
+    assert screen.ui.focus_on is None and screen.backend.events == []
+    # Nor later: a takeover that is over does not let the old call go on.
+    taken.clear()
+    assert screen.backend.events == []
+
+
+async def test_input_already_on_its_way_keeps_the_takeover_waiting(screen: Screen) -> None:
+    release = threading.Event()
+    focus = screen.ui.focus
+
+    def slow(handle: object) -> None:
+        release.wait(5)
+        focus(handle)
+
+    screen.ui.focus = slow  # type: ignore[method-assign]
+    screen.controller.settle_s = 0.2
+    ref = await screen.ref_of("Título")
+    call = asyncio.create_task(screen.call("santo_screen_type", {"text": "oi", "ref": ref}))
+    await asyncio.sleep(0.1)
+    assert await screen.controller.settle("bot") == "busy"
+    release.set()
+    await asyncio.gather(call, return_exceptions=True)
+    assert await screen.controller.settle("bot") == "done"

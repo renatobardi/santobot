@@ -158,7 +158,9 @@ páginas (um download do agente em andamento, ou esperando a sua resposta, se pe
 casos ele segue como do agente). Enquanto está com você:
 
 - as ferramentas de navegador daquele agente esperam, até 10 minutos (um lote pausa no próximo
-  passo), e as de tela são recusadas. Outro agente com controle de tela ainda poderia ver a janela;
+  passo), e as de tela são recusadas. Uma ação de tela presa num app que não responde é deixada
+  para trás depois de 30 s (o painel avisa), salvo se ainda estiver enviando teclas ou mouse. Outro
+  agente com controle de tela ainda poderia ver a janela;
 - você vai a qualquer site, menos o painel do SantoBot; pop-ups, diálogos e escolha de arquivos
   funcionam como em qualquer navegador, e o que você baixar vai para a sua pasta de downloads;
 - nada do que você faz é registrado nem devolvido: a auditoria guarda só pedido, quem está com o

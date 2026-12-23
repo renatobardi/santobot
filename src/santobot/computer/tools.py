@@ -34,6 +34,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Sequence
@@ -41,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from santobot.audit import Audit
 from santobot.computer import elements
@@ -196,6 +197,11 @@ _PERSON = "the person has the browser: the screen is not used meanwhile"
 # Whose tool call this task, and the threads it starts, are serving.
 _agent: ContextVar[str] = ContextVar("santobot_screen_agent", default="")
 _SETTLE_POLL_S = 0.05
+# How many takeovers had gone ahead without something of the agent's when this call began.
+_since: ContextVar[int] = ContextVar("santobot_screen_since", default=0)
+# What a takeover found: everything over; only looks under way, given up on; or input of the
+# agent's still on its way, which nothing can call back.
+Settled = Literal["done", "left", "busy"]
 
 
 def _identifier(text: str) -> str:
@@ -275,6 +281,9 @@ class ComputerController:
         """
         self.held = held
         self._busy: Counter[str] = Counter()  # effects under way, by agent
+        self._inputs: Counter[str] = Counter()  # of those, the ones sending input right now
+        self._left: Counter[str] = Counter()  # takeovers that did not wait for all of them
+        self._giving_up = threading.Lock()  # input starts on threads: not while giving up
         self._threaded_load = threaded_load
         self._loading: asyncio.Future[InputBackend] | None = None
         self._forbidden = forbidden
@@ -302,21 +311,48 @@ class ComputerController:
         self._last_input: float | None = None
         self._sending = 0  # inputs still being posted
 
-    async def settle(self, agent_id: str) -> bool:
-        """Once nothing of the agent's is looking at the screen or using it; ``False`` if
-        something still is after ``settle_s``. Call with ``held`` already true.
+    def generation(self, agent_id: str) -> int:
+        """What a call takes note of as it begins, to know whether it has been given up on."""
+        return self._left[agent_id]
+
+    async def settle(self, agent_id: str) -> Settled:
+        """Once nothing of the agent's is looking at the screen or using it, or after
+        ``settle_s``. Call with ``held`` already true. What is left behind then sends no input
+        when it wakes and its answer is thrown away; input already on its way is ``busy``.
         """
         loop = asyncio.get_running_loop()
         end = loop.time() + self.settle_s
         while self._busy[agent_id]:
             if loop.time() >= end:
-                return False
+                with self._giving_up:
+                    if self._inputs[agent_id]:
+                        return "busy"
+                    self._left[agent_id] += 1
+                return "left"
             await asyncio.sleep(_SETTLE_POLL_S)
-        return True
+        return "done"
+
+    def _refuse_if_abandoned(self) -> None:
+        if self._left[_agent.get()] != _since.get():
+            raise _PersonHasIt(_PERSON)
 
     def _refuse_if_held(self) -> None:
         if self.held(_agent.get()):
             raise _PersonHasIt(_PERSON)
+        self._refuse_if_abandoned()
+
+    @contextlib.contextmanager
+    def _input(self, agent_id: str, since: int) -> Iterator[None]:
+        """Around input sent from a thread, which a takeover cannot call back."""
+        with self._giving_up:
+            if self._left[agent_id] != since:
+                raise _PersonHasIt(_PERSON)
+            self._inputs[agent_id] += 1
+        try:
+            yield
+        finally:
+            with self._giving_up:
+                self._inputs[agent_id] -= 1
 
     def _begin(self) -> Callable[[], None]:
         """Right before a look at the screen or an input, asked about however long ago: refused
@@ -336,6 +372,7 @@ class ComputerController:
         end = self._begin()
         try:
             yield
+            self._refuse_if_abandoned()  # what was seen for a call given up on goes nowhere
         finally:
             end()
 
@@ -839,9 +876,12 @@ class ComputerController:
         if seen.secure:
             raise _Refused(_SECURE)
 
+        since = _since.get()  # read here: the thread has no context of the call
+
         def focus() -> None:
             _current(source, seen)
-            source.focus(seen.handle)
+            with self._input(agent_id, since):  # not once the person has been let in
+                source.focus(seen.handle)
 
         self._last_input = time.monotonic()  # it moves the focus: input too
         await self._in_focus_thread(focus)
@@ -1097,10 +1137,14 @@ class ComputerController:
 
     async def _post(self, post: Callable[[], None]) -> None:
         end = self._begin()
+        agent_id = _agent.get()
+        self._inputs[agent_id] += 1  # nothing awaited since ``_begin``
 
         def sent(_: asyncio.Future[None]) -> None:
             self._sending -= 1
             self._last_input = time.monotonic()
+            with self._giving_up:
+                self._inputs[agent_id] -= 1
             end()
 
         self._sending += 1
@@ -1136,6 +1180,7 @@ def _audited(controller: ComputerController, tool: str, handler: _Handler) -> _H
 
     async def call(agent_id: str, arguments: JsonDict) -> str | ToolResult:
         _agent.set(agent_id)  # each call has a task of its own, or is awaited to its end
+        _since.set(controller.generation(agent_id))
         try:
             return await handler(agent_id, arguments)
         except ToolError as error:

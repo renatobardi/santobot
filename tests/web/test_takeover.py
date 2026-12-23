@@ -236,3 +236,14 @@ async def test_a_hand_back_of_an_earlier_takeover_does_nothing(ana: Site) -> Non
         assert number(reply) == second  # it is refreshed
     await change(ana, "return", takeover=second)
     assert holder(ana) == "agent"
+
+
+async def test_the_panel_says_that_a_screen_action_has_not_finished(ana: Site) -> None:
+    async def left(agent_id: str) -> str:
+        return "left"
+
+    ana.core.browser.screen_settled = left
+    said = "Uma ação de tela do agente ainda não terminou"
+    taken = await change(ana, "take")
+    assert holder(ana) == "person" and said in taken.text
+    assert said not in (await change(ana, "return", takeover="1")).text

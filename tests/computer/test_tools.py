@@ -1794,19 +1794,21 @@ async def test_a_takeover_waits_for_the_capture_under_way(rig: Rig) -> None:
     await asyncio.sleep(0.2)
     assert not settled.done() and other.done()
     release.set()
-    assert await asyncio.wait_for(settled, 5) is True
+    assert await asyncio.wait_for(settled, 5) == "done"
     await call
 
 
 async def test_a_takeover_does_not_wait_for_ever(rig: Rig) -> None:
     release = threading.Event()
     rig.controller.settle_s = 0.2
-    rig.controller._capture = lambda **options: release.wait(10) and b""
+    rig.controller._capture = lambda **options: release.wait(10) and fake_png(10, 10)
     call = asyncio.create_task(rig.call("santo_screen_capture", {}))
     await asyncio.sleep(0.1)
-    assert await rig.controller.settle("bot") is False
+    assert await rig.controller.settle("bot") == "left"
     release.set()
-    await asyncio.gather(call, return_exceptions=True)
+    with pytest.raises(ToolError):
+        await call
+    assert not rig.shots.exists() and rig.captures == 0  # what it grabs late is thrown away
 
 
 async def test_a_takeover_that_stops_a_drag_releases_the_button(rig: Rig) -> None:

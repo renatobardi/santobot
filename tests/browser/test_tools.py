@@ -1074,9 +1074,9 @@ async def test_the_person_has_it_only_once_the_screen_tools_are_done(
 ) -> None:
     release = asyncio.Event()
 
-    async def screen(agent_id: str) -> bool:
+    async def screen(agent_id: str) -> str:
         await release.wait()
-        return False  # it never finished
+        return "busy"  # input of its own is still on its way
 
     manager.screen_settled = screen
     taking = asyncio.create_task(manager.take_over("alpha"))

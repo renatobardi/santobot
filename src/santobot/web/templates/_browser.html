@@ -21,6 +21,9 @@
   {% if browser.holder == "person" %}
   <p>Você está no controle: o agente espera, e nada do que você fizer é registrado nem devolvido a ele.</p>
   <p class="hint">Antes de devolver, envie ou apague senhas e espere as páginas carregarem. O que você baixar vai para a sua pasta de downloads.</p>
+  {% if browser.unfinished %}
+  <p class="notice warn">Uma ação de tela do agente ainda não terminou: o que ela devolver será descartado e ela não envia mais nada.</p>
+  {% endif %}
   {% if browser.reloaded %}
   <p class="notice">O navegador estava escondido: foi reaberto com janela e as páginas abertas foram recarregadas.</p>
   {% endif %}

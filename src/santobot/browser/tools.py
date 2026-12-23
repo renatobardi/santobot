@@ -83,8 +83,8 @@ _ENDED = {  # why a takeover ended without a hand-back
 }
 
 
-async def _settled(agent_id: str) -> bool:
-    return True
+async def _settled(agent_id: str) -> str:
+    return "done"
 
 
 @dataclass(eq=False)
@@ -103,6 +103,7 @@ class TakeoverState:
     reloaded: bool  # a hidden browser was opened again to be seen
     reminded: bool  # it has been long with the person
     sealed: bool  # handed back with a password filled in, which the agent waits out
+    unfinished: bool  # a screen action was given up on: it sends nothing and says nothing
     number: int  # of the latest takeover: a hand-back names the one it means
     host: str  # where the tab of the waiting request is, said by us; none once the person has it
 
@@ -203,7 +204,8 @@ class BrowserManager:
         self._barred: dict[str, tuple[object, str]] = {}  # the turn that gets no browser, why
         self._ending: set[asyncio.Task[None]] = set()
         # Whether the agent's screen tools are done, which could see or drive the window.
-        self.screen_settled: Callable[[str], Awaitable[bool]] = _settled
+        self.screen_settled: Callable[[str], Awaitable[str]] = _settled
+        self._unfinished: set[str] = set()  # agents whose screen action was not waited out
 
     # --- who has the browser ------------------------------------------------------------------
 
@@ -222,6 +224,7 @@ class BrowserManager:
             agent_id in self._reloaded,
             agent_id in self._reminded,
             agent_id in self._sealed,
+            agent_id in self._unfinished,
             self._takeovers[agent_id],
             self.request_host(agent_id),
         )
@@ -256,7 +259,8 @@ class BrowserManager:
             control.hold()
             request = self._requests.get(agent_id)
             try:
-                if not await self.screen_settled(agent_id):
+                screen = await self.screen_settled(agent_id)
+                if screen == "busy":  # input of the agent's may still reach the window
                     raise BrowserError("an action of the screen tools is still under way")
                 session = self._session(agent_id)
                 reloaded = await session.take_over(request.tab if request else "")
@@ -265,6 +269,9 @@ class BrowserManager:
                 raise
             control.holder = "person"
             self._takeovers[agent_id] += 1
+            self._unfinished.discard(agent_id)
+            if screen == "left":
+                self._unfinished.add(agent_id)
             self._sealed.discard(agent_id)
             self._reminded.discard(agent_id)
             self._reloaded.discard(agent_id)
@@ -395,6 +402,7 @@ class BrowserManager:
         seconds = round(asyncio.get_running_loop().time() - self._since.pop(agent_id))
         self._reloaded.discard(agent_id)
         self._reminded.discard(agent_id)
+        self._unfinished.discard(agent_id)
         self.control(agent_id).release(why)
         self._record(kind, agent_id, {"seconds": seconds, **(payload or {})})
 
