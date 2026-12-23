@@ -65,15 +65,16 @@ Pedir e esperar o resultado num script de build (`-` lê o pedido da entrada pad
 git log -20 --oneline | santobot run redator - --wait > notas.md
 ```
 
-Disparar uma rotina por um atalho do sistema:
+Disparar uma rotina por um atalho do sistema (na fila do agente, responde o número do pedido):
 
 ```bash
 santobot routine run 3
 ```
 
 Com `--wait`, o progresso vai para a saída de erro (inclusive quando o pedido espera uma aprovação) e
-Ctrl+C para de esperar sem cancelar o pedido. Código de saída: `0` concluído; `1` falhou, foi
-cancelado ou o SantoBot não pôde atender agora (rotina em execução, entrada sintética recente);
+Ctrl+C para de esperar sem cancelar o pedido. Código de saída: `0` deu certo (no `status`, também
+enquanto o pedido está em andamento); `1` o pedido falhou ou foi cancelado (`run --wait` e
+`status`), ou o SantoBot não pôde atender agora (rotina em execução, entrada sintética recente);
 `2` uso errado ou SantoBot parado; `130` Ctrl+C.
 
 Antes de mandar a credencial, o comando exige que o servidor prove que a conhece
@@ -81,8 +82,8 @@ Antes de mandar a credencial, o comando exige que o servidor prove que a conhece
 
 O pedido entra como seu (origem `cli` na auditoria). A linha de comando não aprova, não muda
 permissões e não cria nem exclui nada. O `serve --scripts` grava a credencial em
-`~/.santobot/cli.json` (só o dono lê; no Windows vale a proteção da pasta) e a apaga ao sair; quem tem outro `SANTOBOT_HOME` ou
-usou `--home` precisa definir `SANTOBOT_HOME` também nos scripts.
+`~/.santobot/cli.json` (só o dono lê; no Windows vale a proteção da pasta) e a apaga ao sair; quem
+tem outro `SANTOBOT_HOME` ou usou `--home` precisa definir `SANTOBOT_HOME` também nos scripts.
 
 **Atenção:** um comando de agente que chama `santobot` (ou `python -m santobot`) sempre pede a sua
 aprovação, em qualquer modo, e nenhuma regra `allow` o libera. Isso não é uma barreira completa: um

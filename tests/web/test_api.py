@@ -266,8 +266,9 @@ async def test_routines_are_listed_without_secrets_or_prompts(site: Site, ana: N
 
 async def test_a_routine_fired_by_hand(site: Site, ana: None) -> None:
     number = routine(site)
-    assert (await post(site, f"/routines/{number}/run")).status == 202
+    fired = await post(site, f"/routines/{number}/run")
     (task,) = site.core.queue.list("ana")
+    assert (fired.status, json.loads(fired.text)) == (202, {"fired": True, "task_id": task.id})
     assert (task.source, task.prompt) == (f"routine:{number}", "olhe")
     (event,) = site.core.audit.list(kind="routine.fired")
     assert event.payload["origin"] == "cli"

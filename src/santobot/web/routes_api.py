@@ -88,15 +88,17 @@ async def list_routines(request: Request, agent: str | None = None) -> Response:
 @router.post("/routines/{routine_id}/run")
 async def run_routine(request: Request, routine_id: str) -> Response:
     core: Core = request.app.state.core
+    number = _number(routine_id)
     try:
-        fired = core.scheduler.fire_by_hand(_number(routine_id))
+        fired = core.scheduler.fire_by_hand(number)
     except LookupError as exc:
         raise NotFound("Esta rotina não existe.") from exc
     if not fired:
         raise HTTPException(
             409, "A rotina não foi disparada: está desativada, em execução ou o agente pausado."
         )
-    return _json(core, {"fired": True}, 202)
+    # The run it has just opened; a one-off (print) run has no task.
+    return _json(core, {"fired": True, "task_id": core.routines.runs(number, 1)[0].task_id}, 202)
 
 
 @router.get("/approvals")

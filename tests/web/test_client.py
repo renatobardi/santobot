@@ -189,6 +189,35 @@ async def test_status(site: Site, ana: None, santobot: Run) -> None:
     assert (await santobot("status", "abc"))[0] == 2
 
 
+@pytest.mark.parametrize("flags", [(), ("--json",)])
+async def test_status_of_a_task_that_did_not_get_there(
+    site: Site, ana: None, santobot: Run, flags: tuple[str, ...]
+) -> None:
+    async def fail(provider: FakeProvider, prompt: str) -> None:
+        raise RuntimeError("quebrou")
+
+    site.devin.script = fail
+    site.core.send("ana", "oi")
+    await eventually(lambda: site.core.queue.get(1).status == "failed")
+    code, out, _ = await santobot("status", "1", *flags)
+    assert code == 1 and "quebrou" in out
+    site.core.supervisor.pause("ana")
+    site.core.send("ana", "outro")
+    assert (await santobot("status", "2", *flags))[0] == 0  # still waiting
+    await site.core.supervisor.cancel(2)
+    assert (await santobot("status", "2", *flags))[0] == 1
+
+
+async def test_a_one_off_routine_has_no_task_to_give(site: Site, ana: None, santobot: Run) -> None:
+    site.core.routines.create(
+        "ana", name="r", prompt="p", schedule_kind="interval", schedule_expr="1h", runner="print"
+    )
+    code, out, _ = await santobot("routine", "run", "1", "--json")
+    assert (code, json.loads(out)) == (0, {"fired": True, "task_id": None})
+    await eventually(lambda: site.core.routines.runs(1)[0].status == "failed")  # no Devin here
+    assert await santobot("routine", "run", "1") == (0, "Rotina 1 disparada.\n", "")
+
+
 async def test_routines(site: Site, ana: None, santobot: Run) -> None:
     assert await santobot("routine", "list") == (0, "Nenhuma rotina.\n", "")
     site.devin.script = never
@@ -200,7 +229,7 @@ async def test_routines(site: Site, ana: None, santobot: Run) -> None:
     code, out, _ = await santobot("routine", "list", "--json")
     assert json.loads(out)["routines"][0]["name"] == "resumo"
     assert await santobot("routine", "list", "bia") == (2, "", "Este agente não existe.\n")
-    assert await santobot("routine", "run", "1") == (0, "Rotina 1 disparada.\n", "")
+    assert await santobot("routine", "run", "1") == (0, "Rotina 1 disparada: pedido 1.\n", "")
     code, out, err = await santobot("routine", "run", "1")
     assert (code, out) == (1, "") and "não foi disparada" in err
     assert (await santobot("routine", "run", "9"))[::2] == (2, "Esta rotina não existe.\n")

@@ -181,7 +181,8 @@ def status(api: _Api, args: argparse.Namespace) -> int:
         state += ", aguardando aprovação no painel"
     lines = [f"Pedido {task['id']} ({task['agent_id']}): {state}"]
     lines += [text for text in (task["error"], task["result"]) if text]
-    return _show(args, task, lines)
+    _show(args, task, lines)
+    return 1 if task["status"] in ("failed", "cancelled") else 0
 
 
 def list_routines(api: _Api, args: argparse.Namespace) -> int:
@@ -198,7 +199,8 @@ def list_routines(api: _Api, args: argparse.Namespace) -> int:
 
 def run_routine(api: _Api, args: argparse.Namespace) -> int:
     answer = api("POST", f"/routines/{args.routine}/run", {})
-    return _show(args, answer, [f"Rotina {args.routine} disparada."])
+    task = f": pedido {answer['task_id']}" if answer["task_id"] else ""
+    return _show(args, answer, [f"Rotina {args.routine} disparada{task}."])
 
 
 def approvals(api: _Api, args: argparse.Namespace) -> int:
