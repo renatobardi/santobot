@@ -119,7 +119,7 @@ sobrescrever e sem permissão de execução; o SantoBot nunca abre, executa nem 
 página aprovada e de endereço (redirecionamentos incluídos) em site aprovado; `blob:` e `data:` só
 de página aprovada. Um por vez, 100 MB por arquivo e 500 MB na pasta; cada um é auditado com
 endereço, tamanho e SHA-256 (`santo_browser_downloads` lista os últimos). Vale também para o que
-você baixar na janela do agente. No macOS e no Windows o arquivo é marcado como vindo da internet;
+você baixar na janela do agente sem assumir o navegador. No macOS e no Windows o arquivo é marcado como vindo da internet;
 no Linux, não.
 
 **Uploads.** `santo_browser_upload` dá até 5 arquivos (20 MB cada, sem pastas) a um campo de arquivo
@@ -133,11 +133,33 @@ arquivos nativo não abre enquanto o agente age; aberto depois, é seu.
 Pedidos de localização, câmera, microfone, notificações, área de transferência e afins são sempre
 recusados.
 
+**Assumir o navegador.** A janela do agente é visível, a menos que você a esconda na página dele
+(mudar fecha o navegador; o perfil, com os logins que ele guarda, é o mesmo). Para um login, um
+segundo fator ou um CAPTCHA, use **Assumir o navegador** e depois **Devolver ao agente**; o agente
+também pode pedir (`santo_browser_request_takeover`, com o motivo nas palavras dele; aparece em
+Aprovações e nunca é aceito em lote). Um navegador escondido reabre com janela e recarrega as
+páginas. Enquanto está com você:
+
+- as ferramentas de navegador daquele agente esperam, até 10 minutos (um lote pausa no próximo
+  passo), e as de tela são recusadas. Outro agente com controle de tela ainda poderia ver a janela;
+- você vai a qualquer site, menos o painel do SantoBot; pop-ups, diálogos e escolha de arquivos
+  funcionam como em qualquer navegador, e o que você baixar vai para a sua pasta de downloads;
+- nada do que você faz é registrado nem devolvido: a auditoria guarda só pedido, quem está com o
+  navegador e por quanto tempo.
+
+Na devolução, aba em site não aprovado é esvaziada (pop-up fora do escopo é fechado), os demais
+viram abas do agente, o histórico das abas é apagado, o que ainda carregava é interrompido e os
+sites que você visitou não ficam aprovados. O que ficou visível numa página de site aprovado, o
+agente pode ler depois: não deixe ali um código de segundo fator digitado. Os cookies de sessão se
+perdem quando o navegador fecha (mudar a opção, ou reabrir um escondido com janela). Pausar ou
+excluir o agente encerra o controle; o SantoBot só lembra você depois de 30 minutos, nunca devolve
+sozinho.
+
 **Senhas no navegador.** O agente nunca digita em campo de senha. Enquanto um campo de senha de um
 site aprovado está preenchido, a página fica lacrada: nenhuma ferramenta do navegador devolve nada
 dela (nem captura), e o agente só pode esperar o carregamento ou sair; quem termina o login é você.
 Conta como campo de senha o `type=password`, o `autocomplete` `current-password`/`new-password`, o
-que já foi um no mesmo documento e o que tem o mesmo `id` ou `name`. O SantoBot não guarda o valor
+que já foi um no mesmo documento, o que recebeu digitação como senha e o que tem o mesmo `id` ou `name`. O SantoBot não guarda o valor
 de senha nenhuma. Ficam de fora: senha que o próprio site mostra como texto comum (nessa página,
 depois de o campo esvaziar, ou na seguinte), botão "mostrar senha" que troca o campo por outro sem
 nada disso, componente que não é um `input` e login dentro de quadro de site não aprovado.
