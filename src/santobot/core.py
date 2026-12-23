@@ -342,7 +342,7 @@ def build_core(
     # The panel is where the human approves things: no agent may ever open it.
     panel_port = urlsplit(bridge_url).port
     assert panel_port is not None
-    browser = BrowserManager(agents=agents, gate=gate, forbidden_ports=(panel_port,))
+    browser = BrowserManager(agents=agents, gate=gate, audit=audit, forbidden_ports=(panel_port,))
     register_browser_tools(tools, browser)
     computer = ComputerController(
         gate=gate,

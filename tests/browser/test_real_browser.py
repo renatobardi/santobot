@@ -2434,3 +2434,31 @@ async def test_closing_the_last_tab_and_the_session(site: Site, session: Browser
     await session.tab_close("t1")
     assert await _listing(session) == ['t2 (selected): "" about:blank']
     assert (await session.goto(site.ok("/"))).title == "Home"
+
+
+async def test_the_tabs_of_one_agent_are_not_seen_by_another(
+    site: Site, tmp_path: Path, db: Database
+) -> None:
+    agents = AgentStore(db, tmp_path / "home")
+    first, second = agents.create("alpha"), agents.create("beta")
+
+    async def allow(*args: object, **kwargs: object) -> None:
+        pass
+
+    gate: Any = SimpleNamespace(require=allow, denies=lambda *args: False)
+    channel = detect_channel()
+    if channel is None:
+        pytest.skip("no Chrome or Edge installed")
+    manager = BrowserManager(agents=agents, gate=gate, channel=channel, headless=True)
+    registry = ToolRegistry()
+    register_browser_tools(registry, manager)
+    try:
+        await registry.call(first.id, "santo_browser_open", {"url": site.ok("/")})
+        await registry.call(first.id, "santo_browser_tab_open", {"url": site.ok("/form")})
+        await registry.call(second.id, "santo_browser_open", {"url": site.ok("/closer")})
+        other = await registry.call(second.id, "santo_browser_tabs", {})
+        assert other == f't1 (selected): "Closer" {site.ok("/closer")}'
+        with pytest.raises(ToolError, match="no tab with that id"):
+            await registry.call(second.id, "santo_browser_tab_select", {"id": "t2"})
+    finally:
+        await manager.close_all()

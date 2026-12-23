@@ -80,6 +80,13 @@ ação sua, e nenhum agente tem ferramenta para isso. A captura é a da tela com
 instante; sem a contagem, a janela do navegador aparece nela. O modelo precisa receber imagens. A captura real em cada sistema não é coberta
 por teste automático.
 
+**Abas.** Cada agente tem até 8 abas só dele (`santo_browser_tabs`, `_tab_open`, `_tab_select`,
+`_tab_close`); as outras ferramentas agem na selecionada, e cada aba tem as mesmas proteções. Um
+pop-up para endereço aprovado vira aba: a janela do site não carrega nada, o endereço é reaberto
+(sem `window.opener` nem `Referer`; login por pop-up não funciona). Para outro endereço é barrado e
+auditado, sem pedir aprovação; pop-up sem endereço ou que envia formulário é fechado. Senha
+preenchida lacra só a própria aba.
+
 **Senhas no navegador.** O agente nunca digita em campo de senha. Enquanto um campo de senha de um
 site aprovado está preenchido, a página fica lacrada: nenhuma ferramenta do navegador devolve nada
 dela (nem captura), e o agente só pode esperar o carregamento ou sair; quem termina o login é você.

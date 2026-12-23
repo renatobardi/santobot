@@ -49,7 +49,7 @@ _TAB_S = 3.0  # for a tab to say what it shows, or to come to the front
 _POPUP_S = 5.0  # for popups to load before the action that opened them answers
 _NO_TAB = "no tab is open: use santo_browser_open first"
 _UNKNOWN_TAB = "no tab with that id: see santo_browser_tabs"
-_FULL = f"there are already {_MAX_TABS} tabs: close one with santo_browser_tab_close first"
+TABS_FULL = f"there are already {_MAX_TABS} tabs: close one with santo_browser_tab_close first"
 _GONE = (
     "the selected tab was closed by its page: list them with santo_browser_tabs and choose one "
     "with santo_browser_tab_select"
@@ -336,7 +336,7 @@ class BrowserSession:
             if not self._live():
                 await self._ensure_page()  # its blank tab is the new one
             elif self.full:
-                raise BrowserError(_FULL)
+                raise BrowserError(TABS_FULL)
             else:
                 self._selected = await self._new_tab()
             assert self._selected is not None

@@ -346,6 +346,13 @@ async def test_permission_changes_forget_approved_sites_and_apps(
     assert sorted(forgotten) == [("browser", agent.id), ("computer", agent.id)]
 
 
+async def test_a_blocked_popup_reaches_the_audit_trail(core: Core) -> None:
+    agent = core.create_agent("Ana")
+    core.browser._channel = "chrome"  # nothing is launched
+    core.browser._session(agent.id).on_popup_blocked("https://b.example/x")
+    assert [event.agent_id for event in core.audit.list(kind="browser.popup_blocked")] == [agent.id]
+
+
 async def test_agents_cannot_browse_the_panel(core: Core, devin: FakeDevin) -> None:
     agent = core.create_agent("Ana", permission_mode="full")
     refused: list[str] = []
