@@ -232,7 +232,8 @@ Ferramentas `santo_screen_capture`, `_elements`, `_click`, `_type`, `_key`, `_sc
   plano (papel, nome, valor, estado, posição), com a mesma autorização da captura. `_click` e
   `_type` aceitam `ref` (ex.: `s12`); a referência morre com uma árvore nova, com a troca do app em
   primeiro plano ou se o elemento sumir ou mudar de papel, nome ou dono. Limites: 500 elementos, 25
-  níveis, 200 caracteres por nome e valor, 5 s; passou disso, a resposta avisa que está truncada. O
+  níveis, 200 caracteres por nome e valor, 40 mil no total, 5 s; passou disso, a resposta avisa que
+  está truncada. Uma leitura de cada vez por agente e por app. O
   texto é dado não confiável e passa pela redação de segredos. macOS e Windows; **no Linux não há**
   (as bibliotecas do AT-SPI são LGPL). O que saber:
   - A árvore mostra mais que a captura: conteúdo fora da área rolada, janelas cobertas ou

@@ -702,3 +702,41 @@ async def test_hung_reads_leave_room_for_the_focus_check(
     assert screen.backend.events == [("type", "oi")]
     hang.release.set()
     await reading
+
+
+# --- the size of the answer --------------------------------------------------
+
+
+async def test_text_is_cut_after_escaping(screen: Screen) -> None:
+    hidden = "\u202e" * 5000  # each becomes six characters
+    screen.ui.field.element = Element("textfield", hidden, value=hidden)
+    text = await screen.tree()
+    (line,) = [line for line in text.splitlines() if " textfield " in line and "value=" in line]
+    assert len(line) < 2 * elements.MAX_TEXT + 60
+
+
+async def test_the_whole_answer_is_capped_and_says_so(screen: Screen) -> None:
+    screen.ui.window.children = [
+        node("button", f"{n} " + "\u200b" * 500, actionable=True) for n in range(400)
+    ]
+    text = await screen.tree()
+    assert len(text) <= elements.MAX_OUTPUT
+    assert len(text) > elements.MAX_OUTPUT - 1000
+    assert "truncada" in text and "limite de texto" in text
+    shown = re.findall(r"\[(s\d+)\]", text)
+    assert set(screen.controller._trees["bot"].refs) == set(shown)
+
+
+async def test_redaction_and_formatting_stay_off_the_event_loop(
+    screen: Screen, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    on_loop: list[bool] = []
+    real = elements.redact
+
+    def spy(text: str) -> str:
+        on_loop.append(threading.current_thread() is threading.main_thread())
+        return real(text)
+
+    monkeypatch.setattr(elements, "redact", spy)
+    await screen.tree()
+    assert on_loop and not any(on_loop)
