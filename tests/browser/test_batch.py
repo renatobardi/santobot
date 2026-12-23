@@ -703,3 +703,27 @@ async def test_the_approval_a_step_needs_says_which_step_and_what_it_does(app: A
     assert row.detail["passo"] == {"tool": "santo_browser_open", "arguments": {"url": B}}
     app.answer(row)
     await call
+
+
+async def test_a_step_does_not_spend_a_grant_given_for_one_call(app: App) -> None:
+    tool = "mcp__santobot__santo_browser_click"
+    app.core.add_rule(app.agent, "ask", f"Mcp({tool})")
+    arguments = {"steps": [OPEN, step("click", selector="#one")]}
+
+    async def script(provider: FakeProvider, prompt: str) -> None:
+        asking = asyncio.create_task(provider.permission(tool))  # Devin, about one click
+        app.answer(await app.pending())
+        await asking
+        batch = asyncio.create_task(app.core.tools.invoke(app.agent, BATCH, arguments))
+        # The step asks, whatever was granted to a call.
+        assert await _asked_or_answered(app, batch) == ["Passo 2 de 2: santo_browser_click"]
+        app.answer(await app.pending())
+        await batch
+        await app.core.tools.invoke(app.agent, "santo_browser_click", {"selector": "#two"})
+
+    app.devin.script = script
+    task = app.core.send(app.agent, "vai")
+    await app.core.supervisor.wait_idle(app.agent)
+    assert app.core.queue.get(task.id).status == "done"
+    assert app.world.log == [f"goto {A}", "click #one", "click #two"]
+    assert app.core.approvals.pending() == []  # the grant was still there for its call

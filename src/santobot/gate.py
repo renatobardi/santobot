@@ -209,7 +209,8 @@ class PolicyGate:
     ) -> None:
         """``require`` for a call to an MCP ``tool``, unless Devin has already asked about it."""
         action = Action(RuleKind.MCP, tool)
-        granted = self._grants.take(agent_id, tool)
+        # A grant is for the one call Devin asked about: a step of a batch is not it.
+        granted = batch_step.get() is None and self._grants.take(agent_id, tool)
         decision = self._decide(agent_id, action)
         if decision.effect is Effect.DENY:
             self._settle(agent_id, action, title, decision)
