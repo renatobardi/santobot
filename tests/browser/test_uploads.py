@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -38,3 +39,14 @@ def test_copies_keep_their_names_apart(tmp_path: Path) -> None:
     paths = [Path(p) for p in stage(tmp_path / "s", [("a.txt", b"1"), ("a.txt", b"2")])]
     assert [p.name for p in paths] == ["a.txt", "a.txt"] and paths[0] != paths[1]
     assert [p.read_bytes() for p in paths] == [b"1", b"2"]
+
+
+def test_a_file_with_another_name_elsewhere_is_not_taken(tmp_path: Path) -> None:
+    path = tmp_path / "a.txt"
+    path.write_bytes(b"one")
+    seen = look(path)
+    os.link(path, tmp_path / "other")
+    with pytest.raises(UploadError, match="hard link"):
+        read(seen)
+    with pytest.raises(UploadError, match="hard link"):
+        look(path)
