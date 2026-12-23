@@ -228,7 +228,7 @@ tudo** (falha fechada).
 
 ## Controle de tela
 
-Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move`, `_drag`,
+Ferramentas `santo_screen_capture`, `_elements`, `_click`, `_type`, `_key`, `_scroll`, `_move`, `_drag`,
 `santo_app_open`, `santo_app_focus` e `santo_window_list`. Precisam do extra `computer`;
 `santobot doctor` diz qual backend está em uso e o que falta.
 
@@ -236,6 +236,34 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
   plano, liberado por regra `App(…)` ou por uma aprovação que vale a sessão. Rolar, mover e arrastar
   exigem que cada ponto tocado seja comprovadamente desse app; arrasto que sai dele é recusado.
   Atalhos de sistema e cantos da tela são recusados.
+- **Ler elementos**: `santo_screen_elements` devolve a árvore de acessibilidade do app em primeiro
+  plano (papel, nome, valor, estado, posição), com a mesma autorização da captura. `_click` e
+  `_type` aceitam `ref` (ex.: `s12`); a referência morre com uma árvore nova, com a troca do app em
+  primeiro plano ou se o elemento sumir ou mudar de papel, nome ou dono. Limites: 500 elementos, 25
+  níveis, 200 caracteres por nome e valor, 40 mil no total, 5 s; passou disso, a resposta avisa que
+  está truncada. Uma leitura de cada vez por agente e por app. O
+  texto é dado não confiável e passa pela redação de segredos. macOS e Windows; **no Linux não há**
+  (as bibliotecas do AT-SPI são LGPL). O que saber:
+  - A árvore mostra mais que a captura: conteúdo fora da área rolada, janelas cobertas ou
+    minimizadas do mesmo app. A barra de menus (macOS) e, no Windows, janelas que não sejam a da
+    frente (inclusive menus e diálogos soltos) ficam de fora.
+  - Conteúdo de outro app embutido na janela aparece só como "conteúdo de outro app omitido".
+    Processos auxiliares (conteúdo web, painéis de abrir/salvar do sistema, *renderers*) contam
+    como parte do app; um auxiliar de outro app sem janela própria também passa.
+  - Apps que não expõem acessibilidade (desenho próprio, parte dos apps Electron) aparecem vazios
+    ou pela metade.
+  - **Senhas**: campo que o sistema marca como seguro aparece só como "campo seguro", sem valor, e
+    não recebe texto; com o
+    foco nele só passam tab, shift+tab, enter, escape e backspace (quem digita é a pessoa). Um campo que o app não
+    marca (senha exibida como texto, app sem acessibilidade) não é reconhecido; no Linux, nenhum é.
+    Colar pelo menu ou pelo botão direito não é impedido.
+  - Para escrever, só passa sem leitura do foco quando o sistema diz que nada tem o foco ou quando
+    não há árvore de acessibilidade (Linux). Se o app não responde, dá erro ou o elemento com foco
+    não pode ser lido, a digitação é recusada com o motivo; apps que expõem mal a acessibilidade
+    podem não aceitar texto.
+  - O foco é conferido antes de cada pedaço digitado, não a cada tecla.
+  - Clique por `ref` vai no centro da posição atual do elemento: algo do próprio app por cima dele
+    recebe o clique. Uma lista que reaproveita linhas com o mesmo nome pode trocar o que há ali.
 - **Abrir e trocar de app**: só por identificador (bundle id, `.exe`, id de entrada `.desktop` ou
   nome do programa), nunca caminho, URL ou argumentos. Sem regra `Open(…)`, abrir pede aprovação
   **a cada vez**, e essa aprovação não libera controlar o app. O app é resolvido uma vez só: o
@@ -314,7 +342,8 @@ Não verificado:
 - **Linux em máquina real** (inclusive o sandbox fora do macOS): passa no CI, nunca rodou com o
   Devin de verdade.
 - **Controle de tela em tela real** (macOS, Windows e Linux/X11): eventos de mouse/teclado, janela
-  sob o ponteiro, listar, abrir e trocar de app foram testados só com backends e bibliotecas falsas.
+  sob o ponteiro, listar, abrir e trocar de app e a leitura de elementos (inclusive o
+  reconhecimento de campos de senha) foram testados só com backends e bibliotecas falsas.
 - A **tabela de política da organização do Devin** não é exposta pelo CLI; o SantoBot aplica só o
   arquivo de política próprio e o que o Devin recusar em tempo de execução. Consequência: uma regra
   **ask de comando** que exista só na política do Devin (nuvem) é respondida automaticamente em modo

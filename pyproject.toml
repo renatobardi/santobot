@@ -72,5 +72,5 @@ files = ["src/santobot"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["playwright.*", "mss.*", "Quartz.*", "AppKit.*", "ApplicationServices.*", "pywinauto.*"]
+module = ["playwright.*", "mss.*", "Quartz.*", "AppKit.*", "ApplicationServices.*", "pywinauto.*", "comtypes"]
 ignore_missing_imports = true

@@ -29,6 +29,7 @@ from santobot.computer.backend import (
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    ElementSource,
     LaunchRefused,
     Resolved,
     ScreenWindow,
@@ -836,6 +837,9 @@ class LinuxBackend:
     exact_capture = True  # X11 points are pixels
     threaded_lookups = True  # X11 round trips and every desktop entry
     always_ask = _ALWAYS_ASK
+    elements: ElementSource | None = (
+        None  # AT-SPI bindings are LGPL: not a dependency of this project
+    )
 
     def __init__(
         self,

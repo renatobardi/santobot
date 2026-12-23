@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import functools
 import hashlib
 import ntpath
 import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Sequence
+import threading
+import time
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any, cast
 
 from santobot.computer.backend import (
@@ -17,6 +21,9 @@ from santobot.computer.backend import (
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    Element,
+    ElementGone,
+    ElementSource,
     Resolved,
     ScreenWindow,
     WindowInfo,
@@ -127,8 +134,19 @@ def _own_process(window: int | None) -> str | None:
     from ctypes import wintypes
 
     user32 = ctypes.WinDLL("user32")
-    kernel32 = ctypes.WinDLL("kernel32")
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+    return _exe_name(pid.value)
+
+
+def _exe_name(pid: int) -> str | None:
+    """Exe name of the process ``pid``."""
+    if sys.platform != "win32":
+        return None
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32")
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.QueryFullProcessImageNameW.argtypes = [
@@ -139,9 +157,7 @@ def _own_process(window: int | None) -> str | None:
     ]
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 
-    pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
-    process = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    process = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not process:
         return None
     try:
@@ -360,6 +376,98 @@ class WindowsNative:
             raise ComputerUnavailable(MISSING_EXTRA) from error
         self._keyboard: Any = keyboard
         self._mouse: Any = mouse
+        self._com = threading.local()
+
+    def foreground_window(self) -> int | None:
+        if sys.platform != "win32":
+            return None
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32")
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        window: int | None = user32.GetForegroundWindow()
+        return window
+
+    @contextlib.contextmanager
+    def _uia(self) -> Iterator[Any]:
+        """UI Automation in this thread; whatever it raises is an element that cannot be read."""
+        import comtypes
+        from pywinauto.uia_defines import IUIA
+
+        if not getattr(self._com, "ready", False):
+            with contextlib.suppress(OSError):  # a thread already set up another way
+                comtypes.CoInitializeEx(0)  # multithreaded: elements cross our threads
+            self._com.ready = True
+        try:
+            yield IUIA()
+        except (comtypes.COMError, ValueError, OSError) as error:
+            raise ElementGone(str(error)) from error
+
+    def _automation(self, uia: Any) -> Any:
+        """An ``IUIAutomation2`` of this thread's: only that one lets calls be timed out."""
+        automation = getattr(self._com, "automation", None)
+        if automation is None:
+            import comtypes
+
+            module = uia.UIA_dll
+            automation = comtypes.CoCreateInstance(
+                module.CUIAutomation8._reg_clsid_,
+                interface=module.IUIAutomation2,
+                clsctx=comtypes.CLSCTX_INPROC_SERVER,
+            )
+            automation.ConnectionTimeout = UIA_TIMEOUT_MS
+            automation.TransactionTimeout = UIA_TIMEOUT_MS
+            self._com.automation = automation
+        return automation
+
+    def uia_from_window(self, window: int) -> Any:
+        with self._uia() as uia:
+            return self._automation(uia).ElementFromHandle(window)
+
+    def uia_focused(self) -> Any:
+        with self._uia() as uia:
+            return self._automation(uia).GetFocusedElement() or None  # a null pointer is falsy
+
+    def uia_children(self, element: Any, limit: int, deadline: float) -> list[Any]:
+        with self._uia() as uia:
+            walker = self._automation(uia).ControlViewWalker
+            found: list[Any] = []
+            child = None
+            while len(found) < limit and time.monotonic() < deadline:
+                if child is None:
+                    child = walker.GetFirstChildElement(element)
+                else:
+                    child = walker.GetNextSiblingElement(child)
+                if not child:  # a null pointer is falsy
+                    break
+                found.append(child)
+            return found
+
+    def uia_get(self, element: Any, name: str) -> Any:
+        with self._uia():
+            return getattr(element, f"Current{name}")
+
+    def uia_control_type(self, element: Any) -> str:
+        with self._uia() as uia:
+            kinds = uia.known_control_type_ids
+            return str(kinds.get(element.CurrentControlType, "Desconhecido"))
+
+    def uia_value(self, element: Any) -> str | None:
+        with self._uia():
+            from pywinauto.uia_defines import NoPatternInterfaceError, get_elem_interface
+
+            try:
+                return str(get_elem_interface(element, "Value").CurrentValue or "")
+            except NoPatternInterfaceError:
+                return None
+
+    def uia_focus(self, element: Any) -> None:
+        with self._uia():
+            element.SetFocus()
+
+    def uia_same(self, one: Any, other: Any) -> bool:
+        with self._uia() as uia:
+            return bool(self._automation(uia).CompareElements(one, other))
 
     def click(self, button: str, coords: tuple[int, int]) -> None:
         self._mouse.click(button=button, coords=coords)
@@ -417,6 +525,12 @@ class WindowsNative:
         user32 = ctypes.WinDLL("user32")
         user32.GetForegroundWindow.restype = wintypes.HWND
         return _process_name(user32.GetForegroundWindow())
+
+    def process_of(self, pid: int) -> str | None:
+        return _exe_name(pid)
+
+    def window_process_name(self, window: int) -> str | None:
+        return _process_name(window)
 
     def window_process_name_at(self, x: int, y: int) -> str | None:
         if sys.platform != "win32":
@@ -579,13 +693,109 @@ def _require_exe_name(identifier: str) -> None:
         raise ValueError("no Windows, use o nome do executável, com .exe (ex.: notepad.exe)")
 
 
+UIA_TIMEOUT_MS = 1000  # how long UI Automation waits for the application
+_PRESSABLE = frozenset(
+    [
+        "Button",
+        "CheckBox",
+        "ComboBox",
+        "DataItem",
+        "Edit",
+        "Hyperlink",
+        "ListItem",
+        "MenuItem",
+        "RadioButton",
+        "Slider",
+        "Spinner",
+        "SplitButton",
+        "TabItem",
+        "TreeItem",
+    ]
+)
+
+
+class WindowsElements:
+    """The UI Automation tree of the foreground window."""
+
+    def __init__(self, native: Any) -> None:
+        self._native = native
+
+    def front(self) -> tuple[AppInfo, object]:
+        window = self._native.foreground_window()
+        process = self._native.window_process_name(window) if window else None
+        if not process:
+            raise ComputerUnavailable("Não foi possível identificar a janela em primeiro plano.")
+        return _app(str(process)), window
+
+    def root(self, target: object) -> object:
+        return self._native.uia_from_window(target)
+
+    def foreign(self, app: AppInfo) -> Callable[[int | None], bool]:
+        """A process is another application if it has windows of its own: helpers that draw
+        inside the application's window, such as web views and renderers, have none."""
+        own = app.target.casefold()
+        applications: set[str] = set()
+
+        def other(pid: int | None) -> bool:
+            name = None if pid is None else self._native.process_of(pid)
+            if name is None or name.casefold() == own:
+                return False
+            if not applications:
+                applications.update(exe.casefold() for _, exe, _ in self._native.windows())
+            return name.casefold() in applications
+
+        return other
+
+    def secure(self, handle: object) -> bool:
+        return bool(self._native.uia_get(handle, "IsPassword"))
+
+    def read(self, handle: object) -> Element:
+        get = functools.partial(self._native.uia_get, handle)
+        secure = self.secure(handle)  # asked first: without it nothing else is read
+        kind = str(self._native.uia_control_type(handle))
+        value = "" if secure else str(self._native.uia_value(handle) or "")
+        states = [] if get("IsEnabled") else ["desativado"]
+        if get("HasKeyboardFocus"):
+            states.append("focado")
+        bounds = None
+        rect = get("BoundingRectangle")
+        if rect is not None and rect.right > rect.left and rect.bottom > rect.top:
+            bounds = (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
+        return Element(
+            kind,
+            str(get("Name") or ""),
+            value,
+            states=tuple(states),
+            bounds=bounds,
+            secure=secure,
+            actionable=kind in _PRESSABLE,
+            owner=get("ProcessId"),
+        )
+
+    def children(self, handle: object, limit: int, deadline: float) -> Sequence[object]:
+        found: list[object] = self._native.uia_children(handle, limit, deadline)
+        return found
+
+    def focused(self, root: object) -> object | None:
+        found: object | None = self._native.uia_focused()
+        return found
+
+    def same(self, one: object, other: object) -> bool:
+        return bool(self._native.uia_same(one, other))
+
+    def focus(self, handle: object) -> None:
+        self._native.uia_focus(handle)
+
+
 class WindowsBackend:
     exact_capture = False
     threaded_lookups = False
     always_ask = _ALWAYS_ASK
+    elements: ElementSource | None = None
 
     def __init__(self, native: Any = None) -> None:
         self._native: Any = native if native is not None else WindowsNative()
+        self.elements = WindowsElements(self._native)
 
     def frontmost_app(self) -> AppInfo:
         name = self._native.foreground_process_name()

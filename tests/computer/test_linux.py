@@ -1605,3 +1605,7 @@ def test_a_whole_text_is_checked_for_a_spare_key_without_typing() -> None:
     with pytest.raises(ValueError, match="tecla livre"):
         backend.check_text("a" * 100 + "ç")
     assert native.events == []
+
+
+def test_the_accessibility_tree_is_not_supported() -> None:
+    assert linux.LinuxBackend.elements is None
