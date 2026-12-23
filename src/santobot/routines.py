@@ -583,6 +583,11 @@ class Scheduler:
                 raise TooSoon(math.ceil(WEBHOOK_INTERVAL_S - since))
         return self._fire_on_event(routine, "webhook", _untrusted("de um webhook", body))
 
+    def fire_by_hand(self, routine_id: int) -> bool:
+        """The person asked for it now; False if nothing new was started."""
+        routine = self._store.get(routine_id)
+        return routine.enabled and self._fire_on_event(routine, "cli", "")
+
     def handle_channel_post(
         self, channel: Channel, members: builtins.list[str], author: str, body: str
     ) -> None:
@@ -799,21 +804,59 @@ class Scheduler:
         ).payload
 
 
+# Denied to a read-only run whatever the rules say. Checked against the real CLI (3000.17.27):
+# in print mode it read any file, searched the web and started sub-agents without asking.
+_READ_ONLY_DENY = ("Write(**)", "Exec(*)", "mcp__*", "web_search", "webfetch")
+_NO_PATTERN = str.maketrans(dict.fromkeys("*?[]{}!\\", "?"))
+
+
+def _outside(workspace: Path) -> list[str]:
+    """Read rules that deny every file except the workspace and the folders on the way to it.
+
+    A deny always wins in Devin, so "everything but the workspace" cannot be one rule: it is
+    the siblings of the workspace and of each folder above it, as they are right now.
+    """
+    rules = []
+    inside = workspace.resolve()
+    for parent in inside.parents:
+        try:
+            names = sorted(entry.name for entry in os.scandir(parent))
+        except OSError:  # what we cannot list, the run cannot list either
+            names = []
+        for name in names:
+            if name != inside.name:
+                # A character that means something in a pattern becomes "any one character".
+                shown = (parent / name.translate(_NO_PATTERN)).as_posix()
+                rules += [f"Read({shown})", f"Read({shown}/**)"]
+        inside = parent
+    return rules
+
+
 def print_config(
-    read_only: bool, *, org: OrgPolicy, agent_rules: Sequence[AgentRule]
+    read_only: bool,
+    *,
+    org: OrgPolicy,
+    agent_rules: Sequence[AgentRule],
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     """Devin config of one print run. Nobody can answer an ask here, so asks are denied too.
 
-    Read-only also denies writing and running commands.
+    Read-only also denies writing, running commands, the network tools that can be denied, the
+    MCP servers of the user and sub-agents, and reading anything outside ``workspace``.
     """
     rules = [*org.deny, *org.ask]
     rules += [parse_rule(r.rule) for r in agent_rules if r.effect in ("deny", "ask")]
-    deny = ["Write(**)", "Exec(*)"] if read_only else []
+    deny = list(_READ_ONLY_DENY) if read_only else []
     deny += [rule.text for rule in rules if rule.kind in _DEVIN_KINDS]
-    return {
+    if read_only and workspace is not None:
+        deny += _outside(workspace)
+    config: dict[str, Any] = {
         "version": 1,
         "permissions": {"allow": [], "ask": [], "deny": list(dict.fromkeys(deny))},
     }
+    if read_only:
+        config["subagents_enabled"] = False
+    return config
 
 
 def make_print_runner(
@@ -827,7 +870,12 @@ def make_print_runner(
             org = org_policy()
         except PolicyError as exc:
             raise ProviderError("Política da organização ilegível: rotina bloqueada.") from exc
-        config_data = print_config(routine.read_only, org=org, agent_rules=agents.rules(agent.id))
+        config_data = print_config(
+            routine.read_only,
+            org=org,
+            agent_rules=agents.rules(agent.id),
+            workspace=agent.workspace,
+        )
         fd, name = tempfile.mkstemp(  # created 0600
             prefix="routine-", suffix=".json", dir=agents.agent_dir(agent.id)
         )

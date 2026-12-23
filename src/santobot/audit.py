@@ -77,6 +77,11 @@ class Audit:
     def add_secret(self, secret: str) -> None:
         self._secrets.add(secret)
 
+    def redact(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """``payload`` without the secrets that the trail itself would hide."""
+        clean: dict[str, Any] = redact_obj(_jsonable(payload), self._secrets)
+        return clean
+
     def record(
         self,
         kind: str,
