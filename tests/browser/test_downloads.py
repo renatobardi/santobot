@@ -271,3 +271,10 @@ async def test_the_count_is_audited_once_the_minute_is_over(tmp_path: Path) -> N
         await _refused(downloads, [], "a.txt")
     await asyncio.sleep(0.2)
     assert audit[-1] == {"more_refused": 2}
+
+
+async def test_what_a_sealed_page_is_told_of_a_refusal_has_no_name(tmp_path: Path) -> None:
+    told: list[tuple[str, str]] = []
+    await _refused(_downloads(tmp_path, []), told, "hunter2.txt")
+    ((what, bare),) = told
+    assert "hunter2" in what and "hunter2" not in bare

@@ -461,7 +461,8 @@ class Downloads:
             if why:
                 return await self._refuse(watched, guid, url, record, running, why)
             known = f' (the site called it "{record.called}")' if record.called else ""
-            self._say(watched, f'a download started: "{record.name}"{known}')
+            started = "a download started"
+            self._say(watched, f'{started}: "{record.name}"{known}', started)
             running.grew(running.size)  # it may have outgrown the limit already
             state = await running.outcome(self.stall_s)
             if state == "stalled":
@@ -554,7 +555,8 @@ class Downloads:
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(running.gone.wait(), _CANCEL_S)
         record.state, record.detail = "refused", why
-        self._say(watched, f'a download was refused, "{record.name}": {why}')
+        refused = "a download was refused"
+        self._say(watched, f'{refused}, "{record.name}": {why}', refused)
         self._audit_refusal(
             {"url": _shown(url), "name": record.name, "bytes": running.size, "reason": why}
         )
@@ -580,6 +582,7 @@ class Downloads:
         self._refusals = _REFUSALS  # counted: what follows in the same minute starts over
         self._audit("browser.download_refused", {"more_refused": more})
 
-    def _say(self, watched: _Watched, what: str) -> None:
-        told = f"{what}; see santo_browser_downloads"
-        watched.tell(told, told.partition(":")[0])
+    def _say(self, watched: _Watched, what: str, bare: str) -> None:
+        """``bare``: what is told on a sealed page, with nothing the site chose."""
+        see = "; see santo_browser_downloads"
+        watched.tell(what + see, bare + see)
