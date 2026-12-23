@@ -129,7 +129,8 @@ def handle(message: dict[str, Any], turns: list[list[dict[str, Any]]]) -> None:
     if method is None:
         replies[str(rid)].put(message)
     elif method == "initialize":
-        capabilities = {"loadSession": SCENARIO.get("load_session", True)}
+        capabilities: dict[str, Any] = {"loadSession": SCENARIO.get("load_session", True)}
+        capabilities["promptCapabilities"] = {"image": SCENARIO.get("images", True)}
         send({"method": "_cognition.ai/mcp/serversChanged", "params": {}})
         send({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": capabilities}})
     elif method == "session/new":
