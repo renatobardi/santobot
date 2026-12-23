@@ -16,10 +16,14 @@ from typing import Any
 
 import pytest
 
+from santobot.agents import AgentStore
 from santobot.browser import driver
 from santobot.browser.channels import detect_channel
 from santobot.browser.driver import BrowserError, BrowserSession, NavigationBlocked, url_host
+from santobot.browser.tools import BrowserManager, register_browser_tools
 from santobot.computer.capture import png_size
+from santobot.db import Database
+from santobot.tools import ToolError, ToolRegistry, ToolResult
 
 pytestmark = [
     pytest.mark.browser,
@@ -2038,3 +2042,35 @@ async def test_made_up_events_do_not_hide_a_key_that_left(
     session._page.keyboard.press = racing
     with pytest.raises(BrowserError, match=_ELSEWHERE):
         await session.press_key("Enter")
+
+
+# --- the screenshot tool over a real page -------------------------------------------------------
+
+
+async def test_the_tool_returns_the_picture_with_other_sites_in_it_and_none_when_it_refuses(
+    site: Site, session: BrowserSession, db: Database, tmp_path: Path
+) -> None:
+    agents = AgentStore(db, tmp_path / "home")
+    agents.create("alpha")
+    manager = BrowserManager(agents=agents, gate=None)  # type: ignore[arg-type]  # not asked here
+    manager._sessions["alpha"] = session
+    registry = ToolRegistry()
+    register_browser_tools(registry, manager)
+    folder = agents.agent_dir("alpha") / "screenshots"
+
+    session.is_allowed = lambda url: url_host(url) == "127.0.0.1"
+    await session.goto(site.ok("/shot"))  # ends in a frame of a site that was not approved
+    assert session._page is not None
+    await session._page.locator("iframe").scroll_into_view_if_needed()
+    result = await registry.call("alpha", "santo_browser_screenshot", {})
+    assert isinstance(result, ToolResult)
+    (image,) = result.images
+    assert png_size(image.png) == (1280, 720)
+    assert Path(image.path).read_bytes() == image.png  # noqa: ASYNC240
+    assert image.path in result.text
+
+    await session.goto(site.ok("/login"))
+    await session._page.fill("#pw", "hunter2-hunter2")  # the person signs in
+    with pytest.raises(ToolError, match=_WAITS):
+        await registry.call("alpha", "santo_browser_screenshot", {})
+    assert [str(path) for path in folder.iterdir()] == [image.path]
