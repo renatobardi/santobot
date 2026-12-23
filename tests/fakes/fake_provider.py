@@ -48,6 +48,7 @@ class FakeDevin:
         self.crash_on_load = False
         self.on_open: Callable[[], Awaitable[None]] | None = None
         self.sessions: list[str] = []
+        self.model_in_use: tuple[str | None, bool | None] = (None, None)
         self.spawned: list[FakeProvider] = []
 
     def factory(self, handlers: ClientHandlers, **options: Any) -> FakeProvider:
@@ -127,7 +128,7 @@ class FakeProvider:
             self.devin.sessions.append(session_id)
         modes = self.devin.sandbox_modes if self.sandbox else self.devin.modes
         self.mode = modes[0]
-        return SessionInfo(session_id, resumed, modes, self.mode)
+        return SessionInfo(session_id, resumed, modes, self.mode, *self.devin.model_in_use)
 
     async def set_mode(self, mode_id: str) -> None:
         modes = self.devin.sandbox_modes if self.sandbox else self.devin.modes

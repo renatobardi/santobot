@@ -216,6 +216,33 @@ async def test_a_web_search_waits_for_the_human(world: World) -> None:
     assert await asyncio.wait_for(task, 5) is PermissionDecision.REJECT
 
 
+@pytest.mark.parametrize(
+    ("wanted", "used", "swapped"),
+    [
+        ("claude-sonnet-5-6-medium", "swe-2-flash-medium", True),
+        ("swe-1-6-slow", "swe-1-6-slow", False),
+        ("SWE 1.6 slow", "swe-1-6-slow", False),
+        ("sonnet", "claude-sonnet-5-6-medium", False),  # a family stands for its models
+        (None, "swe-2-flash-medium", False),
+    ],
+)
+async def test_a_swapped_model_is_noticed(
+    world: World, wanted: str | None, used: str, swapped: bool
+) -> None:
+    """The real Devin opens the session with its default model and says nothing."""
+    world.agents.set_model("ana", wanted)
+    world.devin.model_in_use = (used, False)
+    await world.turn()
+    assert world.payloads("model.applied") == [
+        {"requested": wanted, "used": used, "sees_images": False, "swapped": swapped}
+    ]
+
+
+async def test_an_unknown_model_is_not_reported(world: World) -> None:
+    await world.turn()
+    assert world.payloads("model.applied") == []
+
+
 async def test_session_survives_a_new_runtime(world: World) -> None:
     await world.turn()
     await world.runtime.stop()

@@ -266,6 +266,25 @@ async def test_cancel_the_running_task(site: Site) -> None:
 # --- approvals -----------------------------------------------------------------------------------
 
 
+async def test_the_agent_page_says_which_model_is_really_in_use(site: Site) -> None:
+    site.core.create_agent("Ana", model="sonnet-9")
+    assert "modelo sonnet-9" in (await site.get("/agents/ana")).text
+    site.devin.model_in_use = ("swe-2-flash", False)
+    site.core.send("ana", "oi")
+    await site.core.supervisor.wait_idle("ana")
+    page = (await site.get("/agents/ana")).text
+    assert "modelo swe-2-flash (não vê imagens)" in page
+    assert "O Devin não usou o modelo pedido (sonnet-9)" in page
+
+    site.devin.model_in_use = ("swe-1-6", True)
+    site.core.create_agent("Bia")
+    site.core.send("bia", "oi")
+    await site.core.supervisor.wait_idle("bia")
+    page = (await site.get("/agents/bia")).text
+    assert "modelo swe-1-6" in page and "não vê imagens" not in page
+    assert "modelo pedido" not in page
+
+
 async def test_batch_approval_of_two_agents(site: Site) -> None:
     answers: list[PermissionDecision] = []
 

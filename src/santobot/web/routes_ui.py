@@ -296,10 +296,13 @@ _CONVERSATION = (
     "fs.write",
     "provider.crashed",
     "policy.error",
+    "model.applied",
 )
 
 
 def _is_shown(event: Event) -> bool:
+    if event.kind == "model.applied":  # the page's header has it; only a swap is news
+        return bool(event.payload["swapped"])
     if event.kind == "turn.finished":  # the answer already says so, unless it was cut short
         return event.payload.get("stop_reason") != "end_turn"
     return event.kind in _CONVERSATION
@@ -322,6 +325,16 @@ def _mode_note(core: Core, agent: Agent) -> str:
     return "O modo escolhido passa a valer na próxima mensagem."
 
 
+def _model_note(core: Core, agent: Agent) -> str:
+    """The model in use as Devin told it, or the chosen one until then."""
+    applied = core.audit.list(agent_id=agent.id, kind="model.applied", limit=10_000)
+    if applied and applied[-1].payload["requested"] == agent.model:
+        used = applied[-1].payload
+        blind = " (não vê imagens)" if used["sees_images"] is False else ""
+        return f"{used['used']}{blind}"
+    return agent.model or ""
+
+
 def _agent_context(core: Core, agent_id: str, *, q: str = "", **extra: Any) -> dict[str, Any]:
     agent = _agent(core, agent_id)
     in_force = core.supervisor.effective_mode(agent_id)
@@ -332,6 +345,7 @@ def _agent_context(core: Core, agent_id: str, *, q: str = "", **extra: Any) -> d
         "tasks": core.queue.list(agent_id, limit=20),
         "prompt_error": "",
         "in_force": in_force,
+        "model": _model_note(core, agent),
         "mode_note": "" if in_force == agent.permission_mode else _mode_note(core, agent),
         "chosen_categories": core.agents.categories(agent_id),
         "rules": core.agents.rules(agent_id),

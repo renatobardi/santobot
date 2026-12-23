@@ -32,6 +32,18 @@ _EXIT_GRACE_S = 1.0
 _CANCELLED = {"outcome": {"outcome": "cancelled"}}
 
 
+def _model_in_use(options: list[dict[str, Any]]) -> tuple[str | None, bool | None]:
+    """The session's model and whether it takes images; Devin does not always say."""
+    for option in options:
+        if option.get("id") == "model":
+            current = option.get("currentValue")
+            for choice in option.get("options") or ():
+                if choice.get("value") == current:
+                    return current, (choice.get("_meta") or {}).get("cognition.ai/supportsImages")
+            return current, None
+    return None, None
+
+
 class AcpProvider:
     name = "acp"
 
@@ -238,11 +250,14 @@ class AcpProvider:
 
     def _session_info(self, session_id: str, resumed: bool, result: dict[str, Any]) -> SessionInfo:
         modes = result.get("modes") or {}
+        model, sees_images = _model_in_use(result.get("configOptions") or [])
         return SessionInfo(
             session_id=session_id,
             resumed=resumed,
             available_modes=tuple(m["id"] for m in modes.get("availableModes", [])),
             current_mode=modes.get("currentModeId"),
+            model=model,
+            sees_images=sees_images,
         )
 
     async def _on_update(self, params: dict[str, Any]) -> None:

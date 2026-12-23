@@ -34,6 +34,8 @@
   <p class="note {{ "error" if kind == "gate.denied" else "ok" }}"><span>{{ "Permitido" if kind == "gate.allowed" else "Bloqueado" }}: <span class="text">{{ p.title | reveal }}</span>{% if kind == "gate.denied" %} — {{ p.reason }}{% endif %}</span></p>
 {% elif kind in ("fs.read", "fs.write") %}
   <p class="note{% if not p.allowed %} error{% endif %}"><span>{{ "Leitura" if kind == "fs.read" else "Gravação" }}{% if not p.allowed %} bloqueada{% endif %}: <code>{{ p.path }}</code></span></p>
+{% elif kind == "model.applied" %}
+  <p class="note warn"><span>O Devin não usou o modelo pedido ({{ p.requested }}): está com <code>{{ p.used }}</code>. Veja se a sua conta tem acesso a ele.</span></p>
 {% elif kind == "turn.finished" %}
   <p class="note"><span>{{ "Resposta cancelada." if p.stop_reason == "cancelled" else "O agente parou antes do fim: " ~ p.stop_reason }}</span></p>
 {% else %}
