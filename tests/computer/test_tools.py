@@ -1668,3 +1668,75 @@ async def test_the_backend_is_asked_about_the_whole_text_first(rig: Rig) -> None
 async def test_tabs_and_line_ends_are_text(rig: Rig) -> None:
     await rig.call("santo_screen_type", {"text": "a\tb\r\n"})
     assert rig.backend.checked == ["a\tb\n"]
+
+
+# --- opening the display may hang too -------------------------------------------------------------
+
+
+def controller_over(
+    rig: Rig, factory: Callable[[], FakeBackend], *, threaded: bool
+) -> ToolRegistry:
+    controller = ComputerController(
+        gate=rig.gate,
+        audit=rig.audit,  # type: ignore[arg-type]
+        shots_dir=rig.shots,
+        backend_factory=factory,
+        threaded_load=threaded,
+    )
+    registry = ToolRegistry()
+    register_computer_tools(registry, controller)
+    return registry
+
+
+async def test_a_display_that_does_not_open_fails_without_freezing(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tools, "_LOOKUP_TIMEOUT_S", 0.1)
+    release = threading.Event()
+    opened: list[str] = []
+
+    def factory() -> FakeBackend:
+        opened.append(threading.current_thread().name)
+        release.wait(3)
+        return rig.backend
+
+    registry = controller_over(rig, factory, threaded=True)
+    try:
+        for _ in range(3):
+            with pytest.raises(ToolError, match="não respondeu a tempo"):
+                async with asyncio.timeout(1):
+                    await registry.call("bot", "santo_screen_type", {"text": "oi"})
+        assert len(opened) == 1 and opened[0].startswith("screen-lookup")
+    finally:
+        release.set()
+    await asyncio.sleep(0.05)
+    await registry.call("bot", "santo_screen_type", {"text": "oi"})  # it did open in the end
+    assert len(opened) == 1
+
+
+async def test_a_backend_that_failed_to_load_is_tried_again(rig: Rig) -> None:
+    answers: list[Any] = [rig.backend, ComputerUnavailable("sem sessão")]
+
+    def factory() -> FakeBackend:
+        answer = answers.pop()
+        if isinstance(answer, Exception):
+            raise answer
+        return answer  # type: ignore[no-any-return]
+
+    registry = controller_over(rig, factory, threaded=True)
+    with pytest.raises(ToolError, match="sem sessão"):
+        await registry.call("bot", "santo_screen_type", {"text": "oi"})
+    await registry.call("bot", "santo_screen_type", {"text": "oi"})
+    assert rig.backend.events == [("type", "oi")]
+
+
+async def test_elsewhere_the_backend_is_loaded_on_the_loop(rig: Rig) -> None:
+    threads: list[int] = []
+
+    def factory() -> FakeBackend:
+        threads.append(threading.get_ident())
+        return rig.backend
+
+    registry = controller_over(rig, factory, threaded=False)
+    await registry.call("bot", "santo_screen_type", {"text": "oi"})
+    assert threads == [threading.get_ident()]

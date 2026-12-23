@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -360,10 +361,12 @@ async def test_screen_control_on_windows(tmp_path: Path, monkeypatch: pytest.Mon
 
 async def test_screen_control_on_linux_x11(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[Any] = []
+    threads: list[int] = []
 
     class Connection:
         def __init__(self, *, env: Any) -> None:
             seen.append(env)
+            threads.append(threading.get_ident())
 
         def close(self) -> None:
             seen.append("closed")
@@ -375,6 +378,7 @@ async def test_screen_control_on_linux_x11(tmp_path: Path, monkeypatch: pytest.M
     assert "X11" in detail and "libX11" in detail and "libXtst" in detail
     assert seen[0]["DISPLAY"] == ":7"
     assert seen[1:] == ["closed"]  # one connection per report, and it does not stay open
+    assert threads != [threading.get_ident()]  # a held server grab would freeze the server
 
 
 async def test_screen_control_on_wayland(tmp_path: Path) -> None:
