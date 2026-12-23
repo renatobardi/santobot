@@ -369,3 +369,13 @@ async def test_deleting_an_agent_deletes_its_crops_and_only_those(
     assert not (folder / "crops").exists()
     assert (folder / "workspace" / "keep.png").exists()
     assert screen.read_crop(site.core.agents.agent_dir("bia"), other) == PNG
+
+
+async def test_cancelling_never_waits_for_the_input_to_settle(
+    site: Site, fake: Screen, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shot = await take(site)
+    monkeypatch.setattr(quiet, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(site.core.computer, "last_input_at", lambda: 999.0)
+    assert (await site.post(f"{shot}/cancel", hx=True)).status == 200
+    assert not site.core.screen.pending
