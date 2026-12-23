@@ -269,7 +269,10 @@ def hosted_process(
     """
     if process is None or process.casefold() != _FRAME_HOST:
         return process
-    inside = {name for kind, name in children() if kind == _CORE_WINDOW and name}
+    found = list(children())
+    if any(name is None for _, name in found):
+        return None  # it may be a second application: nobody is named
+    inside = {name for kind, name in found if kind == _CORE_WINDOW and name}
     hosted = [name for name in inside if name.casefold() != _FRAME_HOST]
     return hosted[0] if len(hosted) == 1 else None
 

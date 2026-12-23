@@ -486,6 +486,9 @@ HOST, CORE = "ApplicationFrameHost.exe", "Windows.UI.Core.CoreWindow"
         (HOST, [(CORE, HOST)], None),
         (HOST, [("Other", "CalculatorApp.exe")], None),
         (HOST, [(CORE, "CalculatorApp.exe"), (CORE, "SystemSettings.exe")], None),
+        # Whatever cannot be read may be the one that matters.
+        (HOST, [(CORE, "CalculatorApp.exe"), (CORE, None)], None),
+        (HOST, [("Other", None), (CORE, "CalculatorApp.exe")], None),
     ],
 )
 def test_the_hosted_application_is_the_one_named(
