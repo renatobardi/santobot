@@ -355,9 +355,7 @@ async def test_no_countdown_for_a_model_known_to_see_no_images(site: Site, fake:
 # --- deleting the agent ----------------------------------------------------------------------
 
 
-async def test_deleting_an_agent_deletes_its_crops_and_only_those(
-    site: Site, fake: Screen
-) -> None:
+async def test_deleting_an_agent_deletes_its_crops_and_only_those(site: Site, fake: Screen) -> None:
     await send(site, await take(site))
     await site.core.supervisor.wait_idle("ana")
     folder = site.core.agents.agent_dir("ana")
