@@ -26,7 +26,7 @@ from santobot.tools import ToolError, ToolRegistry
 EDITOR = AppInfo("TextEdit", "com.apple.TextEdit")
 TERMINAL = AppInfo("Terminal", "com.apple.Terminal")
 NOTES = AppInfo("Notes", "com.apple.Notes")
-MOVED = "o app em primeiro plano mudou para Terminal; traga TextEdit para frente e tente de novo"
+MOVED = "o app em primeiro plano mudou; traga TextEdit para frente e tente de novo"
 NEEDS_AX = "Conceda Acessibilidade ao SantoBot"
 NAMES = [
     "santo_screen_capture",
@@ -506,8 +506,9 @@ async def test_system_shortcut_is_refused_without_asking(rig: Rig) -> None:
 @pytest.mark.parametrize("owner", ["com.apple.dock", "explorer.exe", "Dock/menu bar"])
 async def test_click_on_another_apps_window_is_refused(rig: Rig, owner: str) -> None:
     rig.backend.owner = owner
-    with pytest.raises(ToolError, match=f"pertence a {owner}"):
+    with pytest.raises(ToolError) as error:
         await rig.call("santo_screen_click", {"x": 10, "y": 20})
+    assert str(error.value) == "o ponto (10, 20) não é de uma janela de TextEdit"
     assert rig.backend.events == []
     assert rig.backend.hit_tests == [(10, 20)]
 
@@ -706,10 +707,10 @@ async def test_point_outside_the_approved_apps_window(
     rig: Rig, name: str, arguments: dict[str, Any], owner: str | None
 ) -> None:
     rig.backend.owner = owner
-    with pytest.raises(ToolError, match=r"pertence a|identificar a janela"):
+    with pytest.raises(ToolError, match="não é de uma janela de TextEdit"):
         await rig.call(name, arguments)
     assert rig.backend.events == []
-    assert rig.audit.events == []
+    assert [event[0] for event in rig.audit.events] == ["computer.refused"]
 
 
 @pytest.mark.parametrize("end", ["start", "end", "middle"])
@@ -718,8 +719,11 @@ async def test_drag_across_applications_is_refused_without_a_second_approval(
 ) -> None:
     point = {"start": (10, 40), "end": (210, 140), "middle": (110, 90)}[end]
     rig.backend.owners[point] = TERMINAL.bundle_id
-    with pytest.raises(ToolError, match=r"arrasto recusado.*com\.apple\.Terminal"):
+    with pytest.raises(ToolError, match="arrasto recusado") as error:
         await rig.call("santo_screen_drag", {"x": 10, "y": 40, "to_x": 210, "to_y": 140})
+    assert "Terminal" not in str(error.value)
+    # The person reads in the audit what the agent is not told.
+    assert "com.apple.Terminal" in rig.audit.events[-1][2]["reason"]
     assert rig.backend.events == []
     assert [call[1].target for call in rig.gate.calls] == ["com.apple.TextEdit"]
 
@@ -820,10 +824,10 @@ async def test_app_tools(rig: Rig, name: str, verb: str, title: str, result: str
 @pytest.mark.parametrize("name", APP_TOOLS)
 async def test_app_without_rule_that_the_person_rejects(rig: Rig, name: str) -> None:
     rig.gate.reject = True
-    with pytest.raises(ToolError, match="rejeitado"):
+    with pytest.raises(ToolError, match=CANNOT[name]):
         await rig.call(name, {"app": "com.apple.Notes"})
     assert rig.backend.events == []
-    assert rig.audit.events == []
+    assert [event[0] for event in rig.audit.events] == ["computer.refused"]
     assert rig.controller.last_input_at() is None
 
 
@@ -865,12 +869,73 @@ async def test_only_an_app_identifier_is_taken(rig: Rig, name: str, app: str) ->
     assert rig.backend.events == []
 
 
+CANNOT = {
+    "santo_app_open": "^não foi possível abrir este app$",
+    "santo_app_focus": "^não foi possível trazer este app para a frente$",
+}
+IF_THERE = {
+    "santo_app_open": "Abrir o app com.example.Nope, se estiver instalado",
+    "santo_app_focus": "Trazer o app com.example.Nope para a frente, se estiver aberto",
+}
+
+
 @pytest.mark.parametrize("name", APP_TOOLS)
-async def test_unknown_app_is_not_asked_about(rig: Rig, name: str) -> None:
-    with pytest.raises(ToolError, match=r"com\.example\.Nope"):
+async def test_an_unknown_app_is_asked_about_like_any_other(rig: Rig, name: str) -> None:
+    """Neither the wait nor the error tells the agent what is installed."""
+    with pytest.raises(ToolError, match=CANNOT[name]):
         await rig.call(name, {"app": "com.example.Nope"})
-    assert rig.gate.calls == []
+    [(_, action, title, detail)] = rig.gate.calls
+    kind = RuleKind.OPEN if name == "santo_app_open" else RuleKind.APP
+    assert action == Action(kind, "com.example.Nope")
+    assert title == IF_THERE[name]
+    assert "não encontrado" in detail["problema"]  # for the person, not the agent
     assert rig.backend.events == []
+    [(event, _, payload)] = rig.audit.events
+    assert event == "computer.refused" and payload["tool"] == name
+
+
+@pytest.mark.parametrize("name", APP_TOOLS)
+async def test_a_denial_of_what_was_asked_comes_before_any_lookup(rig: Rig, name: str) -> None:
+    rig.gate.denied = {"com.apple.Notes"}
+    with pytest.raises(ToolError, match=CANNOT[name]):
+        await rig.call(name, {"app": "com.apple.Notes"})
+    assert rig.backend.lookups == []
+    assert rig.gate.calls == []
+    assert [event[0] for event in rig.audit.events] == ["computer.refused"]
+
+
+@pytest.mark.parametrize("name", APP_TOOLS)
+async def test_a_denial_by_another_name_looks_like_an_unknown_app(rig: Rig, name: str) -> None:
+    named = AppInfo("Notes", "com.apple.Notes", aliases=("NotesBin",))
+    rig.backend.installed["com.apple.Notes"] = rig.backend.running["com.apple.Notes"] = named
+
+    def denies(agent_id: str, action: Action) -> bool:
+        return "NotesBin" in action.aliases
+
+    rig.gate.denies = denies  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match=CANNOT[name]):
+        await rig.call(name, {"app": "com.apple.Notes"})
+    [(_, action, title, detail)] = rig.gate.calls
+    assert "se estiver" in title and action.target == "com.apple.Notes"
+    assert "bloqueado" in detail["problema"]
+    assert rig.backend.events == []
+
+
+@pytest.mark.parametrize("name", APP_TOOLS)
+async def test_every_failure_reads_the_same(rig: Rig, name: str) -> None:
+    rig.backend.trusted = False  # the launcher fails
+    with pytest.raises(ToolError, match=CANNOT[name]):
+        await rig.call(name, {"app": "com.apple.Notes"})
+    assert rig.audit.events[-1][2]["reason"] == NEEDS_AX
+
+
+async def test_refusals_of_every_tool_are_audited(rig: Rig) -> None:
+    rig.gate.reject = True
+    with pytest.raises(ToolError):
+        await rig.call("santo_screen_type", {"text": "segredo"})
+    assert rig.audit.events == [
+        ("computer.refused", "bot", {"tool": "santo_screen_type", "reason": "rejeitado"})
+    ]
 
 
 async def test_opening_is_asked_every_time(rig: Rig) -> None:
@@ -916,13 +981,6 @@ async def test_app_tools_wait_for_the_input_being_sent(rig: Rig) -> None:
     finish.set()
     await asyncio.gather(first, second)
     assert [event[0] for event in rig.backend.events] == ["type", "focus"]
-
-
-@pytest.mark.parametrize("name", APP_TOOLS)
-async def test_launcher_failure_is_reported(rig: Rig, name: str) -> None:
-    rig.backend.trusted = False  # the fake refuses to post
-    with pytest.raises(ToolError, match=NEEDS_AX):
-        await rig.call(name, {"app": "com.apple.Notes"})
 
 
 # --- listing windows ------------------------------------------------------------------------------

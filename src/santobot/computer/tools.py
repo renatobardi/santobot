@@ -22,13 +22,14 @@ click its own requests through. The web layer refuses changes for a while after 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import itertools
 import json
 import math
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
 
 from santobot.audit import Audit
@@ -51,6 +52,7 @@ from santobot.permissions.rules import Action, RuleKind, is_under
 from santobot.redact import redact
 from santobot.tools import JsonDict, Tool, ToolError, ToolRegistry
 
+_Handler = Callable[[str, JsonDict], Awaitable[str]]
 _MAX_TEXT = 2000
 _PREVIEW = 200
 _KEEP_SHOTS = 20
@@ -59,6 +61,8 @@ _MAX_DRAG = 2000  # screen points, in a straight line
 _MAX_DRAG_MS = 3000
 _DRAG_STEPS = 20
 _CORNER = 2  # screen points
+_CANNOT_OPEN = "não foi possível abrir este app"
+_CANNOT_FOCUS = "não foi possível trazer este app para a frente"
 _SHELL_WARNING = "Este app executa comandos: controlar ou abrir equivale a dar um shell ao agente."
 _MAX_WINDOWS = 100
 _MAX_TITLE = 200
@@ -87,8 +91,37 @@ def _sensitive(backend: InputBackend, app: AppInfo) -> bool:
     return bool(names & backend.always_ask)
 
 
-class _ForeignPointError(ToolError):
+class _Refused(ToolError):
+    """A refusal that tells the agent less than the audit: ``why`` is for the person."""
+
+    def __init__(self, message: str, why: str | None = None) -> None:
+        super().__init__(message)
+        self.why = why or message
+
+
+class _ForeignPointError(_Refused):
     """The window at a point is not the approved app's, or cannot be told."""
+
+
+def _identifier(text: str) -> str:
+    if not APP_ID.fullmatch(text):
+        raise ToolError("identificador de app inválido: não use caminho, URL nem argumentos")
+    return text
+
+
+def _asked_action(kind: RuleKind, identifier: str) -> Action:
+    """The request in the agent's own words, before anything is looked up."""
+    stem = identifier[:-4] if identifier.lower().endswith(".exe") else identifier
+    return Action(kind, identifier, (stem,))
+
+
+@contextlib.contextmanager
+def _generic(message: str) -> Iterator[None]:
+    """One message for every refusal: it says nothing about what exists on the machine."""
+    try:
+        yield
+    except ToolError as error:
+        raise _Refused(message, getattr(error, "why", str(error))) from error
 
 
 class ComputerController:
@@ -204,14 +237,39 @@ class ComputerController:
                 [path[0], path[-1], *path[1:-1]],
             )
         except _ForeignPointError as error:
-            raise ToolError(
-                f"arrasto recusado: ele precisa ficar inteiro no app aprovado; {error}"
-            ) from error
+            prefix = "arrasto recusado: ele precisa ficar inteiro no app aprovado; "
+            raise _Refused(f"{prefix}{error}", f"{prefix}{error.why}") from error
         return f"Dragged from ({x}, {y}) to ({to_x}, {to_y})."
 
+    def refused(self, agent_id: str, tool: str, why: str) -> None:
+        self._audit.record(
+            "computer.refused", agent_id=agent_id, payload={"tool": tool, "reason": why}
+        )
+
     async def open_app(self, agent_id: str, arguments: JsonDict) -> str:
+        identifier = _identifier(arguments["app"])
+        with _generic(_CANNOT_OPEN):
+            return await self._open(agent_id, identifier)
+
+    async def focus_app(self, agent_id: str, arguments: JsonDict) -> str:
+        identifier = _identifier(arguments["app"])
+        with _generic(_CANNOT_FOCUS):
+            return await self._focus(agent_id, identifier)
+
+    async def _open(self, agent_id: str, identifier: str) -> str:
         backend = self._load()
-        resolved = self._lookup(backend.resolve_app, arguments["app"])
+        asked = _asked_action(RuleKind.OPEN, identifier)
+        resolved, problem = self._lookup(agent_id, asked, backend.resolve_app)
+        if resolved is None:
+            await self._require(
+                agent_id,
+                backend,
+                AppInfo(identifier, None),
+                asked,
+                title=f"Abrir o app {identifier}, se estiver instalado",
+                detail={"app": identifier, "action": "santo_app_open", "problema": problem},
+            )
+            raise ToolError(problem)
         app = resolved.app
         target = app.target
         label = app.name if app.name == target else f"{app.name} ({target})"
@@ -234,9 +292,21 @@ class ComputerController:
         await self._switch(agent_id, "santo_app_open", target, launch)
         return f"Asked the system to open {app.name}."
 
-    async def focus_app(self, agent_id: str, arguments: JsonDict) -> str:
+    async def _focus(self, agent_id: str, identifier: str) -> str:
         backend = self._load()
-        resolved = self._lookup(backend.running_app, arguments["app"])
+        asked = _asked_action(RuleKind.APP, identifier)
+        resolved, problem = self._lookup(agent_id, asked, backend.running_app)
+        if resolved is None:
+            if identifier not in self._approved.get(agent_id, set()):
+                await self._require(
+                    agent_id,
+                    backend,
+                    AppInfo(identifier, None),
+                    asked,
+                    title=f"Trazer o app {identifier} para a frente, se estiver aberto",
+                    detail={"app": identifier, "action": "santo_app_focus", "problema": problem},
+                )
+            raise ToolError(problem)
         app = resolved.app
         detail = {"caminho": resolved.path}
         if resolved.ask_reason:  # not released by the session approval either
@@ -255,17 +325,26 @@ class ComputerController:
         await self._switch(agent_id, "santo_app_focus", app.target, focus)
         return f"Asked the system to bring {app.name} to the front."
 
-    def _lookup(self, find: Callable[[str], Resolved], identifier: str) -> Resolved:
-        if not APP_ID.fullmatch(identifier):
-            raise ToolError("identificador de app inválido: não use caminho, URL nem argumentos")
+    def _lookup(
+        self, agent_id: str, asked: Action, find: Callable[[str], Resolved]
+    ) -> tuple[Resolved | None, str]:
+        """What ``asked`` names, or why it cannot be used.
+
+        The agent must not learn which before a person has answered, so nothing is raised here
+        for what was found or not: only for a denial of the very words it used.
+        """
+        if self._gate.denies(agent_id, asked):
+            raise ToolError("bloqueado por regra")
         try:
-            resolved = find(identifier)
+            resolved = find(asked.target)
         except (ComputerUnavailable, ValueError) as error:
-            raise ToolError(str(error)) from error
+            return None, str(error)
         for file in resolved.files:
             if any(is_under(file, folder, folder) for folder in self._forbidden()):
-                raise ToolError("o app está numa pasta de um agente ou do SantoBot: não é aberto")
-        return resolved
+                return None, "o app está numa pasta de um agente ou do SantoBot"
+        if self._gate.denies(agent_id, _app_action(resolved.app, asked.kind)):
+            return None, "bloqueado por regra, por outro nome do app"
+        return resolved, ""
 
     async def _switch(
         self, agent_id: str, tool: str, target: str, post: Callable[[], None]
@@ -383,10 +462,10 @@ class ComputerController:
 
     def _require_front(self, backend: InputBackend, app: AppInfo) -> None:
         now = self._frontmost(backend)
-        if now != app:
-            raise ToolError(
-                f"o app em primeiro plano mudou para {now.name}; "
-                f"traga {app.name} para frente e tente de novo"
+        if now != app:  # the other one is not named: the agent has no approval for it
+            raise _Refused(
+                f"o app em primeiro plano mudou; traga {app.name} para frente e tente de novo",
+                f"o app em primeiro plano mudou de {app.name} para {now.name}",
             )
 
     def _frontmost(self, backend: InputBackend) -> AppInfo:
@@ -449,11 +528,12 @@ class ComputerController:
     ) -> None:
         owner = backend.window_owner_at(*point)
         owner = None if owner is None else clean_name(owner)
+        refusal = f"o ponto {point} não é de uma janela de {app.name}"
         if owner is None:
             if strict:
-                raise _ForeignPointError(f"não foi possível identificar a janela no ponto {point}")
+                raise _ForeignPointError(refusal, f"{refusal}: dono desconhecido")
         elif owner.casefold() != app.target.casefold():
-            raise _ForeignPointError(f"o ponto {point} pertence a {owner}, não a {app.name}")
+            raise _ForeignPointError(refusal, f"{refusal}: é de {owner}")
 
     def _record(self, agent_id: str, payload: JsonDict) -> None:
         self._audit.record("computer.action", agent_id=agent_id, payload=payload)
@@ -489,6 +569,19 @@ def _schema(properties: JsonDict, *required: str) -> JsonDict:
         "required": list(required),
         "additionalProperties": False,
     }
+
+
+def _audited(controller: ComputerController, tool: str, handler: _Handler) -> _Handler:
+    """Every refused attempt leaves a trace, whoever refused it."""
+
+    async def call(agent_id: str, arguments: JsonDict) -> str:
+        try:
+            return await handler(agent_id, arguments)
+        except ToolError as error:
+            controller.refused(agent_id, tool, getattr(error, "why", str(error)))
+            raise
+
+    return call
 
 
 def register_computer_tools(registry: ToolRegistry, controller: ComputerController) -> None:
@@ -606,5 +699,7 @@ def register_computer_tools(registry: ToolRegistry, controller: ComputerControll
     # None is read-only: even a screenshot can expose sensitive content of any app.
     for group, note in ((tools, _SCOPE_NOTE), (app_tools, _APP_NOTE)):
         for name, description, schema, handler in group:
-            registry.register(Tool(name, description + note, schema, handler))
-    registry.register(Tool("santo_window_list", listing, _schema({}), controller.list_windows))
+            audited = _audited(controller, name, handler)
+            registry.register(Tool(name, description + note, schema, audited))
+    audited = _audited(controller, "santo_window_list", controller.list_windows)
+    registry.register(Tool("santo_window_list", listing, _schema({}), audited))
