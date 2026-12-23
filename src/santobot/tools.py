@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import builtins
+import hashlib
 import hmac
 import re
 import secrets
@@ -10,9 +12,14 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from santobot.audit import Audit
+from santobot.computer.capture import png_size
+from santobot.redact import redact
+
 JsonDict = dict[str, Any]
 Guard = Callable[[str, str, JsonDict], Awaitable[None]]
 
+_LOGGED_CHARS = 2000
 _NAME = re.compile(r"santo_[a-z0-9_]+")
 _TYPES: dict[str, type | tuple[type, ...]] = {
     "string": str,
@@ -56,10 +63,11 @@ class Tool:
 
 
 class ToolRegistry:
-    def __init__(self, *, guard: Guard | None = None) -> None:
+    def __init__(self, *, guard: Guard | None = None, audit: Audit | None = None) -> None:
         """``guard(agent_id, tool_name, arguments)`` raises ``ToolError`` to refuse a call."""
         self._tools: dict[str, Tool] = {}
         self._guard = guard
+        self._audit = audit
 
     def register(self, tool: Tool) -> None:
         if not _NAME.fullmatch(tool.name):
@@ -97,6 +105,57 @@ class ToolRegistry:
             raise
         except Exception as exc:
             raise ToolError("internal error") from exc
+
+    async def invoke(
+        self,
+        agent_id: str,
+        name: str,
+        arguments: JsonDict,
+        *,
+        batch: JsonDict | None = None,
+        call: Callable[[], Awaitable[str | ToolResult]] | None = None,
+    ) -> tuple[str | ToolResult, bool]:
+        """``call`` as the trail records it: the answer and whether it is an error.
+
+        The one way an agent's call gets in, whether it comes alone or as a step of a batch
+        (``batch`` says which). ``call`` replaces ``self.call`` for whoever wraps it.
+        """
+        place = {"batch": batch} if batch else {}
+        self._record("tool.invoked", agent_id, {"tool": name, "arguments": arguments, **place})
+        try:
+            result = await (call() if call else self.call(agent_id, name, arguments))
+            is_error = False
+        except ToolError as exc:
+            result, is_error = str(exc), True
+        except asyncio.CancelledError:
+            cancelled = {"tool": name, "is_error": True, "text": "cancelled", **place}
+            self._record("tool.returned", agent_id, cancelled)
+            raise
+        if isinstance(result, ToolResult):
+            text, images = result.text, result.images
+        else:
+            text, images = result, ()
+        # Redacted before it is cut: half a secret would no longer be recognised.
+        logged = {"tool": name, "is_error": is_error, "text": redact(text)[:_LOGGED_CHARS], **place}
+        if images:
+            logged["images"] = [_summary(image) for image in images]  # never the bytes
+        self._record("tool.returned", agent_id, logged)
+        return result, is_error
+
+    def _record(self, kind: str, agent_id: str, payload: JsonDict) -> None:
+        if self._audit is not None:
+            self._audit.record(kind, agent_id=agent_id, payload=payload)
+
+
+def _summary(image: Image) -> JsonDict:
+    width, height = png_size(image.png)
+    return {
+        "path": image.path,
+        "bytes": len(image.png),
+        "sha256": hashlib.sha256(image.png).hexdigest(),
+        "width": width,
+        "height": height,
+    }
 
 
 def _limited(result: ToolResult) -> ToolResult:

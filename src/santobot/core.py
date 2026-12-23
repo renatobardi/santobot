@@ -322,7 +322,7 @@ def build_core(
             detail={"arguments": arguments},
         )
 
-    tools = ToolRegistry(guard=guard_tool)
+    tools = ToolRegistry(guard=guard_tool, audit=audit)
 
     memory = MemoryStore(db)
     register_memory_tools(tools, memory)

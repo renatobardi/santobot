@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from santobot.audit import Audit
+from santobot.db import Database
 from santobot.tools import (
     MAX_IMAGE_BYTES,
     BridgeTokens,
@@ -258,3 +262,51 @@ async def test_images_beyond_the_second_are_left_out_with_a_note() -> None:
     assert isinstance(result, ToolResult)
     assert result.images == pictures[:2]
     assert result.text.startswith("three\n1 image(s) not attached")
+
+
+async def _invoked(db: Database, tmp_path: Path) -> tuple[ToolRegistry, Audit]:
+    audit = Audit(db, tmp_path)
+    registry = ToolRegistry(audit=audit)
+
+    async def echo(agent_id: str, arguments: dict[str, Any]) -> str:
+        if arguments.get("s") == "no":
+            raise ToolError("refused")
+        if arguments.get("s") == "wait":
+            await asyncio.sleep(60)
+        return f"echo {arguments['s']}"
+
+    registry.register(Tool("santo_echo", "", SCHEMA, echo))
+    return registry, audit
+
+
+def _trail(audit: Audit) -> list[tuple[str, dict[str, Any]]]:
+    return [(event.kind, event.payload) for event in audit.list()]
+
+
+async def test_invoke_records_the_call_and_its_outcome(db: Database, tmp_path: Path) -> None:
+    registry, audit = await _invoked(db, tmp_path)
+    assert await registry.invoke("ana", "santo_echo", {"s": "hi"}) == ("echo hi", False)
+    place = {"step": 2, "of": 3}
+    assert await registry.invoke("ana", "santo_echo", {"s": "no"}, batch=place) == ("refused", True)
+    assert _trail(audit) == [
+        ("tool.invoked", {"tool": "santo_echo", "arguments": {"s": "hi"}}),
+        ("tool.returned", {"tool": "santo_echo", "is_error": False, "text": "echo hi"}),
+        ("tool.invoked", {"tool": "santo_echo", "arguments": {"s": "no"}, "batch": place}),
+        (
+            "tool.returned",
+            {"tool": "santo_echo", "is_error": True, "text": "refused", "batch": place},
+        ),
+    ]
+
+
+async def test_invoke_records_the_outcome_of_a_cancelled_call(db: Database, tmp_path: Path) -> None:
+    registry, audit = await _invoked(db, tmp_path)
+    call = asyncio.create_task(registry.invoke("ana", "santo_echo", {"s": "wait"}))
+    await asyncio.sleep(0.05)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert _trail(audit)[-1] == (
+        "tool.returned",
+        {"tool": "santo_echo", "is_error": True, "text": "cancelled"},
+    )
