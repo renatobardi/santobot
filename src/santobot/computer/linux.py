@@ -35,6 +35,7 @@ from santobot.computer.backend import (
     launch_environment,
     matches_shortcut,
     perform_drag,
+    screen_window,
     validate_button,
     validate_direction,
     validate_key,
@@ -166,6 +167,22 @@ class _Event(ctypes.Union):
     _fields_ = (("client", _ClientMessage), ("pad", ctypes.c_long * 24))  # sizeof(XEvent)
 
 
+@dataclass(frozen=True)
+class Stacked:
+    window: int  # child of the root: the window manager's frame, where there is one
+    bounds: tuple[int, int, int, int] | None
+    inner: tuple[int, int, int, int] | None = None  # without client side shadows
+    see_through: bool = False  # it has an alpha channel
+    opaque: tuple[tuple[int, int, int, int], ...] = ()  # where the application says it has none
+
+
+def _cut(part: tuple[int, ...], area: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    left, top = max(part[0], area[0]), max(part[1], area[1])
+    right = min(part[0] + part[2], area[0] + area[2])
+    bottom = min(part[1] + part[3], area[1] + area[3])
+    return left, top, max(right - left, 0), max(bottom - top, 0)
+
+
 def _declare(library: Any, signatures: dict[str, tuple[Any, list[Any]]]) -> Any:
     for name, (result, arguments) in signatures.items():
         function = getattr(library, name)
@@ -247,26 +264,54 @@ class X11Native:
                     self._xtst.XTestFakeKeyEvent(display, code, False, 0)
             self._x11.XSync(display, False)
 
-    def stacked(self) -> list[tuple[int, tuple[int, int, int, int] | None]]:
+    def stacked(self) -> list[Stacked]:
         """Windows that show, front to back, with their bounds on the screen."""
         with self._locked() as display:
             children = self._tree(self._root)
             if len(children) > _MAX_TOPLEVEL:
                 raise ComputerUnavailable("Há janelas demais para saber o que está na tela.")
-            found: list[tuple[int, tuple[int, int, int, int] | None]] = []
+            found: list[Stacked] = []
             for window in reversed(children):  # listed bottom to top
-                attributes = _WindowAttributes()
-                reference = ctypes.byref(attributes)
-                if not self._x11.XGetWindowAttributes(display, window, reference):
-                    found.append((window, None))
+                attributes = self._attributes(display, window)
+                if attributes is None:
+                    found.append(Stacked(window, None))
                 elif (
                     attributes.map_state == _IS_VIEWABLE
                     and attributes.window_class == _INPUT_OUTPUT
                 ):
-                    border = 2 * attributes.border_width
-                    width, height = attributes.width + border, attributes.height + border
-                    found.append((window, (attributes.x, attributes.y, width, height)))
+                    found.append(self._surface(display, window, attributes))
             return found
+
+    def _attributes(self, display: Any, window: int) -> _WindowAttributes | None:
+        attributes = _WindowAttributes()
+        read = self._x11.XGetWindowAttributes(display, window, ctypes.byref(attributes))
+        return attributes if read else None
+
+    def _surface(self, display: Any, window: int, frame: _WindowAttributes) -> Stacked:
+        border = 2 * frame.border_width
+        bounds = (frame.x, frame.y, frame.width + border, frame.height + border)
+        client = self._client(window)
+        attributes = frame if client == window else self._attributes(display, client)
+        if attributes is None:
+            return Stacked(window, None)
+        see_through = 32 in (frame.depth, attributes.depth)
+        extents = self._numbers(client, "_GTK_FRAME_EXTENTS")
+        region = self._numbers(client, "_NET_WM_OPAQUE_REGION")
+        if not extents and not region:
+            return Stacked(window, bounds, see_through=see_through)
+        x, y, child = _int(), _int(), _Window()  # where the client is on the screen
+        references = map(ctypes.byref, (x, y, child))
+        self._x11.XTranslateCoordinates(display, client, self._root, 0, 0, *references)
+        inner = None
+        if len(extents) == 4:
+            left, right, top, bottom = extents
+            width, height = attributes.width - left - right, attributes.height - top - bottom
+            inner = (x.value + left, y.value + top, max(width, 0), max(height, 0))
+        opaque = tuple(
+            _cut((x.value + dx, y.value + dy, width, height), inner or bounds)
+            for dx, dy, width, height in zip(*[iter(region)] * 4, strict=False)
+        )
+        return Stacked(window, bounds, inner, see_through, opaque)
 
     def screen_size(self) -> tuple[int, int]:
         """Asked of the server each time: Xlib's own figures are those of the start."""
@@ -405,18 +450,21 @@ class X11Native:
             finally:
                 self._x11.XFree(data)
 
-    def pid_of(self, window: int) -> int | None:
-        """Process of the application window in ``window``, past the window manager's frame."""
-        if not window:
-            return None
-        pending, client = [window], window
+    def _client(self, window: int) -> int:
+        """The application window in ``window``, past the window manager's frame."""
+        pending = [window]
         for candidate in pending:  # grows while it is walked: breadth first
             if self._property(candidate, "WM_STATE") is not None:  # ICCCM: the client window
-                client = candidate
-                break
+                return candidate
             if len(pending) < _MAX_DESCENDANTS:
                 pending += self._children(candidate)[: _MAX_DESCENDANTS - len(pending)]
-        return next(iter(self._numbers(client, "_NET_WM_PID")), None)
+        return window
+
+    def pid_of(self, window: int) -> int | None:
+        """Process of the application window in ``window``."""
+        if not window:
+            return None
+        return next(iter(self._numbers(self._client(window), "_NET_WM_PID")), None)
 
     def process_name(self, pid: int | None) -> str | None:
         if pid is None:
@@ -951,8 +999,18 @@ class LinuxBackend:
         self._native.activate(window)
 
     def screen_windows(self) -> list[ScreenWindow]:
+        stacked = self._native.stacked()
+        owners = [self._name_of(entry.window) for entry in stacked]
+        below = [(owner, entry.bounds) for owner, entry in zip(owners, stacked, strict=True)]
         return [
-            ScreenWindow(self._name_of(window), bounds) for window, bounds in self._native.stacked()
+            screen_window(
+                owner,
+                entry.bounds,
+                below=below[place + 1 :],
+                inner=entry.inner,
+                opaque=entry.opaque if entry.see_through else None,
+            )
+            for place, (owner, entry) in enumerate(zip(owners, stacked, strict=True))
         ]
 
     def list_windows(self) -> list[WindowInfo]:

@@ -23,6 +23,7 @@ from santobot.computer.backend import (
     launch_environment,
     matches_shortcut,
     perform_drag,
+    screen_window,
     validate_button,
     validate_direction,
     validate_key,
@@ -31,6 +32,7 @@ from santobot.computer.backend import (
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _GA_ROOT = 2
 _SW_RESTORE = 9
+_GWL_EXSTYLE, _WS_EX_LAYERED = -20, 0x80000
 _FRAME_HOST = "applicationframehost.exe"
 _CORE_WINDOW = "Windows.UI.Core.CoreWindow"
 _DWMWA_EXTENDED_FRAME_BOUNDS, _DWMWA_CLOAKED = 9, 14
@@ -421,8 +423,8 @@ class WindowsNative:
         user32.EnumWindows(visitor(visit), 0)
         return found
 
-    def stacked(self) -> list[tuple[str | None, tuple[int, int, int, int] | None]]:
-        """Every window that shows, front to back: (exe name, bounds in physical pixels)."""
+    def stacked(self) -> list[tuple[str | None, tuple[int, int, int, int] | None, bool]]:
+        """Every window that shows, front to back: (exe name, bounds in pixels, layered)."""
         if sys.platform != "win32":
             raise ComputerUnavailable(MISSING_EXTRA)
         from ctypes import wintypes
@@ -439,7 +441,8 @@ class WindowsNative:
             ctypes.c_void_p,
             wintypes.DWORD,
         ]
-        found: list[tuple[str | None, tuple[int, int, int, int] | None]] = []
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        found: list[tuple[str | None, tuple[int, int, int, int] | None, bool]] = []
 
         def visit(window: int, _: int) -> bool:
             if not user32.IsWindowVisible(window) or user32.IsIconic(window):
@@ -455,10 +458,12 @@ class WindowsNative:
                 window, _DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), size
             )
             width, height = rect.right - rect.left, rect.bottom - rect.top
+            layered = bool(user32.GetWindowLongW(window, _GWL_EXSTYLE) & _WS_EX_LAYERED)
             if failed:
-                found.append((_process_name(window), None))
+                found.append((_process_name(window), None, layered))
             elif width > 0 and height > 0:
-                found.append((_process_name(window), (rect.left, rect.top, width, height)))
+                bounds = (rect.left, rect.top, width, height)
+                found.append((_process_name(window), bounds, layered))
             return True
 
         if not user32.EnumWindows(visitor(visit), 0):
@@ -520,7 +525,13 @@ class WindowsBackend:
         return None if name is None else str(name)
 
     def screen_windows(self) -> list[ScreenWindow]:
-        return [ScreenWindow(owner, bounds) for owner, bounds in self._native.stacked()]
+        stacked = self._native.stacked()
+        below = [(owner, bounds) for owner, bounds, _ in stacked]
+        return [
+            # A layered window has no opaque part that can be told.
+            screen_window(owner, bounds, below=below[place + 1 :], opaque=() if layered else None)
+            for place, (owner, bounds, layered) in enumerate(stacked)
+        ]
 
     def list_windows(self) -> list[WindowInfo]:
         return [

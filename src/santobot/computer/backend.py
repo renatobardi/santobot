@@ -91,6 +91,44 @@ class ScreenWindow:
 
     owner: str | None  # named like ``AppInfo`` targets; ``None`` if unknown
     bounds: tuple[int, int, int, int] | None  # left, top, width, height
+    # What of it may be revealed when it belongs to the approved app; ``None``: all of it.
+    shows: tuple[tuple[int, int, int, int], ...] | None = None
+    # Hidden even then, but for ``shows``: it lets what is behind come through.
+    blocks: tuple[int, int, int, int] | None = None
+
+
+def screen_window(
+    owner: str | None,
+    bounds: tuple[int, int, int, int] | None,
+    *,
+    below: Sequence[tuple[str | None, tuple[int, int, int, int] | None]],
+    inner: tuple[int, int, int, int] | None = None,
+    opaque: tuple[tuple[int, int, int, int], ...] | None = None,
+) -> ScreenWindow:
+    """A window, given what lies ``below`` it.
+
+    ``inner`` leaves out shadow margins. ``opaque`` marks a window with transparency and lists
+    the parts that have none: over another application's window only those are trusted.
+    """
+    area = inner or bounds
+    if area is None:
+        return ScreenWindow(owner, bounds)
+    covers = any(
+        other is not None
+        and (owner is None or name is None or name.casefold() != owner.casefold())
+        and _overlap(area, other)
+        for name, other in below
+    )
+    if opaque is not None and covers:
+        return ScreenWindow(owner, bounds, shows=opaque, blocks=area)
+    return ScreenWindow(owner, bounds, shows=None if inner is None else (inner,))
+
+
+def _overlap(one: tuple[int, int, int, int], other: tuple[int, int, int, int]) -> bool:
+    return all(
+        one[axis] < other[axis] + other[axis + 2] and other[axis] < one[axis] + one[axis + 2]
+        for axis in (0, 1)
+    )
 
 
 @dataclass(frozen=True)

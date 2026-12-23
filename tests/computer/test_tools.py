@@ -1502,3 +1502,20 @@ async def test_a_screen_resized_during_the_grab_refuses_the_capture(rig: Rig) ->
     with pytest.raises(ToolError, match="mudou durante a captura"):
         await captured(rig)
     assert not rig.shots.exists()
+
+
+async def test_only_the_shown_parts_of_the_app_reach_the_picture(rig: Rig) -> None:
+    rig.backend.on_screen = [
+        ScreenWindow(MINE, (0, 0, 1000, 800), shows=((200, 100, 400, 300),)),
+    ]
+    _, returned, _ = await captured(rig)
+    assert png_size(returned) == (200, 150)
+
+
+async def test_a_see_through_window_alone_shows_nothing(rig: Rig) -> None:
+    rig.backend.on_screen = [
+        ScreenWindow(MINE, (0, 0, 500, 500), shows=(), blocks=(0, 0, 500, 500)),
+        ScreenWindow(MINE, (0, 0, 500, 500)),
+    ]
+    with pytest.raises(ToolError, match="Nenhuma janela"):
+        await captured(rig)

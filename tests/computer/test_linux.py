@@ -338,7 +338,7 @@ class FakeNative:
         for code, sym in enumerate(self.NAMED.values(), start=60):
             self.layout[sym] = (code, 0)
         self.spare: int | None = 200
-        self.stack: list[tuple[int, tuple[int, int, int, int] | None]] = []
+        self.stack: list[linux.Stacked] = []
         self.caps = False
         self.windows: dict[int, tuple[int, str]] = {50: (7, "notes.txt"), 60: (8, "shell")}
         self.names: dict[int, str] = {7: "gedit", 8: "xterm"}
@@ -393,7 +393,7 @@ class FakeNative:
     def process_name(self, pid: int | None) -> str | None:
         return None if pid is None else self.names.get(pid)
 
-    def stacked(self) -> list[tuple[int, tuple[int, int, int, int] | None]]:
+    def stacked(self) -> list[linux.Stacked]:
         return self.stack
 
     def title(self, window: int) -> str:
@@ -1031,7 +1031,11 @@ def test_programs_are_looked_up_in_that_same_path(
 
 def test_screen_windows_front_to_back() -> None:
     backend, native = make()
-    native.stack = [(50, (0, 0, 10, 10)), (99, (0, 0, 5, 5)), (60, None)]
+    native.stack = [
+        linux.Stacked(50, (0, 0, 10, 10)),
+        linux.Stacked(99, (0, 0, 5, 5)),
+        linux.Stacked(60, None),
+    ]
     assert backend.screen_windows() == [
         ScreenWindow("gedit", (0, 0, 10, 10)),
         ScreenWindow(None, (0, 0, 5, 5)),
@@ -1052,7 +1056,10 @@ def test_the_stack_is_the_viewable_children_of_the_root(tmp_path: Path) -> None:
 
     server.x11.results["XGetWindowAttributes"] = attributes
     server.children = {1: [13, 12, 11, 10]}  # bottom to top
-    assert server.native(tmp_path).stacked() == [(10, (0, 0, 54, 44)), (13, None)]
+    assert server.native(tmp_path).stacked() == [
+        linux.Stacked(10, (0, 0, 54, 44)),
+        linux.Stacked(13, None),
+    ]
 
 
 def test_too_many_windows_to_be_sure(tmp_path: Path) -> None:
@@ -1148,3 +1155,83 @@ def test_a_root_window_that_cannot_be_read(tmp_path: Path) -> None:
 
 def test_the_picture_must_be_the_size_of_the_screen_here() -> None:
     assert linux.LinuxBackend.exact_capture is True
+
+
+# --- shadows and see-through windows --------------------------------------------------------------
+
+
+def client_of_a_frame(tmp_path: Path, *, depth: int, hints: dict[str, list[int]]) -> linux.Stacked:
+    """A 100x80 frame at 10,20 whose client window (41) is at 12,22 and measures 96x76."""
+    server = Server()
+    server.children = {1: [40], 40: [41]}
+    server.properties = {(41, "WM_STATE"): (32, [1, 0])}
+    for name, values in hints.items():
+        server.properties[(41, name)] = (32, values)
+
+    def attributes(display: int, window: int, out: Any) -> int:
+        a = out._obj
+        a.map_state, a.window_class, a.depth = 2, 1, depth
+        a.x, a.y, a.width, a.height = (10, 20, 100, 80) if window == 40 else (0, 0, 96, 76)
+        return 1
+
+    def translate(display: int, source: int, *args: Any) -> int:
+        to_x, to_y = args[-3], args[-2]
+        assert source == 41
+        to_x._obj.value, to_y._obj.value = 12, 22
+        return 1
+
+    server.x11.results.update(XGetWindowAttributes=attributes, XTranslateCoordinates=translate)
+    [window] = server.native(tmp_path).stacked()
+    return window
+
+
+def test_the_shadow_margins_of_a_window_are_not_part_of_it(tmp_path: Path) -> None:
+    window = client_of_a_frame(tmp_path, depth=24, hints={"_GTK_FRAME_EXTENTS": [10, 11, 5, 15]})
+    assert window.bounds == (10, 20, 100, 80)
+    assert window.inner == (22, 27, 75, 56)
+    assert not window.see_through and window.opaque == ()
+
+
+def test_the_opaque_region_of_a_window_with_an_alpha_channel(tmp_path: Path) -> None:
+    window = client_of_a_frame(
+        tmp_path, depth=32, hints={"_NET_WM_OPAQUE_REGION": [0, 0, 50, 76, 60, 0, 500, 10]}
+    )
+    assert window.see_through
+    assert window.opaque == ((12, 22, 50, 76), (72, 22, 38, 10))  # cut to the window
+
+
+def stack(*windows: linux.Stacked) -> list[ScreenWindow]:
+    backend, native = make()
+    native.windows[51] = (7, "dialog")
+    native.stack = list(windows)
+    return backend.screen_windows()
+
+
+def test_only_the_inside_of_the_shadow_is_shown() -> None:
+    [window] = stack(linux.Stacked(50, (0, 0, 100, 100), inner=(10, 10, 80, 80)))
+    assert window == ScreenWindow("gedit", (0, 0, 100, 100), shows=((10, 10, 80, 80),))
+
+
+def test_a_see_through_window_over_another_application_shows_only_what_is_opaque() -> None:
+    over = linux.Stacked(50, (0, 0, 100, 100), see_through=True, opaque=((0, 0, 100, 20),))
+    under = linux.Stacked(60, (50, 50, 100, 100))
+    window = stack(over, under)[0]
+    assert window.shows == ((0, 0, 100, 20),) and window.blocks == (0, 0, 100, 100)
+    nothing = stack(linux.Stacked(50, (0, 0, 100, 100), see_through=True), under)[0]
+    assert nothing.shows == () and nothing.blocks == (0, 0, 100, 100)
+
+
+@pytest.mark.parametrize(
+    "below",
+    [[], [linux.Stacked(51, (0, 0, 100, 100))], [linux.Stacked(60, (500, 500, 10, 10))]],
+)
+def test_a_see_through_window_covering_nobody_else_is_shown(below: list[linux.Stacked]) -> None:
+    window = stack(linux.Stacked(50, (0, 0, 100, 100), see_through=True), *below)[0]
+    assert window == ScreenWindow("gedit", (0, 0, 100, 100))
+
+
+def test_a_window_of_nobody_below_counts_as_somebody_else() -> None:
+    window = stack(
+        linux.Stacked(50, (0, 0, 100, 100), see_through=True), linux.Stacked(99, (0, 0, 5, 5))
+    )[0]
+    assert window.shows == ()

@@ -26,6 +26,11 @@ class FakeNative:
         self.may_activate = True
         self.trusted = True
         self.version = 1
+        self.stack: list[tuple[str | None, tuple[int, int, int, int] | None, bool]] = [
+            ("Code.exe", (0, 0, 10, 10), False),
+            (None, (0, 0, 5, 5), False),
+            ("notepad.exe", None, False),
+        ]
         self.link = ""
         self.gone = False
 
@@ -69,8 +74,8 @@ class FakeNative:
         self.calls.append(("start", path))
         self.environments.append(environment)
 
-    def stacked(self) -> list[tuple[str | None, tuple[int, int, int, int] | None]]:
-        return [("Code.exe", (0, 0, 10, 10)), (None, (0, 0, 5, 5)), ("notepad.exe", None)]
+    def stacked(self) -> list[tuple[str | None, tuple[int, int, int, int] | None, bool]]:
+        return self.stack
 
     def windows(self) -> list[tuple[int, str, str]]:
         return self.window_list
@@ -548,3 +553,25 @@ def test_a_link_is_shown_with_what_it_points_to() -> None:
     native.link = r"C:\Users\x\notepad.exe"
     resolved = windows.WindowsBackend(native).resolve_app("notepad.exe")
     assert resolved.files == (resolved.path, native.link)
+
+
+@pytest.mark.parametrize(
+    ("below", "hidden"),
+    [
+        ([], False),
+        ([("a.exe", (50, 50, 10, 10), False)], False),
+        ([("b.exe", (50, 50, 10, 10), False)], True),
+        ([(None, (0, 0, 500, 500), False)], True),
+        ([("b.exe", (100, 0, 10, 10), False)], False),  # side by side
+    ],
+)
+def test_a_layered_window_over_another_application_is_not_trusted(
+    below: list[tuple[str | None, tuple[int, int, int, int] | None, bool]], hidden: bool
+) -> None:
+    native = FakeNative()
+    native.stack = [("a.exe", (0, 0, 100, 100), True), *below]
+    first = windows.WindowsBackend(native).screen_windows()[0]
+    expected = ScreenWindow("a.exe", (0, 0, 100, 100))
+    if hidden:
+        expected = ScreenWindow("a.exe", (0, 0, 100, 100), shows=(), blocks=(0, 0, 100, 100))
+    assert first == expected

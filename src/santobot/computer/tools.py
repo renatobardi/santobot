@@ -107,7 +107,13 @@ def _layers(
                 "captura recusada: não foi possível saber onde estão as janelas na tela"
             )
         owner = None if window.owner is None else clean_name(window.owner).casefold()
-        layers.append((window.bounds, owner == app.target.casefold()))
+        if owner != app.target.casefold():
+            layers.append((window.bounds, False))
+            continue
+        shows = (window.bounds,) if window.shows is None else window.shows
+        layers += [(part, True) for part in shows]
+        if window.blocks is not None:  # in front of whatever is below, whoever owns it
+            layers.append((window.blocks, False))
     return layers
 
 
