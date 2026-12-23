@@ -28,6 +28,7 @@ import itertools
 import json
 import math
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -62,6 +63,7 @@ _MAX_TEXT = 2000
 # Characters typed between two looks at which application is in front: at most about 1.3 s,
 # on the slowest path there is (Linux, characters the keyboard layout lacks).
 _TYPE_PIECE = 32
+_VERSION = re.compile(r"[0-9.]+(?=(\.exe)?$)")
 _LOOKUP_THREADS = 4
 _LOOKUP_TIMEOUT_S = 3.0
 _PREVIEW = 200
@@ -127,7 +129,7 @@ def _app_action(app: AppInfo, kind: RuleKind = RuleKind.APP) -> Action:
 def _sensitive(backend: InputBackend, app: AppInfo) -> bool:
     """Whether the application is on the backend's list of those that run commands."""
     names = {name.casefold() for name in app.names}
-    names |= {name.rstrip("0123456789.") for name in names}  # python3.12
+    names |= {_VERSION.sub("", name) for name in names}  # python3.12, python3.exe
     return bool(names & backend.always_ask)
 
 

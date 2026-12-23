@@ -115,6 +115,20 @@ _ALWAYS_ASK = frozenset(
         "com.bitwarden.desktop",
         "org.keepassxc.keepassxc",
         "com.apple.loginwindow",
+        # install software, or drive processes and other machines
+        "com.apple.screensharing",
+        "com.apple.activitymonitor",
+        "com.apple.installer",
+        "com.docker.docker",
+        # automation and interpreters
+        "org.python.idle",  # not confirmed: not installed here
+        "org.hammerspoon.hammerspoon",  # not confirmed
+        "com.stairways.keyboardmaestro.editor",  # not confirmed
+        "com.stairways.keyboardmaestro.engine",  # not confirmed
+        # virtual machines
+        "com.utmapp.utm",  # not confirmed
+        "com.parallels.desktop.console",  # not confirmed
+        "com.vmware.fusion",  # not confirmed
     ]
 )
 

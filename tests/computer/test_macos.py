@@ -875,3 +875,19 @@ def test_screen_windows_reveal_only_the_inner_rectangle() -> None:
     assert backend.screen_windows() == [
         ScreenWindow("com.apple.TextEdit", (10, 20, 101, 51), shows=((11, 21, 99, 49),))
     ]
+
+
+def test_the_tools_that_drive_or_reach_other_machines_are_always_asked_about() -> None:
+    assert {
+        "com.apple.screensharing",
+        "com.apple.activitymonitor",
+        "com.apple.installer",
+        "com.docker.docker",
+        "com.utmapp.utm",
+        "com.parallels.desktop.console",
+        "com.vmware.fusion",
+        "org.hammerspoon.hammerspoon",
+        "com.stairways.keyboardmaestro.editor",
+        "com.stairways.keyboardmaestro.engine",
+        "org.python.idle",
+    } <= macos.MacBackend.always_ask

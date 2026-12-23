@@ -1561,3 +1561,12 @@ async def test_stuck_lookups_fail_and_stay_in_a_small_pool(
     finally:
         release.set()
     assert rig.backend.events == []
+
+
+@pytest.mark.parametrize("name", ["python3.12.exe", "python3.exe", "ksh93"])
+async def test_a_version_in_the_name_does_not_leave_the_list(rig: Rig, name: str) -> None:
+    rig.backend.always_ask = frozenset({"python.exe", "ksh"})
+    rig.backend.app = AppInfo(name, None)
+    rig.backend.owner = name
+    await rig.call("santo_screen_type", {"text": "oi"})
+    assert rig.gate.asked_always == [True]

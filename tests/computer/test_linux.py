@@ -1321,3 +1321,12 @@ def test_a_call_stuck_in_the_server_does_not_queue_the_others_forever(
     release.set()
     first.join(1)
     assert done and "não respondeu" in str(done[0])
+
+
+def test_file_managers_interpreters_and_more_are_always_asked_about() -> None:
+    wanted = (
+        "nautilus org.gnome.nautilus dolphin org.kde.dolphin thunar nemo pcmanfm pcmanfm-qt "
+        "lxterminal mate-terminal foot guake yakuake ksh node nodejs ruby plasmashell remmina "
+        "org.remmina.remmina virt-manager"
+    )
+    assert set(wanted.split()) <= linux.LinuxBackend.always_ask

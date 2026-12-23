@@ -575,3 +575,23 @@ def test_a_layered_window_over_another_application_is_not_trusted(
     if hidden:
         expected = ScreenWindow("a.exe", (0, 0, 100, 100), shows=(), blocks=(0, 0, 100, 100))
     assert first == expected
+
+
+def test_interpreters_and_remote_clients_are_always_asked_about() -> None:
+    names = [
+        "py",
+        "python",
+        "pythonw",
+        "node",
+        "ftp",
+        "msconfig",
+        "mstsc",
+        "putty",
+        "alacritty",
+        "wezterm-gui",
+    ]
+    properties = ["advanced", "computername", "dataexecutionprevention", "hardware", "performance"]
+    properties += ["protection", "remote"]
+    wanted = {f"{name}.exe" for name in names}
+    wanted |= {f"systemproperties{name}.exe" for name in properties}
+    assert wanted <= windows.WindowsBackend.always_ask
