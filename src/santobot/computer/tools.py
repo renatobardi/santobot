@@ -179,7 +179,7 @@ class ComputerController:
 
     async def click(self, agent_id: str, arguments: JsonDict) -> str:
         backend = self._load()
-        x, y = self._on_screen(agent_id, backend, arguments["x"], arguments["y"])
+        x, y = self._point(agent_id, backend, arguments["x"], arguments["y"])
         button = arguments.get("button", "left")
         double = arguments.get("double", False)
         detail = {"x": x, "y": y, "button": button, "double": double}

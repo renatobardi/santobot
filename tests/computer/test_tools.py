@@ -745,6 +745,7 @@ async def test_drag_across_applications_is_refused_without_a_second_approval(
         ("santo_screen_move", {"x": 1469, "y": 955}),
         ("santo_screen_scroll", {"x": 1469, "y": 0, "direction": "down"}),
         ("santo_screen_drag", {"x": 100, "y": 100, "to_x": 0, "to_y": 955}),
+        ("santo_screen_click", {"x": 0, "y": 955}),
     ],
 )
 async def test_hot_corners_are_refused_without_asking(
