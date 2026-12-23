@@ -218,6 +218,16 @@ async def _bounded(operation: Awaitable[_T]) -> _T:
     return await asyncio.wait_for(operation, _ACTION_TIMEOUT_MS / 1000)
 
 
+def _reason(error: BaseException) -> str:
+    """What an error may tell the agent: Chrome's code for a failed navigation, or its first line.
+
+    Never an address, which can carry what a form just sent, nor the call log that follows.
+    """
+    if code := re.search(r"net::(ERR_[A-Z_]+)", str(error)):
+        return f"the page could not be opened ({code[1]})"
+    return re.sub(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+", "(address)", str(error).partition("\n")[0])
+
+
 class BrowserSession:
     """Lazily started browser with a persistent profile of its own."""
 
@@ -399,7 +409,7 @@ class BrowserSession:
                     else:
                         await self._fill(page, selector, field["text"])
                 except (self._browser.error, RefError, BrowserError, TimeoutError) as error:
-                    reason = str(error).partition("\n")[0] or "the page did not answer in time"
+                    reason = _reason(error) or "the page did not answer in time"
                     failure = f"stopped at field {number}: refused: {reason}"
                     return
                 filled.append(number)
@@ -575,7 +585,7 @@ class BrowserSession:
         except self._browser.error as error:
             await self._check_scope()  # an aborted navigation surfaces as a Playwright error
             # First line only: the call log that follows can quote page content.
-            raise BrowserError(str(error).partition("\n")[0]) from error
+            raise BrowserError(_reason(error)) from error
         except RefError as error:
             raise BrowserError(str(error)) from error
         except TimeoutError as error:
@@ -712,7 +722,7 @@ class BrowserSession:
             self._page = page  # only a fully guarded page is ever reused
         except browser.error as error:
             await self._shutdown()
-            raise BrowserError(str(error).partition("\n")[0]) from error
+            raise BrowserError(_reason(error)) from error
         except BaseException:  # cancelled half-way: an unguarded browser must not survive
             await self._shutdown()
             raise

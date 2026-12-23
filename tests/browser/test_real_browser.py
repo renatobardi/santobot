@@ -2185,3 +2185,50 @@ async def test_an_error_names_no_selector_reference_or_text_of_the_agents(
     with pytest.raises(BrowserError) as refused:
         await attempt(session)
     assert _MARKER not in str(refused.value)
+
+
+async def test_a_failed_navigation_does_not_quote_the_address(
+    site: Site, session: BrowserSession
+) -> None:
+    session.is_allowed = lambda url: True
+    address = "http://nope.invalid/?q=hunter2"
+    with pytest.raises(BrowserError, match="ERR_NAME_NOT_RESOLVED") as failed:
+        await session.goto(address)
+    assert "hunter2" not in str(failed.value) and "nope.invalid" not in str(failed.value)
+
+
+async def test_nodes_hidden_in_a_closed_shadow_root_count_too(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/"))
+    assert session._page is not None
+    await session._page.evaluate(
+        """() => {
+          const host = document.createElement('div');
+          const root = host.attachShadow({mode: 'closed'});
+          for (let i = 0; i < 1000000; i++) root.append(document.createTextNode('x'));
+          document.body.append(host);
+        }"""
+    )
+    look = asyncio.create_task(session.snapshot())
+    stall = await _longest_stall(look)
+    with pytest.raises(BrowserError, match="page too large"):
+        await look
+    assert stall < 1
+    assert (await session.goto(site.ok("/"))).title == "Home"  # what is left behind does not count
+
+
+async def test_a_huge_frame_outside_the_scope_costs_nothing(
+    site: Site, session: BrowserSession
+) -> None:
+    session.is_allowed = lambda url: url_host(url) == "127.0.0.1"
+    await session.goto(site.ok("/frames"))
+    assert session._page is not None
+    away = next(f for f in session._page.frames if "localhost" in f.url)
+    await away.evaluate(
+        "() => { for (let i = 0; i < 1000000; i++) document.body.append('x', new Comment()) }"
+    )
+    look = asyncio.create_task(session.snapshot())
+    stall = await _longest_stall(look)
+    await look
+    assert stall < 1

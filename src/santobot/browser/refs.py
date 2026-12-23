@@ -106,6 +106,7 @@ WAITS = (
 )
 # DOM nodes a page may have to be looked through: past it, memory and time grow out of hand.
 _MAX_NODES = 50_000
+_MAX_PROCESS_NODES = 4 * _MAX_NODES
 _TOO_LARGE = (
     f"page too large to be looked through (over {_MAX_NODES} DOM nodes), so it is neither read "
     "nor acted on: open another page"
@@ -351,6 +352,18 @@ async def _frames(cdp: Any) -> dict[str, tuple[Any, dict[str, Any]]]:
         frames[tree["frame"]["id"]] = (cdp, tree["frame"])
         pending.extend(tree.get("childFrames", []))
     return frames
+
+
+async def _require_small_process(session: Any) -> None:
+    """Bounds what a script cannot count: closed shadow roots, other sites in the same process.
+
+    Chrome's own count also has what earlier pages left behind, so that goes first.
+    """
+    if (await session.send("Memory.getDOMCounters"))["nodes"] <= _MAX_PROCESS_NODES:
+        return
+    await session.send("HeapProfiler.collectGarbage")
+    if (await session.send("Memory.getDOMCounters"))["nodes"] > _MAX_PROCESS_NODES:
+        raise RefError(_TOO_LARGE)
 
 
 class References:
@@ -617,6 +630,11 @@ class References:
             filled = False
             seen = 0
             for session, root in roots.items():
+                if not any(
+                    owner is session and (frame == main or self._in_scope(info))
+                    for frame, (owner, info) in frames.items()
+                ):
+                    continue  # another site's process: nothing in it is ours to look at
                 nodes = await _nodes(session)
                 parents = _parents(nodes)
                 documents = {  # each frame's document -> the frame
@@ -655,6 +673,7 @@ class References:
             total += await self._evaluate_in(session, frame, _COUNT)
             if total > _MAX_NODES:
                 raise RefError(_TOO_LARGE)
+            await _require_small_process(session)
 
     async def capture(self, cdp: Any, area: dict[str, float]) -> bytes:
         """PNG of ``area`` of the top page's viewport: everything on screen there.
