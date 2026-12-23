@@ -231,7 +231,9 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
   instalados pelo usuário (`~/.local/share/applications`, Flatpak do usuário) **não podem ser
   abertos por um agente**. Um programa que você pode alterar sempre pergunta; entradas
   `DBusActivatable` não são abertas e `Terminal=true` sempre pergunta. Nada dentro da pasta de um
-  agente ou de `~/.santobot` é aberto.
+  agente ou de `~/.santobot` é aberto. "Poder alterar" inclui ser o dono do arquivo ou de uma pasta
+  acima dele, qualquer que seja o modo. Limite no macOS: um app de root direto em `/Applications`
+  pode ser renomeado e substituído por um usuário administrador, o que o SantoBot não impede.
 - **O que se confere de novo antes de abrir** (se mudou, não abre):
   - **macOS:** caminho real, dispositivo e inode do pacote e do executável principal; tamanho e
     datas do executável. **Não** se conferem bibliotecas, *helpers* e recursos dentro do pacote,
@@ -240,10 +242,7 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
     **Não** se conferem as DLLs e outros arquivos ao lado dele.
   - **Linux:** o texto da entrada `.desktop` e o arquivo do programa do `Exec=` (caminho real,
     dispositivo, inode, tamanho e datas). **Não** se conferem as bibliotecas e os scripts que o
-    programa carrega, nem arquivos citados nos argumentos. "Poder alterar" inclui ser o dono do arquivo ou
-  de uma pasta acima dele, qualquer que seja o modo. Limite no macOS: um app de root direto em
-  `/Applications` pode ser renomeado e substituído por um usuário administrador, o que o SantoBot não
-  impede.
+    programa carrega, nem arquivos citados nos argumentos.
 - **Ambiente do app aberto**: só uma lista fixa de variáveis (`LAUNCH_ENVIRONMENT` de cada
   backend: casa, usuário, `PATH`, idioma, sessão gráfica); nenhuma chave ou `SANTOBOT_*`.
 - **Arrasto**: o app da frente e o dono de cada ponto são conferidos de novo a cada passo, e o
@@ -260,7 +259,8 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
   outro app, ou de ninguém, fica preto). Se não der para saber onde estão as janelas, ou se elas
   mudarem durante a captura, é recusada. As coordenadas das outras ferramentas são pixels dessa
   imagem. Sombras de janela ficam de fora e janela transparente sobre outro app só mostra a área que
-  declara opaca (senão fica preta; no Linux, também a esmaecida ou com forma recortada); cantos arredondados e desfoque ainda podem deixar ver algo.
+  declara opaca (senão fica preta; no Linux, também a esmaecida ou com forma recortada); cantos
+  arredondados e desfoque ainda podem deixar ver algo.
 - **Listar janelas**: só de apps liberados; títulos passam pela redação de segredos.
 - **macOS**: exige Acessibilidade e Gravação de Tela. **Linux**: só X11 (libX11, libXtst/XTEST, `gio` para abrir apps); **Wayland não é
   suportado**; a captura cobre a tela X inteira, com todos os monitores.
