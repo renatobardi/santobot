@@ -109,9 +109,13 @@ def _devin_config(agent: AgentPolicy, org: OrgPolicy, requested: PermissionMode)
     # would never be consulted. The denials are defence in depth. Devin does not see through
     # wrappers, globs and the like as our engine does, so there it must bring us every command.
     every_command = [_EVERY_COMMAND] if requested in _UNATTENDED else []
+    # To Devin a web search is read-only, so it would not ask in any mode, yet the words searched
+    # for leave the machine. Not one of our rules: the tool can only be named as a whole.
+    released = requested is PermissionMode.FULL and org.allows_full
+    web_search = [] if released else ["web_search"]
     permissions = {
         "allow": [],
-        "ask": texts(*org.ask, *agent.ask, *every_command),
+        "ask": [*texts(*org.ask, *agent.ask, *every_command), *web_search],
         "deny": texts(*org.deny, *agent.deny),
     }
     return json.dumps({"version": 1, "permissions": permissions}, indent=2)
