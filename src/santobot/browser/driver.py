@@ -340,6 +340,9 @@ class Tab:
     blocked: str | None = None  # the address this page was stopped from going to
     chooser: tuple[str, int] | None = None  # frame and node of the input it asked files for
     acting: bool = False  # a tool is at work on it, so the person is not taken to be
+    # Every session that guards it and so intercepts its file choosers, ``cdp`` first. Any that
+    # is added must be listed here, and must not intercept while the person has the browser.
+    intercepting: list[Any] = dataclass_field(default_factory=list)
     # The addresses of the popups it opened with a gesture, whose windows are not here yet.
     clicked: deque[str] = dataclass_field(default_factory=lambda: deque(maxlen=_RECENT))
 
@@ -906,10 +909,11 @@ class BrowserSession:
         """Send without waiting: a page with a dialog open, or still on its way to a document,
         answers only later. Commands are taken in the order they were sent.
         """
-        sent = tab.cdp.send("Page.setInterceptFileChooserDialog", {"enabled": enabled})
-        asyncio.ensure_future(sent).add_done_callback(
-            lambda ended: ended.cancelled() or ended.exception()
-        )
+        for session in tab.intercepting:
+            sent = session.send("Page.setInterceptFileChooserDialog", {"enabled": enabled})
+            asyncio.ensure_future(sent).add_done_callback(
+                lambda ended: ended.cancelled() or ended.exception()
+            )
 
     async def _show(self) -> bool:
         """Open a hidden browser again with a window, at the pages it was on."""
@@ -991,7 +995,9 @@ class BrowserSession:
         # What the person was still loading does not arrive under the agent.
         await _bounded(tab.cdp.send("Page.stopLoading"))
         # On again, and known to be, before the agent can act.
-        await _bounded(tab.cdp.send("Page.setInterceptFileChooserDialog", {"enabled": True}))
+        for session in tab.intercepting:
+            enabled = {"enabled": True}
+            await _bounded(session.send("Page.setInterceptFileChooserDialog", enabled))
         frame = (await _bounded(tab.cdp.send("Page.getFrameTree")))["frameTree"]["frame"]
         kept = str(frame["url"]).startswith(("http:", "https:")) and tab.refs.in_scope(frame)
         if not kept:
@@ -1826,7 +1832,7 @@ class BrowserSession:
             may_hold_password=lambda: refs.may_hold_password(tab.acting),
             tell=self._tell,
         )
-        tab = Tab(name, page, cdp, refs, dialogs)
+        tab = Tab(name, page, cdp, refs, dialogs, intercepting=[cdp])
 
         async def on_paused(event: Any) -> None:
             url = event["request"]["url"]

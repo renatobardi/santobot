@@ -437,3 +437,25 @@ async def test_a_download_of_the_agents_goes_on_as_the_agents_during_a_takeover(
         assert not list(theirs.iterdir())
     finally:
         await session.close()
+
+
+async def test_every_session_that_intercepts_choosers_is_switched(
+    session: BrowserSession, web: site.Web
+) -> None:
+    """A tab may be guarded over more than one session, as its cross-site frames will be."""
+    web.pages["/"] = "<title>Home</title><input type=file>"
+    await session.goto(web.ok("/"))
+    page, tab = pages(session)[0], session._tabs["t1"]
+    other = await session._browser_context().new_cdp_session(page)
+    await other.send("Page.enable")
+    await other.send("Page.setInterceptFileChooserDialog", {"enabled": True})
+    tab.intercepting.append(other)
+    heard: list[object] = []
+    other.on("Page.fileChooserOpened", heard.append)
+    await person_takes(session)
+    await page.click("input")
+    await asyncio.sleep(0.5)
+    assert heard == []
+    await gives_back(session)
+    await page.click("input")
+    await until(lambda: heard)
