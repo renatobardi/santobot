@@ -68,6 +68,8 @@ class SessionInfo:
     resumed: bool
     available_modes: tuple[str, ...]
     current_mode: str | None
+    model: str | None = None  # the one in use, when the agent says so
+    sees_images: bool | None = None
 
 
 class FsDenied(Exception):
