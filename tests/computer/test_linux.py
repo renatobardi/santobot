@@ -1327,8 +1327,9 @@ def test_a_lone_menu_key_is_not_released_alone(tmp_path: Path, key: int) -> None
     assert release_with(tmp_path, key) == [(200, 1), (200, 0), (key, 0)]
 
 
-def test_without_a_spare_key_control_is_what_goes_in_between(tmp_path: Path) -> None:
-    assert release_with(tmp_path, 133, spare=None) == [(37, 1), (37, 0), (133, 0)]
+def test_without_a_harmless_key_nothing_is_tapped(tmp_path: Path) -> None:
+    """Control is not harmless: an application may act on it being pressed."""
+    assert release_with(tmp_path, 133, spare=None) == [(133, 0)]
 
 
 def test_shift_and_control_need_nothing_in_between(tmp_path: Path) -> None:

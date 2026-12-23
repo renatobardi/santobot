@@ -273,7 +273,8 @@ class X11Native:
         """Let go of every modifier the person holds: ours are pressed one by one.
 
         Super or Alt released with nothing in between opens the overview or a menu, so a key
-        that does nothing is tapped first, while it is still down.
+        that does nothing is tapped first, while it is still down. With no such key on the
+        keyboard the modifiers are simply released.
         """
         with self._locked() as display:
             keys = (ctypes.c_ubyte * 32)()  # one bit per keycode
@@ -285,11 +286,10 @@ class X11Native:
             held = sorted(
                 {code for code in codes.values() if code and keys[code // 8] & (1 << code % 8)}
             )
-            if any(codes[name] in held for name in _MENU_KEYSYMS):
-                mask = self.spare_keycode() or codes["Control_L"]
-                if mask:
-                    self._xtst.XTestFakeKeyEvent(display, mask, True, 0)
-                    self._xtst.XTestFakeKeyEvent(display, mask, False, 0)
+            menu = any(codes[name] in held for name in _MENU_KEYSYMS)
+            if menu and (mask := self.spare_keycode()):
+                self._xtst.XTestFakeKeyEvent(display, mask, True, 0)
+                self._xtst.XTestFakeKeyEvent(display, mask, False, 0)
             for code in held:
                 self._xtst.XTestFakeKeyEvent(display, code, False, 0)
             self._x11.XSync(display, False)
