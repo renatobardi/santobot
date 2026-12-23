@@ -793,7 +793,7 @@ class ComputerController:
                     focused is None or not source.same(focused, field.handle)
                 ):
                     raise _Refused(_NOT_FOCUSED)
-                if focused is not None and source.read(focused).secure:
+                if focused is not None and source.secure(focused):
                     raise _Refused(_SECURE)
             except ElementGone as error:  # its text may be the application's
                 raise _Refused(f"{_UNTOLD}: o elemento com foco não pode ser lido") from error

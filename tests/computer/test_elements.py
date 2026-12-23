@@ -73,6 +73,15 @@ class FakeElements:
         self.deadlines.append(deadline)
         return handle.children[:limit]
 
+    def secure(self, handle: object) -> bool:
+        assert isinstance(handle, Node)
+        if self.hang is not None:
+            self.hang.wait(5)
+        self.on_read(handle)
+        if handle.gone:
+            raise ElementGone("gone")
+        return handle.element.secure
+
     def focused(self, root: object) -> object | None:
         self.focused_calls += 1
         return self.focus_on
@@ -786,3 +795,10 @@ async def test_click_by_reference_needs_a_known_window_owner(screen: Screen) -> 
     with pytest.raises(ToolError, match="não é de uma janela"):
         await screen.call("santo_screen_click", {"ref": ref})
     assert screen.backend.events == []
+
+
+async def test_the_focus_check_reads_no_value(screen: Screen) -> None:
+    screen.ui.focus_on = screen.ui.field
+    await screen.call("santo_screen_type", {"text": "a" * 100})
+    assert screen.ui.read_nodes == []
+    assert len(screen.backend.events) == 4

@@ -301,3 +301,14 @@ def test_the_constants_match_the_framework() -> None:
     size = services.AXValueCreate(services.kAXValueCGSizeType, (5, 6))
     assert native.ax_point(point) == (3.0, 4.0)
     assert native.ax_size(size) == (5.0, 6.0)
+
+
+def test_telling_a_password_field_asks_for_nothing_else() -> None:
+    source, native = reader()
+    field = {"AXRole": "AXTextField", "AXValue": "x" * 1000}
+    assert source.secure(field) is False
+    assert source.secure({**field, "AXSubrole": "AXSecureTextField"}) is True
+    assert set(native.asked) == {"AXRole", "AXSubrole"}
+    native.errors["AXSubrole"] = FAILURE
+    with pytest.raises(ElementGone):
+        source.secure(field)

@@ -240,3 +240,12 @@ def test_com_errors_are_a_vanished_element(native: windows.WindowsNative) -> Non
     with pytest.raises(ElementGone):
         native.uia_focus(SimpleNamespace(SetFocus=fail))
     assert native.uia_control_type(SimpleNamespace(CurrentControlType=1)) == "Desconhecido"
+
+
+def test_telling_a_password_field_asks_for_nothing_else() -> None:
+    source, native = reader()
+    assert source.secure({"type": "Edit", "value": "x"}) is False
+    assert source.secure({"type": "Edit", "IsPassword": 1}) is True
+    assert native.asked == ["IsPassword", "IsPassword"]
+    with pytest.raises(ElementGone):
+        source.secure({"gone": True})

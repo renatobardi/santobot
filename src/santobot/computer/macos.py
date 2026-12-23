@@ -469,12 +469,20 @@ class MacElements:
             raise ElementGone(attribute)
         return None
 
-    def read(self, handle: object) -> Element:
+    def _kind(self, handle: object) -> tuple[str, bool]:
+        """Role, and whether it is a password field."""
         role = self._get(handle, "AXRole", strict=True)
         if not role:
             raise ElementGone("AXRole")
         # Strict: what cannot be told from a password field is not read at all.
         secure = _SECURE_FIELD in (role, self._get(handle, "AXSubrole", strict=True))
+        return str(role), secure
+
+    def secure(self, handle: object) -> bool:
+        return self._kind(handle)[1]
+
+    def read(self, handle: object) -> Element:
+        role, secure = self._kind(handle)
         names = ("AXTitle", "AXDescription", "AXPlaceholderValue")
         name = next(filter(None, (self._get(handle, key) for key in names)), "")
         value = ""
@@ -495,7 +503,7 @@ class MacElements:
             if self._get(handle, key) == when
         ]
         return Element(
-            str(role),
+            role,
             str(name),
             value,
             states=tuple(states),

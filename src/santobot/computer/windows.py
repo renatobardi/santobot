@@ -718,9 +718,12 @@ class WindowsElements:
     def root(self, target: object) -> object:
         return self._native.uia_from_window(target)
 
+    def secure(self, handle: object) -> bool:
+        return bool(self._native.uia_get(handle, "IsPassword"))
+
     def read(self, handle: object) -> Element:
         get = functools.partial(self._native.uia_get, handle)
-        secure = bool(get("IsPassword"))  # asked first: without it nothing else is read
+        secure = self.secure(handle)  # asked first: without it nothing else is read
         kind = str(self._native.uia_control_type(handle))
         value = "" if secure else str(self._native.uia_value(handle) or "")
         states = [] if get("IsEnabled") else ["desativado"]
