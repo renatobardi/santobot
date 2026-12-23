@@ -327,10 +327,7 @@ form:has(option[value="webhook"]:checked, option[value="after"]:checked, option[
 form:not(:has(option[value="webhook"]:checked)) .webhook-only,
 form:not(:has(option[value="after"]:checked)) .after-only,
 form:not(:has(option[value="channel"]:checked)) .channel-only { display: none; }
-
-/* An event never drives edits: once ticked, "read only" cannot be unticked for those triggers. */
-form:not(:has(option[value="webhook"]:checked, option[value="after"]:checked, option[value="channel"]:checked)) .event-only,
-form:has(option[value="webhook"]:checked, option[value="after"]:checked, option[value="channel"]:checked):has(input[name="read_only"]:checked) .read-only { display: none; }
+form:not(:has(option[value="webhook"]:checked, option[value="after"]:checked, option[value="channel"]:checked)) .event-only { display: none; }
 
 /* --- notices and tags --------------------------------------------------------------------- */
 
