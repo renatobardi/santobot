@@ -89,7 +89,8 @@ bloqueador de pop-ups do Chrome fica ligado. Para outro endereço, ou sem gesto,
 auditado, sem pedir aprovação (sem gesto e vindo de quadro de outro processo, nem chega a existir e
 não é registrado); pop-up sem endereço ou que envia formulário é fechado. Abas nascem atrás das
 outras; só `_tab_select` e `_tab_open` trazem uma para a frente, e não quando pode haver senha
-preenchida em outra. A janela que o próprio site abre com um gesto aparece por um instante antes de
+preenchida em outra (quadros de sites não aprovados não são examinados: uma
+senha digitada dentro de um deles não conta). A janela que o próprio site abre com um gesto aparece por um instante antes de
 ser fechada. Senha preenchida lacra só a própria aba, mas com
 ela nenhuma aba é fechada (salvo uma travada que não seja a dela).
 

@@ -1030,13 +1030,14 @@ class BrowserSession:
 
     async def _may_hold_password(self, tab: Tab) -> bool:
         """Whether a password is filled in on ``tab``, or may be: one that does not answer in
-        time may.
+        time may, and so may one too large to be looked through.
         """
-        return await self._password_in(tab, self.front_s) is not False
+        return await self._password_in(tab, self.front_s, unreadable=True) is not False
 
-    async def _password_in(self, tab: Tab, bound: float) -> bool | None:
+    async def _password_in(self, tab: Tab, bound: float, unreadable: bool = False) -> bool | None:
         """Whether a password is filled in on ``tab``; ``None`` if it does not answer within
-        ``bound``. One that cannot be looked through has one if it ever had a password field.
+        ``bound``. One that cannot be looked through has one if it ever had a password field,
+        or if ``unreadable`` says so. Frames outside the scope are not looked into.
         """
         assert self._browser is not None
         survey = tab.refs.survey(self._browser_context(), tab.page, tab.cdp)
@@ -1047,7 +1048,9 @@ class BrowserSession:
             return None
         try:
             return task.result()
-        except (self._browser.error, RefError, TimeoutError):
+        except RefError:  # too large
+            return unreadable or tab.refs.saw_password
+        except (self._browser.error, TimeoutError):
             return tab.refs.saw_password
 
     async def _listing(self) -> PageSnapshot:

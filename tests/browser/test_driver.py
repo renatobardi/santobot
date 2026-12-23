@@ -1329,3 +1329,16 @@ async def test_a_hung_tab_that_had_a_password_field_is_not_closed(session: FakeS
     session._refs._secrets.add(("loader", 1))  # it had a field, and may be filled by now
     with pytest.raises(BrowserError, match="a password is filled in"):
         await session.tab_close("t2")
+
+
+async def test_a_page_too_large_to_look_through_may_hold_a_password(session: FakeSession) -> None:
+    await session.goto(OK)
+
+    async def too_large(*args: object) -> bool:
+        raise RefError("page too large to be looked through")
+
+    session._refs.survey = too_large  # type: ignore[method-assign]
+    await session.tab_open(OK + "two")
+    await session.tab_select("t2")
+    assert session.context.pages[1].fronted == 0  # nothing is raised over it
+    await session.tab_close("t2")  # but it is no reason to keep every tab
