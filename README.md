@@ -36,11 +36,23 @@ categorias de permissão efetivas sob a política da organização.
 santobot serve --open
 ```
 
-Sobe o servidor em `127.0.0.1` numa porta aleatória e imprime um link de uso único. O painel só
+Sobe o servidor em `127.0.0.1`, na porta `28657`, e imprime um link de uso único. O painel só
 aceita a sessão criada por esse link (precisa de JavaScript; se o navegador perder o armazenamento
 local, reinicie o `serve` para obter outro link). Depois que um agente usa mouse ou teclado, o
 painel recusa por 5 s tudo que amplia poderes (aprovar, subir modo, criar regra allow); pausar,
 cancelar e rejeitar funcionam sempre.
+
+`--port <n>` (1024 a 65535) escolhe outra porta; `--port 0` sorteia uma a cada vez. Se a porta
+estiver ocupada, o `serve` falha e diz qual é — nunca troca de porta sozinho. Um segundo SantoBot
+na mesma máquina precisa de outra porta.
+
+Risco aceito da porta fixa: outro programa desta máquina sabe de antemão onde o painel está e pode
+ocupar a porta antes do `serve`. As defesas são as mesmas: o painel só aceita a sessão do link de
+uso único, o webhook exige o token da rotina e a linha de comando confere o servidor antes de
+enviar o token dela. Essas defesas não cobrem um caso: se o seu navegador abrir uma página desse
+outro programa naquele endereço, ela pode deixar registrado um *service worker* que continua lá e
+intercepta o link de uso único do SantoBot que abrir depois. Com `--port 0` o endereço não é
+previsível.
 
 No painel: agentes (chat ao vivo, fila, permissões, memória), aprovações, rotinas, canais e
 tarefas delegadas, auditoria e o doctor.
@@ -105,9 +117,10 @@ horário): o disparo fica marcado como perdido.
 
 - **Webhook local**: `POST /hooks/<id>` em `127.0.0.1`, com o cabeçalho `X-SantoBot-Hook-Token`
   (mostrado uma vez na criação; só o hash é guardado). Corpo de até 16 KiB; pedido com `Origin` é
-  recusado. A porta muda a cada `serve`. Logo após um agente usar mouse/teclado responde `409` com
-  `Retry-After`. No máximo um disparo a cada 30 s por rotina (`429`). Guarde o token fora da pasta
-  de trabalho de qualquer agente: quem o lê dispara a rotina.
+  recusado. O endereço é o mesmo a cada `serve`, a menos que a porta mude (`--port`). Logo após um
+  agente usar mouse/teclado responde `409` com `Retry-After`. No máximo um disparo a cada 30 s por
+  rotina (`429`). Guarde o token fora da pasta de trabalho de qualquer agente: quem o lê dispara a
+  rotina.
 - **Depois de outra rotina** do mesmo agente (concluiu, falhou ou ambos); no máximo 3 disparos
   seguidos. Cancelamento não dispara.
 - **Mensagem em canal** do agente, com filtro de texto opcional. Mensagem de outro agente segue a
