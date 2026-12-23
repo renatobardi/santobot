@@ -24,6 +24,10 @@
     {{ ui.summary("Falhou" if p.status == "failed" else "Concluído") }}
     <pre>{{ p.output or "(sem saída)" }}</pre>
   </details>
+{% elif kind == "tool.returned" %}
+  {% for image in p.images %}
+  <p class="note"><span>[imagem: {{ image.width }}×{{ image.height }}, {{ (image.bytes + 999) // 1000 }} kB]</span></p>
+  {% endfor %}
 {% elif kind == "approval.requested" %}
   <p class="note warn"><span>Aguardando sua aprovação: <span class="text">{{ p.title | reveal }}</span> <a href="/approvals">Ver aprovações</a></span></p>
 {% elif kind.startswith("approval.") %}

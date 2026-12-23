@@ -84,6 +84,7 @@ async def test_over_the_real_bridge_the_agent_gets_the_picture_and_no_record_kee
     kept = b"".join(file.read_bytes() for file in home.rglob("*") if file.is_file())
     kept += json.dumps(published).encode() + history.encode() + audit_page.encode()
     kept += caplog.text.encode()
+    assert "[imagem: 1280×720, 4 kB]" in history  # noqa: RUF001
     assert summary["sha256"].encode() in kept
     for leak in (MARKER, ENCODED[:40].encode(), ENCODED[80:120].encode()):
         assert leak not in kept
