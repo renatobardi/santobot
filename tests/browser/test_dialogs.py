@@ -133,7 +133,7 @@ async def test_a_page_too_large_to_look_through_may_hold_a_password(
     monkeypatch.setattr(refs, "_look_through", too_large)
     with pytest.raises(RefError):
         await refs.survey(None, None, None)
-    assert refs.may_hold_password(acting=True)
+    assert refs.may_hold_password(acting=False)
 
 
 async def test_an_answer_names_the_dialog_it_answers() -> None:

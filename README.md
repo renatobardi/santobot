@@ -111,10 +111,11 @@ respondidos sozinhos: a ação que abriu um volta com o tipo e o texto, e o agen
 `santo_browser_dialog`, citando o id dele (resposta atrasada não cai no diálogo seguinte). Enquanto está aberto, nada mais age naquela aba (as outras seguem). Sem
 resposta em 30 s é recusado; depois de 5 seguidos em um minuto, os próximos também. O de quadro de
 site não aprovado é recusado sem ser lido. "Sair da página?" é aceito quando o próprio agente manda
-navegar, recarregar, voltar ou fechar a aba. Se há senha preenchida, ou pode ter sido preenchida desde a última
-olhada na página (algo foi digitado, ou o diálogo abriu sem o agente agindo numa página com campo de
-senha), o texto não é mostrado e `confirm`/`prompt` só podem ser recusados. Formulário de login vazio
-não bloqueia.
+navegar, recarregar, voltar ou fechar a aba. Numa página com campo de
+senha, ou ainda não examinada, o texto não é mostrado e `confirm`/`prompt` só podem ser recusados.
+A exceção é o diálogo que abre durante um clique, tecla, preenchimento ou seleção do próprio agente
+numa página examinada sem senha preenchida: um formulário de login vazio não bloqueia o `confirm`
+que o clique abriu.
 
 **Downloads.** Vão para `downloads/` na pasta de trabalho do agente, com nome saneado, sem
 sobrescrever e sem permissão de execução. Site aprovado salva sem perguntar, mesmo nos modos que

@@ -176,25 +176,71 @@ async def test_an_empty_sign_in_form_does_not_hide_a_dialog(web: Web, real: Brow
     assert "true" in (await _answer(real, True)).text
 
 
-@pytest.mark.parametrize("who", ["a tool typing", "nobody acting"])
-async def test_a_dialog_is_withheld_once_a_password_may_have_been_filled(
-    web: Web, real: BrowserSession, who: str
+# The person fills the field, and the page says what is in it, while the agent is only waiting.
+_ECHOES = "setTimeout(()=>{pw.value='TYPED-TEXT';alert(pw.value)},1500)"
+
+
+def _told(session: BrowserSession, page: PageSnapshot | None = None) -> str:
+    assert session._selected is not None
+    return (_news(page) if page else "") + session._selected.dialogs.describe()
+
+
+@pytest.mark.parametrize("meanwhile", ["nothing", "waiting"])
+async def test_a_password_filled_by_the_person_is_not_told_by_a_dialog(
+    web: Web, real: BrowserSession, meanwhile: str
 ) -> None:
-    web.pages["/"] = _SIGN_IN + (
-        "" if who == "a tool typing" else "<script>setTimeout(()=>b.click(),1500)</script>"
-    )
-    opened = await real.goto(web.ok())
-    if who == "a tool typing":
-        asked = await asyncio.wait_for(real.type("#user", "x"), 15)
-    else:  # the person may be at the window by then
+    web.pages["/"] = _SIGN_IN + f"<script>{_ECHOES}</script>"
+    await real.goto(web.ok())
+    if meanwhile == "waiting":
+        asked = await real.wait(text="never there", timeout_s=8)
+    else:
         await asyncio.sleep(2)
-        asked = opened
-    said = _news(asked) + real._selected.dialogs.describe()  # type: ignore[union-attr]
-    assert "withheld" in said and "-TEXT" not in said
+        asked = None
+    said = _told(real, asked)
+    assert "withheld" in said and "TYPED-TEXT" not in said
+
+
+async def test_a_document_not_looked_at_yet_gives_no_text(web: Web, real: BrowserSession) -> None:
+    web.pages["/"] = "<title>A</title><script>setTimeout(()=>location.href='/in',1000)</script>"
+    web.pages["/in"] = f"<input type=password id=pw><script>{_ECHOES}</script>"
+    await real.goto(web.ok())  # looked at here: no password field
+    await asyncio.sleep(4)
+    said = _told(real)
+    assert "withheld" in said and "TYPED-TEXT" not in said
+
+
+async def test_a_click_that_leads_to_a_page_that_alerts_gives_no_text(
+    web: Web, real: BrowserSession
+) -> None:
+    web.pages["/"] = "<a id=go href=/in>go</a>"
+    web.pages["/in"] = "<script>confirm('ON-LOAD-TEXT')</script>"
+    await real.goto(web.ok())
+    asked = await asyncio.wait_for(real.click("#go"), 15)
+    said = _told(real, asked)
+    assert "withheld" in said and "ON-LOAD-TEXT" not in said
     with pytest.raises(BrowserError, match="only be dismissed") as refused:
         await _answer(real, True)
     assert "-TEXT" not in str(refused.value)
-    assert "false" in (await _answer(real, False)).text
+    await _answer(real, False)
+
+
+@pytest.mark.parametrize("act", ["type", "key", "reference"])
+async def test_the_agents_own_action_on_a_sign_in_page_is_told_its_dialog(
+    web: Web, real: BrowserSession, act: str
+) -> None:
+    web.pages["/"] = _SIGN_IN + "<script>b.focus()</script>"
+    await real.goto(web.ok())
+    if act == "type":
+        asked = await asyncio.wait_for(real.type("#user", "x"), 15)
+    else:
+        tree = (await real.accessibility_tree()).text
+        ref = re.search(r'button "c" \[(e\d+)\]', tree)
+        assert ref
+        if act == "reference":
+            asked = await asyncio.wait_for(real.click_ref(ref[1]), 15)
+        else:
+            asked = await asyncio.wait_for(real.press_key("Enter"), 15)
+    assert "-TEXT" in _told(real, asked)
 
 
 async def test_a_filled_password_still_hides_a_dialog(web: Web, real: BrowserSession) -> None:

@@ -326,7 +326,9 @@ class Tab:
     dialogs: Dialogs
     blocked: str | None = None  # the address this page was stopped from going to
     chooser: tuple[str, int] | None = None  # frame and node of the input it asked files for
-    acting: bool = False  # a tool is at work on it, so the person is not taken to be
+    acting: bool = False  # a tool is at work on it
+    # A click, key, fill or selection of the agent's is under way, begun right after a look.
+    pressing: bool = False
     # The addresses of the popups it opened with a gesture, whose windows are not here yet.
     clicked: deque[str] = dataclass_field(default_factory=lambda: deque(maxlen=_RECENT))
 
@@ -549,16 +551,20 @@ class BrowserSession:
         return await self._locked(read=read, looking=selector is None)
 
     async def click_ref(self, ref: str) -> PageSnapshot:
-        return await self._locked(lambda page: _bounded(self._refs.click(ref)))
+        return await self._locked(lambda page: _bounded(self._refs.click(ref)), pressing=True)
 
     async def type_ref(self, ref: str, text: str) -> PageSnapshot:
-        return await self._locked(lambda page: _bounded(self._refs.type(ref, text)), read=_written)
+        return await self._locked(
+            lambda page: _bounded(self._refs.type(ref, text)), read=_written, pressing=True
+        )
 
     async def click(self, selector: str) -> PageSnapshot:
-        return await self._locked(lambda page: self._click(page, selector))
+        return await self._locked(lambda page: self._click(page, selector), pressing=True)
 
     async def type(self, selector: str, text: str) -> PageSnapshot:
-        return await self._locked(lambda page: self._fill(page, selector, text), read=_written)
+        return await self._locked(
+            lambda page: self._fill(page, selector, text), read=_written, pressing=True
+        )
 
     async def upload_target(
         self, *, ref: str = "", selector: str = ""
@@ -681,7 +687,7 @@ class BrowserSession:
 
             await _bounded(self._refs.press_key(context, page, self._cdp, key, send, _LEAVING))
 
-        return await self._locked(act)
+        return await self._locked(act, pressing=True)
 
     async def select(
         self,
@@ -708,7 +714,7 @@ class BrowserSession:
                 option = {"label": label} if value is None else {"value": value}
                 await (await self._target(page, selector)).select_option(**option)
 
-        return await self._locked(act)
+        return await self._locked(act, pressing=True)
 
     async def fill(self, fields: Sequence[Mapping[str, str]]) -> PageSnapshot:
         """Type into several fields in order; the text returned says which were written.
@@ -745,7 +751,7 @@ class BrowserSession:
                 raise BrowserError(f"{failure}\n{earlier}")
             return "\n".join(lines)
 
-        return await self._locked(act, read=report)
+        return await self._locked(act, read=report, pressing=True)
 
     async def screenshot(self, *, ref: str = "", selector: str = "") -> PageSnapshot:
         """PNG of the visible area, or of the visible part of one element, in CSS pixels.
@@ -809,6 +815,7 @@ class BrowserSession:
         read: Callable[[Any], Awaitable[str]] | None = None,
         leaving: bool = False,
         looking: bool = False,
+        pressing: bool = False,
     ) -> PageSnapshot:
         """``_run`` on the selected tab, as ``_exclusive``.
 
@@ -818,7 +825,14 @@ class BrowserSession:
 
         async def action() -> PageSnapshot:
             await self._ensure_page()
-            return await self._run(act, selector, read=read, leaving=leaving, looking=looking)
+            return await self._run(
+                act,
+                selector,
+                read=read,
+                leaving=leaving,
+                looking=looking,
+                pressing=pressing,
+            )
 
         return await self._exclusive(action)
 
@@ -923,6 +937,7 @@ class BrowserSession:
         read: Callable[[Any], Awaitable[str]] | None = None,
         leaving: bool = False,
         looking: bool = False,
+        pressing: bool = False,
     ) -> PageSnapshot:
         """``_act`` on the selected tab, but only until it opens a dialog that is held."""
         tab = self._selected
@@ -931,13 +946,20 @@ class BrowserSession:
             raise BrowserError(f"{_HELD}: {tab.dialogs.describe()}")
         tab.acting = True
         work = asyncio.ensure_future(
-            self._act(act, selector, read=read, leaving=leaving, looking=looking)
+            self._act(
+                act,
+                selector,
+                read=read,
+                leaving=leaving,
+                looking=looking,
+                pressing=pressing,
+            )
         )
         held = asyncio.ensure_future(tab.dialogs.held.wait())
         try:
             await asyncio.wait({work, held}, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            tab.acting = False
+            tab.acting = tab.pressing = False
             held.cancel()
             if not work.done():  # it waits on a page that waits for the answer
                 _give_up(work)
@@ -955,6 +977,7 @@ class BrowserSession:
         read: Callable[[Any], Awaitable[str]] | None,
         leaving: bool,
         looking: bool,
+        pressing: bool,
     ) -> PageSnapshot:
         """Act on the page, then read it, turning any scope violation into an exception."""
         assert self._browser is not None
@@ -970,6 +993,8 @@ class BrowserSession:
                     raise BrowserError(WAITS)
             loading = False
             if act is not None:
+                assert self._selected is not None
+                self._selected.pressing = pressing  # right after the look above
                 await act(page)
                 loading = not await self._loaded(page)
                 await page.wait_for_timeout(self.settle_ms)  # a script may navigate again
@@ -1568,7 +1593,7 @@ class BrowserSession:
             numbers=self._dialog_numbers,
             answer_s=self.dialog_s,
             in_scope=self._frame_allowed,
-            may_hold_password=lambda: refs.may_hold_password(tab.acting),
+            may_hold_password=lambda: refs.may_hold_password(tab.pressing),
             tell=self._tell,
         )
         tab = Tab(name, page, cdp, refs, dialogs)
@@ -1587,7 +1612,9 @@ class BrowserSession:
                 await cdp.send(method, answer)
 
         def on_navigated(frame: Any) -> None:
-            if frame is page.main_frame:
+            if frame is not page.main_frame:  # those of other processes are heard of only here
+                tab.refs.new_document()
+            else:
                 tab.refs.clear()  # also same-document navigations (history, hash)
                 tab.chooser = None
 
@@ -1605,6 +1632,8 @@ class BrowserSession:
                 self._popup_blocked(event["url"], why)
 
         cdp.on("Page.windowOpen", on_window)
+        # New documents only, unlike Playwright's word, and in order with the dialogs'.
+        cdp.on("Page.frameNavigated", lambda event: tab.refs.new_document())
         cdp.on("Page.fileChooserOpened", on_chooser)
         cdp.on("Page.javascriptDialogOpening", dialogs.opened)
         cdp.on("Page.javascriptDialogClosed", dialogs.closed)
