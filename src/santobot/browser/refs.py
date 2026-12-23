@@ -134,6 +134,10 @@ _FILLED_NOW = (
     ".some(field => field.value !== '')"
 )
 _HOLDS_SOMETHING = "function () { return this.value !== ''; }"  # all that is asked of one
+# For the frames of a page to keep still long enough to be looked through: one changes process
+# while it loads, and what was listed is then gone.
+_RESURVEY_S = 5.0
+_RESURVEY_PAUSE_S = 0.1
 _YIELD_EVERY = 200  # nodes: a long loop lets the event loop turn, so that the deadline can fire
 # A field with one of these, or of type password, holds what only the person may type and see.
 _AUTOCOMPLETE = frozenset(("current-password", "new-password"))
@@ -385,6 +389,8 @@ class FileInput:
 
 class References:
     """The latest snapshot's elements; numbers are never reused within a session."""
+
+    resurvey_s = _RESURVEY_S
 
     def __init__(
         self, allowed: Callable[[str], bool], numbers: Iterator[int] | None = None
@@ -666,13 +672,28 @@ class References:
         Returns whether one of them is filled in, which is all that is asked of its value.
         """
         async with self._dom:
-            try:
-                return await self._look_through(context, page, cdp)
-            except RefError:  # too large to be looked through: it may hold one
-                self.has_password_field, self._looked_at = True, -1
-                raise
+            loop = asyncio.get_running_loop()
+            end = loop.time() + self.resurvey_s
+            while True:
+                try:
+                    filled = await self._look_through(context, page, cdp)
+                    if filled is not None:
+                        return filled
+                except RefError:  # too large to be looked through: it may hold one
+                    self.has_password_field, self._looked_at = True, -1
+                    raise
+                except TimeoutError:
+                    raise
+                except Exception:  # a frame went away, or to another process, meanwhile
+                    if page.is_closed():
+                        raise
+                if loop.time() >= end:  # never clean: what a password field holds is not known
+                    self.has_password_field, self._looked_at = True, -1
+                    return True
+                await asyncio.sleep(_RESURVEY_PAUSE_S)
 
-    async def _look_through(self, context: Any, page: Any, cdp: Any) -> bool:
+    async def _look_through(self, context: Any, page: Any, cdp: Any) -> bool | None:
+        """``survey`` once; ``None`` if the frames in scope changed while it was made."""
         sessions: list[Any] = []
         try:
             frames = await self._every_frame(context, page, cdp, sessions)
@@ -712,10 +733,25 @@ class References:
                     if self._note(loader, node):
                         found = True
                         filled = filled or await self._is_filled(session, frame, loader, node)
+            if not filled:  # a frame that moved meanwhile may have been passed over
+                after = await self._every_frame(context, page, cdp, sessions)
+                if self._documents_in_scope(after) != self._documents_in_scope(frames):
+                    return None
             self.has_password_field, self._looked_at = found, came
             return filled
         finally:
             await _detach(sessions)
+
+    def _documents_in_scope(
+        self, frames: dict[str, tuple[Any, dict[str, Any]]]
+    ) -> set[tuple[str, str]]:
+        """Frame and document of each one that is looked into."""
+        main = next(iter(frames))
+        return {
+            (frame, info["loaderId"])
+            for frame, (_, info) in frames.items()
+            if frame == main or self.in_scope(info)
+        }
 
     async def _require_small(
         self, frames: dict[str, tuple[Any, dict[str, Any]]], main: str
