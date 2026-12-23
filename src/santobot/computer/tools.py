@@ -76,7 +76,9 @@ _VERSION = re.compile(r"(?:[0-9.-]|-preview|-beta|-insiders)+(?=(\.exe)?$)")
 _LOOKUP_THREADS = 4
 _LOOKUP_TIMEOUT_S = 3.0
 _TREE_THREADS = 4
+_FOCUS_TRIES, _FOCUS_WAIT_S = 5, 0.05  # focusing may take a moment to show
 _STALE = "referência velha ou desconhecida: leia de novo com santo_screen_elements"
+_NOT_FOCUSED = "o foco não está no elemento pedido"
 _NO_ELEMENTS = "a leitura de elementos da tela não é suportada neste sistema"
 _PREVIEW = 200
 _KEEP_SHOTS = 20
@@ -377,7 +379,13 @@ class ComputerController:
             raise ToolError(str(error)) from error
 
     async def click(self, agent_id: str, arguments: JsonDict) -> str:
+        has_point = "x" in arguments or "y" in arguments
+        whole = "x" in arguments and "y" in arguments
+        if ("ref" in arguments) == has_point or has_point != whole:
+            raise ToolError("informe ref ou x e y (um dos dois)")
         backend = await self._load()
+        if "ref" in arguments:
+            return await self._click_element(agent_id, backend, arguments)
         x, y = await self._point(agent_id, backend, arguments["x"], arguments["y"])
         button = arguments.get("button", "left")
         double = arguments.get("double", False)
@@ -391,6 +399,38 @@ class ComputerController:
             record=(agent_id, {"tool": "santo_screen_click", "app": app.target, **detail}),
         )
         return f"Clicked at screen position ({x}, {y})."
+
+    async def _click_element(
+        self, agent_id: str, backend: InputBackend, arguments: JsonDict
+    ) -> str:
+        source = self._source(backend)
+        ref = arguments["ref"]
+        button = arguments.get("button", "left")
+        double = arguments.get("double", False)
+        seen = self._seen(agent_id, ref, await self._frontmost(backend))
+        detail = {"ref": ref, "button": button, "double": double}
+        shown = {"elemento": f"{elements.quoted(seen.role)} {elements.quoted(seen.name)}"}
+        app = await self._authorize(agent_id, backend, "santo_screen_click", {**detail, **shown})
+        async with self._input_lock:
+            await self._require_front(backend, app)
+            # Looked up and read again here: approval and the lock both take time.
+            seen = self._seen(agent_id, ref, app)
+            element = await self._in_tree_thread(functools.partial(_current, source, seen))
+            if element.bounds is None or min(element.bounds[2:]) <= 0:
+                raise ToolError("o elemento não tem posição na tela: leia de novo")
+            left, top, width, height = element.bounds
+            x, y = left + width // 2, top + height // 2
+            try:
+                screen = await self._ask_backend(backend, backend.screen_size)
+                if not (0 <= x < screen[0] and 0 <= y < screen[1]):
+                    raise ToolError("o elemento está fora da tela: role até ele e leia de novo")
+                await self._require_owner(backend, app, (x, y), strict=False)
+                record = {"tool": "santo_screen_click", "app": app.target, **detail}
+                self._record(agent_id, {**record, "x": x, "y": y})
+                await self._post(lambda: backend.click(x, y, button=button, double=double))
+            except (ComputerUnavailable, ValueError) as error:
+                raise ToolError(str(error)) from error
+        return f"Clicked {ref}."
 
     async def move(self, agent_id: str, arguments: JsonDict) -> str:
         backend = await self._load()
@@ -579,6 +619,7 @@ class ComputerController:
     ) -> None:
         """Change which application is in front: never while input is being sent."""
         async with self._input_lock:
+            self._trees.clear()  # whoever read the application that was in front
             self._record(agent_id, {"tool": tool, "app": target})
             try:
                 await self._post(post)
@@ -620,14 +661,26 @@ class ComputerController:
             validate_text(text)
         except ValueError as error:
             raise ToolError(str(error)) from error
-        detail = {"text": text[:_PREVIEW], "text_length": len(text)}
+        detail: JsonDict = {"text": text[:_PREVIEW], "text_length": len(text)}
+        ref = arguments.get("ref")
+        if ref is not None:
+            self._source(backend)
+            self._seen(agent_id, ref, await self._frontmost(backend))
+            detail["ref"] = ref
         app = await self._authorize(agent_id, backend, "santo_screen_type", detail)
         record = {"tool": "santo_screen_type", "app": app.target, "text_length": len(text)}
-        await self._type(backend, app, text, (agent_id, record))
+        if ref is not None:
+            record["ref"] = ref
+        await self._type(backend, app, text, (agent_id, record), ref)
         return f"Typed {len(text)} characters."
 
     async def _type(
-        self, backend: InputBackend, app: AppInfo, text: str, record: tuple[str, JsonDict]
+        self,
+        backend: InputBackend,
+        app: AppInfo,
+        text: str,
+        record: tuple[str, JsonDict],
+        ref: str | None,
     ) -> None:
         """Typing takes seconds and the focus may move meanwhile: look again before each piece."""
         pieces = list(_pieces(text))
@@ -640,10 +693,13 @@ class ComputerController:
                 await self._ask_backend(backend, whole)
             except (ComputerUnavailable, ValueError) as error:
                 raise ToolError(str(error)) from error
+            field = None if ref is None else await self._focus_element(backend, record[0], ref, app)
             self._record(*record)
             try:
                 for piece in pieces:
                     await self._require_front(backend, app)
+                    if field is not None:
+                        await self._require_focus(backend, field)
                     sending = len(piece)
                     await self._post(functools.partial(backend.type_text, piece))
                     typed, sending = typed + sending, 0
@@ -654,6 +710,41 @@ class ComputerController:
                 if sending:
                     partial = f"; até {sending} caracteres deste trecho podem ter sido enviados"
                 raise _Refused(f"{stopped}{error}{partial}", f"{stopped}{why}{partial}") from error
+
+    async def _focus_element(
+        self, backend: InputBackend, agent_id: str, ref: str, app: AppInfo
+    ) -> _Seen:
+        """Put the keyboard focus on the element of ``ref``, and make sure it is there."""
+        source = self._source(backend)
+        seen = self._seen(agent_id, ref, app)
+
+        def focus() -> None:
+            _current(source, seen)
+            source.focus(seen.handle)
+
+        self._last_input = time.monotonic()  # it moves the focus: input too
+        await self._in_tree_thread(focus)
+        for attempt in range(_FOCUS_TRIES):
+            try:
+                await self._require_focus(backend, seen)
+                break
+            except _Refused:
+                if attempt == _FOCUS_TRIES - 1:
+                    raise
+                await asyncio.sleep(_FOCUS_WAIT_S)
+        return seen
+
+    async def _require_focus(self, backend: InputBackend, seen: _Seen) -> None:
+        """Refuse unless the keyboard focus is on ``seen``."""
+        source = self._source(backend)
+        target = await self._ask_backend(backend, source.target)
+
+        def check() -> None:
+            focused = source.focused(source.root(target))
+            if focused is None or not source.same(focused, seen.handle):
+                raise _Refused(_NOT_FOCUSED)
+
+        await self._in_tree_thread(check)
 
     async def press_key(self, agent_id: str, arguments: JsonDict) -> str:
         backend = await self._load()
@@ -912,23 +1003,30 @@ def register_computer_tools(registry: ToolRegistry, controller: ComputerControll
         ),
         (
             "santo_screen_click",
-            "Click at x, y, in pixels of your last santo_screen_capture image.",
+            "Click at x, y, in pixels of your last santo_screen_capture image, or on the element "
+            "ref of your last santo_screen_elements. Give one of the two forms.",
             _schema(
                 {
                     "x": coordinate,
                     "y": coordinate,
+                    "ref": reference,
                     "button": {"type": "string", "enum": list(BUTTONS)},
                     "double": {"type": "boolean"},
-                },
-                "x",
-                "y",
+                }
             ),
             controller.click,
         ),
         (
             "santo_screen_type",
-            "Type text into the focused field.",
-            _schema({"text": {"type": "string", "minLength": 1, "maxLength": _MAX_TEXT}}, "text"),
+            "Type text into the focused field, or into the element ref of your last "
+            "santo_screen_elements, which is focused first.",
+            _schema(
+                {
+                    "text": {"type": "string", "minLength": 1, "maxLength": _MAX_TEXT},
+                    "ref": reference,
+                },
+                "text",
+            ),
             controller.type_text,
         ),
         (

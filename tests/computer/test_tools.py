@@ -87,6 +87,7 @@ class FakeBackend:
             WindowInfo(NOTES, "Diary"),
         ]
         self.system: set[tuple[str, tuple[str, ...]]] = set()
+        self.on_type: Callable[[], None] = lambda: None
 
     def window_owner_at(self, x: int, y: int) -> str | None:
         self.hit_tests.append((x, y))
@@ -114,6 +115,7 @@ class FakeBackend:
 
     def type_text(self, text: str) -> None:
         self._post("type", text)
+        self.on_type()
 
     def check_text(self, text: str) -> None:
         self.checked.append(text)
