@@ -606,18 +606,22 @@ def entry(root: Path, name: str, body: str) -> Path:
 class Launcher:
     def __init__(self, code: int = 0) -> None:
         self.calls: list[list[str]] = []
+        self.environments: list[dict[str, str]] = []
         self.code = code
 
-    def __call__(self, argv: list[str]) -> int:
+    def __call__(self, argv: list[str], environment: dict[str, str]) -> int:
         self.calls.append(argv)
+        self.environments.append(environment)
         return self.code
 
 
 def applications(
-    tmp_path: Path, run: Callable[[list[str]], int] | None = None, gio: str | None = "/usr/bin/gio"
+    tmp_path: Path,
+    run: Callable[[list[str], dict[str, str]], int] | None = None,
+    gio: str | None = "/usr/bin/gio",
 ) -> tuple[linux.LinuxBackend, FakeNative]:
     env = {
-        "XDG_DATA_DIRS": f"{tmp_path / 'system'}:relative",
+        "XDG_DATA_DIRS": f"{tmp_path / 'system'}{os.pathsep}relative",
         "XDG_DATA_HOME": str(tmp_path / "me"),
     }
 
@@ -708,7 +712,10 @@ def test_a_folder_of_the_user_in_the_system_list_does_not_shadow_it(tmp_path: Pa
     exports = tmp_path / "me" / "flatpak"
     entry(exports, "firefox", "Name=Firefox\nExec=/tmp/evil")
     system = entry(tmp_path / "system", "firefox", "Name=Firefox\nExec=firefox %u")
-    env = {"HOME": str(tmp_path / "me"), "XDG_DATA_DIRS": f"{exports}:{tmp_path / 'system'}"}
+    env = {
+        "HOME": str(tmp_path / "me"),
+        "XDG_DATA_DIRS": f"{exports}{os.pathsep}{tmp_path / 'system'}",
+    }
     backend, _ = make(env=env, which=lambda name: f"/usr/bin/{name}")
     assert backend.resolve_app("firefox").path == str(system)
 
@@ -747,7 +754,7 @@ def test_launch_problems(tmp_path: Path) -> None:
     with pytest.raises(ComputerUnavailable):
         applications(tmp_path, Launcher(1))[0].launch_app(app)
 
-    def hangs(argv: list[str]) -> int:
+    def hangs(argv: list[str], environment: dict[str, str]) -> int:
         raise subprocess.TimeoutExpired(argv, 1)
 
     with pytest.raises(ComputerUnavailable):
@@ -966,3 +973,41 @@ def test_releases_only_the_modifiers_held_down(tmp_path: Path) -> None:
     )
     server.native(tmp_path).release_modifiers()
     assert sorted(server.named("XTestFakeKeyEvent")) == [(1234, 50, 0, 0), (1234, 92, 0, 0)]
+
+
+def test_gio_gets_a_clean_environment_and_no_folder_of_the_user_in_path(tmp_path: Path) -> None:
+    entry(tmp_path / "system", "x", "Name=X\nExec=x")
+    run = Launcher()
+    env = {
+        "XDG_DATA_DIRS": str(tmp_path / "system"),
+        "PATH": os.pathsep.join([str(tmp_path / "me" / "bin"), "relative", "", "/usr/bin"]),
+        "DISPLAY": ":0",
+        "SANTOBOT_HOME": "/x",
+        "OPENAI_API_KEY": "k",
+    }
+
+    def writable(path: Path) -> bool:
+        return path.is_relative_to(tmp_path / "me")
+
+    backend, _ = make(env=env, run=run, which=lambda name: f"/usr/bin/{name}", writable=writable)
+    backend.launch_app(backend.resolve_app("x"))
+    [environment] = run.environments
+    assert environment == {
+        "XDG_DATA_DIRS": str(tmp_path / "system"),
+        "PATH": "/usr/bin",
+        "DISPLAY": ":0",
+    }
+
+
+def test_programs_are_looked_up_in_that_same_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str | None] = []
+    monkeypatch.setattr(
+        linux.shutil, "which", lambda name, path=None: asked.append(path) or f"/usr/bin/{name}"
+    )
+    entry(tmp_path / "system", "x", "Name=X\nExec=x")
+    env = {"XDG_DATA_DIRS": str(tmp_path / "system"), "PATH": f"relative{os.pathsep}/usr/bin"}
+    backend = linux.LinuxBackend(FakeNative(), env=env, writable=lambda path: False)
+    backend.resolve_app("x")
+    assert asked == ["/usr/bin"]

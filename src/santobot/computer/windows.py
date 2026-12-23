@@ -6,6 +6,7 @@ import ctypes
 import ntpath
 import os
 import re
+import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from typing import Any, cast
@@ -17,6 +18,7 @@ from santobot.computer.backend import (
     ComputerUnavailable,
     Resolved,
     WindowInfo,
+    launch_environment,
     matches_shortcut,
     perform_drag,
     validate_button,
@@ -27,6 +29,14 @@ from santobot.computer.backend import (
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _GA_ROOT = 2
 _SW_RESTORE = 9
+LAUNCH_ENVIRONMENT = (
+    "SystemRoot", "SystemDrive", "windir", "ComSpec", "PATH", "PATHEXT", "TEMP", "TMP",
+    "USERPROFILE", "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH", "APPDATA",
+    "LOCALAPPDATA", "ProgramData", "ALLUSERSPROFILE", "PUBLIC", "ProgramFiles",
+    "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "CommonProgramFiles(x86)",
+    "CommonProgramW6432", "COMPUTERNAME", "SESSIONNAME", "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE", "OS",
+)  # fmt: skip
 # Shift, Ctrl, Alt and Windows, left and right.
 _MODIFIER_KEYS = (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C)
 _MENU_KEYS = (0xA4, 0xA5, 0x5B, 0x5C)  # released alone, they open a menu
@@ -187,6 +197,19 @@ def modifier_releases(held: Callable[[int], bool]) -> list[tuple[int, bool]]:
     return events
 
 
+def spawn(path: str, environment: dict[str, str], *, popen: Any = None) -> None:
+    """Start the program itself: no shell, no arguments and no environment but this one.
+
+    ``ShellExecute`` would hand it every variable of this process.
+    """
+    (popen or subprocess.Popen)(
+        [path],
+        env=environment,
+        cwd=ntpath.dirname(path),
+        creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+    )
+
+
 class WindowsNative:
     """The real system calls, one method each."""
 
@@ -286,10 +309,10 @@ class WindowsNative:
         directories = [ntpath.join(root, "System32"), root]
         return resolve_executable(name, registered, directories, os.path.isfile)
 
-    def start(self, path: str) -> None:
+    def start(self, path: str, environment: dict[str, str]) -> None:
         if sys.platform != "win32":
             return
-        os.startfile(path, cwd=ntpath.dirname(path))  # noqa: S606 - ShellExecute, no arguments
+        spawn(path, environment)
 
     def windows(self) -> list[tuple[int, str, str]]:
         """Visible titled windows, front to back: (handle, exe name, title)."""
@@ -398,7 +421,8 @@ class WindowsBackend:
 
     def launch_app(self, resolved: Resolved) -> None:
         try:
-            self._native.start(resolved.path)
+            environment = launch_environment(os.environ, LAUNCH_ENVIRONMENT)
+            self._native.start(resolved.path, environment)
         except OSError as error:
             raise ComputerUnavailable(f"O Windows não abriu {resolved.app.name}.") from error
 

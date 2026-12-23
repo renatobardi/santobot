@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable
+from typing import Any
 
 import pytest
 
 from santobot.computer import backend, linux, macos, windows
 from santobot.computer.backend import (
     ComputerUnavailable,
+    launch_environment,
     load_backend,
     perform_drag,
     validate_button,
@@ -188,3 +190,34 @@ def test_drag_takes_the_time_asked(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(backend.time, "sleep", slept.append)
     Pointer().drag(0.5)
     assert slept == [0.25, 0.25]
+
+
+# --- what a launched application inherits ---------------------------------------------------------
+
+SECRETS = {
+    "SANTOBOT_HOME": "/x",
+    "SANTOBOT_BRIDGE_TOKEN": "t",
+    "OPENAI_API_KEY": "k",
+    "GITHUB_TOKEN": "g",
+    "AWS_SECRET_ACCESS_KEY": "s",
+    "SSH_AUTH_SOCK": "/s",
+    "PYTHONPATH": "/p",
+    "LD_PRELOAD": "/l",
+}
+
+
+@pytest.mark.parametrize("module", [macos, windows, linux])
+def test_only_listed_variables_reach_a_launched_app(module: Any) -> None:
+    env = {**SECRETS, "PATH": "/usr/bin", "HOME": "/home/a", "USERPROFILE": "C:/a"}
+    passed = launch_environment(env, module.LAUNCH_ENVIRONMENT)
+    assert passed and not set(passed) & set(SECRETS)
+    assert not any(name.startswith("SANTOBOT") for name in module.LAUNCH_ENVIRONMENT)
+
+
+def test_locale_variables_pass_and_names_ignore_case() -> None:
+    env = {"LC_ALL": "pt_BR", "Path": "x", "lc_like": "y", "Lang": "z"}
+    assert launch_environment(env, ("PATH", "LC_*")) == {
+        "LC_ALL": "pt_BR",
+        "Path": "x",
+        "lc_like": "y",
+    }

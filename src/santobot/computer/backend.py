@@ -6,7 +6,7 @@ import re
 import sys
 import time
 import unicodedata
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -215,6 +215,20 @@ def perform_drag(
             release(safe)
         raise
     release(reached[-1])
+
+
+def launch_environment(env: Mapping[str, str], names: Collection[str]) -> dict[str, str]:
+    """The variables a launched application gets: those in ``names``, where ``X_*`` is a prefix.
+
+    An allow list, so that no key or token of this process reaches it.
+    """
+    exact = {name.casefold() for name in names if not name.endswith("*")}
+    prefixes = tuple(name[:-1].casefold() for name in names if name.endswith("*"))
+    return {
+        key: value
+        for key, value in env.items()
+        if key.casefold() in exact or key.casefold().startswith(prefixes)
+    }
 
 
 def validate_direction(direction: str) -> None:

@@ -31,6 +31,7 @@ from santobot.computer.backend import (
     ComputerUnavailable,
     Resolved,
     WindowInfo,
+    launch_environment,
     matches_shortcut,
     perform_drag,
     validate_button,
@@ -95,6 +96,12 @@ _FROM_PAGER = 2  # window managers honour activation requests that say so
 _XKB_CORE_KEYBOARD = 0x100
 _LOCK_MASK = 2
 _MAX_DESCENDANTS = 64
+LAUNCH_ENVIRONMENT = (
+    "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "TZ", "LANG", "LANGUAGE", "LC_*",
+    "DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "DESKTOP_SESSION", "XDG_RUNTIME_DIR",
+    "XDG_SESSION_TYPE", "XDG_SESSION_ID", "XDG_SESSION_DESKTOP", "XDG_CURRENT_DESKTOP",
+    "XDG_DATA_DIRS", "XDG_DATA_HOME", "XDG_CONFIG_DIRS", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+)  # fmt: skip
 _HELD_KEYSYMS = (
     "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Meta_L", "Meta_R",
     "Super_L", "Super_R", "Hyper_L", "Hyper_R", "ISO_Level3_Shift", "Mode_switch",
@@ -496,10 +503,10 @@ def _keysym(char: str) -> int:
     return code if 0x20 <= code <= 0x7E or 0xA0 <= code <= 0xFF else 0x01000000 | code
 
 
-def _run(argv: list[str]) -> int:
+def _run(argv: list[str], environment: dict[str, str]) -> int:
     quiet = subprocess.DEVNULL
     return subprocess.run(  # noqa: S603 - fixed program and an installed desktop entry
-        argv, stdin=quiet, stdout=quiet, stderr=quiet, timeout=15, check=False
+        argv, env=environment, stdin=quiet, stdout=quiet, stderr=quiet, timeout=15, check=False
     ).returncode
 
 
@@ -568,16 +575,24 @@ class LinuxBackend:
         native: Any = None,
         *,
         env: Mapping[str, str] = os.environ,
-        run: Callable[[list[str]], int] = _run,
-        which: Callable[[str], str | None] = shutil.which,
+        run: Callable[[list[str], dict[str, str]], int] = _run,
+        which: Callable[[str], str | None] | None = None,
         writable: Callable[[Path], bool] | None = None,
     ) -> None:
         self._native: Any = native if native is not None else X11Native()
         self._env = env
         self._run = run
-        self._which = which
         home = env.get("HOME") or os.path.expanduser("~")
         self._writable = writable or functools.partial(user_writable, home=home)
+        # What the user can write stays out: a file there would answer for a system program.
+        folders = [
+            folder
+            for folder in env.get("PATH", "").split(os.pathsep)
+            if (folder.startswith("/") or os.path.isabs(folder))
+            and not self._writable(Path(folder))
+        ]
+        self._path = os.pathsep.join(folders) or "/usr/bin:/bin"
+        self._which = which or (lambda name: shutil.which(name, path=self._path))
         self._known: dict[str, _Entry] | None = None  # for the names of what is running
 
     def _name_of(self, window: int) -> str | None:
@@ -750,7 +765,7 @@ class LinuxBackend:
         """Installed applications by desktop entry id. The system's come first, so that a file
         written in the user's folders cannot take the place of one."""
         home = self._env.get("HOME") or os.path.expanduser("~")
-        roots = (self._env.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+        roots = (self._env.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(os.pathsep)
         roots.append(self._env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"))
         # Stable: the session's list may itself start with folders of the user (Flatpak).
         roots.sort(key=lambda root: Path(root).is_relative_to(home))
@@ -804,7 +819,9 @@ class LinuxBackend:
         if gio is None:
             raise ComputerUnavailable("Programa `gio` não encontrado (pacote libglib2.0-bin).")
         try:
-            code = self._run([gio, "launch", str(path)])
+            environment = launch_environment(self._env, LAUNCH_ENVIRONMENT)
+            environment["PATH"] = self._path
+            code = self._run([gio, "launch", str(path)], environment)
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             raise ComputerUnavailable(f"Não foi possível abrir {name}.") from error
         if code != 0:

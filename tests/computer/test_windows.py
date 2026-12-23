@@ -14,6 +14,7 @@ from santobot.computer.backend import AppInfo, ComputerUnavailable, WindowInfo
 class FakeNative:
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []
+        self.environments: list[dict[str, str]] = []
         self.released: list[int] = []  # how many calls had been made at each release
         self.process: str | None = "notepad.exe"
         self.under_pointer: str | None = "explorer.exe"
@@ -53,8 +54,9 @@ class FakeNative:
         path = self.installed.get(name.casefold())
         return None if path is None else (path, self.trusted)
 
-    def start(self, path: str) -> None:
+    def start(self, path: str, environment: dict[str, str]) -> None:
         self.calls.append(("start", path))
+        self.environments.append(environment)
 
     def windows(self) -> list[tuple[int, str, str]]:
         return self.window_list
@@ -396,3 +398,24 @@ def test_which_keys_are_released() -> None:
         (alt, False),
         (win, False),
     ]
+
+
+def test_apps_are_started_with_a_clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SANTOBOT_HOME", "/x")
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    native = FakeNative()
+    backend = windows.WindowsBackend(native)
+    backend.launch_app(backend.resolve_app("notepad.exe"))
+    [environment] = native.environments
+    assert environment and not {"SANTOBOT_HOME", "OPENAI_API_KEY"} & set(environment)
+
+
+def test_the_process_gets_no_arguments_and_only_that_environment() -> None:
+    seen: list[tuple[Any, dict[str, Any]]] = []
+    windows.spawn(
+        r"C:\Windows\notepad.exe", {"A": "1"}, popen=lambda argv, **kw: seen.append((argv, kw))
+    )
+    [(argv, options)] = seen
+    assert argv == [r"C:\Windows\notepad.exe"]
+    assert options["env"] == {"A": "1"} and options["cwd"] == r"C:\Windows"
+    assert options.get("shell", False) is False

@@ -18,6 +18,7 @@ from santobot.computer.backend import (
     ComputerUnavailable,
     Resolved,
     WindowInfo,
+    launch_environment,
     matches_shortcut,
     perform_drag,
     validate_button,
@@ -35,6 +36,7 @@ ACCESSIBILITY_HELP = (
 # CoreGraphics constants (checked against Quartz by the tests).
 _MOUSE = {"left": (1, 2, 0), "right": (3, 4, 1)}  # down event, up event, button number
 _MOVED, _DRAGGED = 5, 6
+LAUNCH_ENVIRONMENT = ("HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "LANG", "LC_*")
 # Where applications are launched from. Safari is a link into the sealed cryptexes.
 _APP_DIRS = (
     "/Applications",
@@ -185,12 +187,13 @@ class PyObjCNative:
     def path_of(self, url: Any) -> str:
         return str(url.path())
 
-    def launch(self, url: Any) -> None:
+    def launch(self, url: Any, environment: dict[str, str]) -> None:
         """Open the application bundle, which also brings an open one to the front."""
         appkit = self._appkit
-        appkit.NSWorkspace.sharedWorkspace().openApplicationAtURL_configuration_completionHandler_(
-            url, appkit.NSWorkspaceOpenConfiguration.configuration(), None
-        )
+        configuration = appkit.NSWorkspaceOpenConfiguration.configuration()
+        configuration.setEnvironment_(environment)
+        workspace = appkit.NSWorkspace.sharedWorkspace()
+        workspace.openApplicationAtURL_configuration_completionHandler_(url, configuration, None)
 
     def windows(self) -> list[dict[str, Any]]:
         """On-screen windows, front to back, in the coordinates that clicks use."""
@@ -348,14 +351,17 @@ class MacBackend:
         return self._installed(self._native.running, identifier, "está aberto")
 
     def launch_app(self, resolved: Resolved) -> None:
-        self._native.launch(resolved.handle)
+        self._start(resolved.handle)
+
+    def _start(self, url: Any) -> None:
+        self._native.launch(url, launch_environment(os.environ, LAUNCH_ENVIRONMENT))
 
     def focus_app(self, resolved: Resolved) -> None:
         # Opening the bundle of one that has quit would start it: focusing never does.
         app = resolved.app
         if self._native.running(app.target) is None:
             raise ComputerUnavailable(f"O app {app.name} não está mais aberto.")
-        self._native.launch(resolved.handle)
+        self._start(resolved.handle)
 
     def _installed(
         self, find: Callable[[str], tuple[str, str, Any] | None], identifier: str, state: str

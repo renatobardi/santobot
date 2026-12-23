@@ -25,6 +25,7 @@ class FakeNative:
         self.installed = {"com.apple.notes": notes}
         self.opened: dict[str, tuple[str, str, str]] = {}
         self.launched: list[str] = []
+        self.environments: list[dict[str, str]] = []
         self.links: dict[str, str] = {}  # symbolic links
         self.files: dict[str, tuple[str, ...]] = {}
         self.frame: tuple[int, int, int, int] = (0, 25, 1470, 861)  # menu bar and Dock out
@@ -50,8 +51,9 @@ class FakeNative:
     def home(self) -> str:
         return "/Users/me"
 
-    def launch(self, url: str) -> None:
+    def launch(self, url: str, environment: dict[str, str]) -> None:
         self.launched.append(url)
+        self.environments.append(environment)
 
     def bundle_id_of(self, pid: int) -> str | None:
         return self.apps.get(pid)
@@ -658,3 +660,14 @@ def test_drag_stops_where_the_check_refuses() -> None:
 
 def test_where_lookups_run() -> None:
     assert macos.MacBackend.threaded_lookups is False
+
+
+def test_apps_are_launched_with_a_clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SANTOBOT_HOME", "/x")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setenv("HOME", "/Users/me")
+    backend, native = make()
+    backend.launch_app(backend.resolve_app("com.apple.Notes"))
+    [environment] = native.environments
+    assert environment["HOME"] == "/Users/me"
+    assert not {"SANTOBOT_HOME", "ANTHROPIC_API_KEY"} & set(environment)
