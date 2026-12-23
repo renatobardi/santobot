@@ -19,7 +19,13 @@ import pytest
 from santobot.agents import AgentStore
 from santobot.browser import driver
 from santobot.browser.channels import detect_channel
-from santobot.browser.driver import BrowserError, BrowserSession, NavigationBlocked, url_host
+from santobot.browser.driver import (
+    BrowserError,
+    BrowserSession,
+    NavigationBlocked,
+    PageSnapshot,
+    url_host,
+)
 from santobot.browser.tools import BrowserManager, register_browser_tools
 from santobot.computer.capture import png_size
 from santobot.db import Database
@@ -237,6 +243,16 @@ def site() -> Iterator[Site]:
             pages["/throws"] = (  # a form hands out its inputs by name: ``focus`` is one
                 "<title>Throws</title><form contenteditable aria-label=F style=height:50px>"
                 "<input name=focus type=hidden></form>"
+            )
+            pages["/sealed"] = (
+                "<title>Secret title</title><p>ordinary words</p><input id=pw type=password"
+                " aria-label=Secret><input id=user aria-label=User>"
+                "<button aria-labelledby=pw>go</button>"
+            )
+            pages["/sealed?next=1"] = pages["/sealed"]
+            pages["/to-prefilled"] = "<a href=/prefilled>in</a>"
+            pages["/prefilled"] = (
+                "<title>Prefilled</title><p>words</p><input type=password value=hunter2>"
             )
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
@@ -1183,8 +1199,8 @@ async def _assert_takes_no_text(session: BrowserSession, ref: str, selector: str
 
 
 async def _assert_only_looked_at(session: BrowserSession) -> None:
-    tree = (await session.accessibility_tree()).text
-    assert "hunter" not in tree and "textbox" in tree
+    looked = await session.accessibility_tree()
+    assert (looked.title, looked.text) == ("", driver.WAITS)
     for attempt in (session.snapshot, session.screenshot):
         with pytest.raises(BrowserError, match=_WAITS) as refused:
             await attempt()
@@ -1464,40 +1480,8 @@ async def _person_types_and_shows(session: BrowserSession, value: str = "hunter2
     await session._page.click("#eye")
 
 
-async def test_a_password_shown_elsewhere_on_the_page_never_reaches_the_agent(
-    site: Site, session: BrowserSession
-) -> None:
-    await session.goto(site.ok("/mirrored"))
-    await _person_types_and_shows(session)
-    looked = await session.accessibility_tree()
-    assert "hunter2" not in f"{looked.title} {looked.url} {looked.text}"
-    assert f'button "{_MARK}"' in looked.text and looked.title == _MARK
-    await session._page.fill("#pw", "")  # type: ignore[union-attr]
-    await session._page.fill("#user", "")  # type: ignore[union-attr]
-    pages = [await session.snapshot(), await session.snapshot("#mirror")]
-    pages.append(await session.wait(text=_MARK))
-    for page in pages:
-        assert "hunter2" not in f"{page.title} {page.url} {page.text}", page
-    assert pages[1].text == _MARK
-    with pytest.raises(BrowserError, match="timed out") as waited:
-        await session.wait(text="hunter2", timeout_s=1)  # a guess is not confirmed
-    assert _MARK not in str(waited.value)
-    report = await session.fill([{"selector": "#user", "text": "hunter2"}])
-    assert report.text == '1. selector "#user": written'
-    with pytest.raises(BrowserError, match="password"):
-        await session.screenshot()
-
-
-async def test_a_short_password_does_not_blank_the_page(
-    site: Site, session: BrowserSession
-) -> None:
-    await session.goto(site.ok("/mirrored"))
-    await _person_types_and_shows(session, "abc")
-    assert "abc" in (await session.accessibility_tree()).text
-
-
-@pytest.mark.parametrize("kind", ["id", "name", "bare"])
-async def test_a_field_replaced_by_a_show_button(
+@pytest.mark.parametrize("kind", ["id", "name"])
+async def test_a_field_replaced_by_a_show_button_stays_a_password_field(
     site: Site, session: BrowserSession, kind: str
 ) -> None:
     await session.goto(site.ok(f"/swap-{kind}"))
@@ -1505,17 +1489,10 @@ async def test_a_field_replaced_by_a_show_button(
     await session.accessibility_tree()  # the agent sees the field while it is a password one
     assert session._page is not None
     await session._page.click("#eye")
-    tree = (await session.accessibility_tree()).text
-    assert "hunter2" not in tree
-    ref = _ref(tree, "textbox", "Swapped")
-    with pytest.raises(BrowserError, match="password"):
-        await session.screenshot()
-    if kind != "bare":  # nothing says the new field is the same one
-        with pytest.raises(BrowserError, match=_WAITS):
-            await session.type_ref(ref, "guess")
-        await session._page.fill("[aria-label=Swapped]", "")
-        with pytest.raises(BrowserError, match=_PASSWORD):
-            await session.type("[aria-label=Swapped]", "guess")
+    assert (await session.accessibility_tree()).text == driver.WAITS
+    await session._page.fill("[aria-label=Swapped]", "")
+    with pytest.raises(BrowserError, match=_PASSWORD):
+        await session.type("[aria-label=Swapped]", "guess")
 
 
 async def test_passwords_are_remembered_until_the_browser_closes(
@@ -1662,12 +1639,12 @@ async def test_a_filled_password_stops_everything_but_looking_and_leaving(
     for name, attempt in _acting(session, refs).items():
         with pytest.raises(BrowserError, match=_WAITS) as refused:
             await attempt()
-        assert "santo_browser_snapshot" in str(refused.value), name
+        assert "santo_browser_open" in str(refused.value), name
     assert session._page is not None
     untouched = "[out.textContent, user.value, s.value, c.checked, scrollY]"
     assert await session._page.evaluate(untouched) == ["", "", "a", False, 0]
-    assert (await session.accessibility_tree()).title == "Sign in"
-    assert (await session.wait()).title == "Sign in"
+    assert (await session.accessibility_tree()).text == driver.WAITS
+    assert (await session.wait()).text == driver.WAITS
     assert (await session.reload()).title == "Sign in"
     await _person_types(session)
     assert (await session.back()).title == "Home"
@@ -2074,3 +2051,52 @@ async def test_the_tool_returns_the_picture_with_other_sites_in_it_and_none_when
     with pytest.raises(ToolError, match=_WAITS):
         await registry.call("alpha", "santo_browser_screenshot", {})
     assert [str(path) for path in folder.iterdir()] == [image.path]
+
+
+# --- while a password is filled in, the page is sealed ----------------------------------------
+
+
+def _assert_sealed(page: PageSnapshot, url: str) -> None:
+    """A fixed text and the address without what comes after it: nothing of the page."""
+    assert (page.url, page.title, page.text, page.png) == (url, "", driver.WAITS, b"")
+
+
+async def test_a_filled_password_seals_the_page(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/"))
+    await session.goto(site.ok("/sealed?next=1#top"))
+    assert session._page is not None
+    await session._page.fill("#pw", "hunter2")
+    bare = site.ok("/sealed")
+    _assert_sealed(await session.accessibility_tree(), bare)
+    _assert_sealed(await session.wait(), bare)
+    assert (await session.back()).title == "Home"
+    await session.forward()
+    await session._page.fill("#pw", "hunter2")
+    _assert_sealed(await session.accessibility_tree(), bare)
+    await session._page.fill("#pw", "")
+    open_again = await session.accessibility_tree()
+    assert "ordinary words" in open_again.text and open_again.title == "Secret title"
+    assert open_again.url.endswith("?next=1#top")
+
+
+@pytest.mark.parametrize("how", ["open", "click", "read"])
+async def test_a_page_that_fills_the_field_itself_is_sealed_from_the_start(
+    site: Site, session: BrowserSession, how: str
+) -> None:
+    if how == "open":
+        _assert_sealed(await session.goto(site.ok("/prefilled")), site.ok("/prefilled"))
+        return
+    await session.goto(site.ok("/to-prefilled"))
+    if how == "click":  # the answer of the very action that got there
+        _assert_sealed(await session.click("a"), site.ok("/prefilled"))
+    else:  # filled between the look before the action and the reading
+        send = session._refs.snapshot
+
+        async def filling(*args: Any) -> str:
+            assert session._page is not None
+            await session._page.fill("#pw", "hunter2")
+            return await send(*args)
+
+        await session.goto(site.ok("/sealed"))
+        session._refs.snapshot = filling  # type: ignore[method-assign]
+        _assert_sealed(await session.accessibility_tree(), site.ok("/sealed"))

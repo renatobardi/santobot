@@ -59,8 +59,6 @@ _STATES = (
 
 TYPED_BY_PERSON = "password fields are typed by the person, not by the agent"
 OUTSIDE = "a frame outside the approved sites"
-# While the person signs in the agent only watches: whatever it could do or ask with the
-# password on the page is a way to learn it.
 _THREW = "the element could not be acted on: the page does not let it be"
 _DOUBT = (
     "an earlier press may have landed elsewhere than on its element: take a new "
@@ -88,9 +86,11 @@ _HEARD_KEYS = """function (count) {
   const heard = globalThis.santoKeys;
   return heard.length >= count && heard.slice(0, count).every(target => target === this);
 }"""
+# While the person signs in the page is sealed: whatever the agent could read, do or ask with the
+# password on it is a way to learn it.
 WAITS = (
-    "a password is filled in on this page: the person finishes signing in. You can only look "
-    "(santo_browser_snapshot without a selector) or leave the page (santo_browser_open, back, "
+    "a password is filled in on this page: the person finishes signing in. You may wait for the "
+    "page to load (santo_browser_wait with no argument) or leave it (santo_browser_open, back, "
     "forward, reload)"
 )
 _MASK = "[password]"

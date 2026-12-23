@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from santobot.browser.refs import WAITS, References, RefError
 from santobot.paths import ensure_private_dir
@@ -160,6 +160,12 @@ def clean_text(text: str) -> str:
     lines = (" ".join(line.split()) for line in text.splitlines())
     text = "\n".join(line for line in lines if line)
     return text if len(text) <= _MAX_TEXT else text[:_MAX_TEXT] + "…[truncated]"
+
+
+def _without_query(url: str) -> str:
+    """``url`` up to its path: what follows may be what was typed."""
+    parts = urlsplit(url)
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
 
 
 def _overlap(box: Mapping[str, float] | None, area: Mapping[str, float]) -> dict[str, float] | None:
@@ -443,7 +449,8 @@ class BrowserSession:
             return ""
 
         snapshot = await self._locked(read=read)
-        return replace(snapshot, png=png)
+        # A sealed page has no title and gets no picture, whenever the sealing happened.
+        return snapshot if snapshot.text == WAITS else replace(snapshot, png=png)
 
     def redact(self, text: str) -> str:
         """``text`` without the passwords seen on the page, for whatever goes to the agent."""
@@ -581,7 +588,6 @@ class BrowserSession:
                 await page.wait_for_timeout(self.settle_ms)  # a script may navigate again
                 loading = loading or not await self._loaded(page)
                 await self._check_scope()
-                await self._survey()
             if read is not None:
                 text = await read(page)
             elif selector is not None:
@@ -592,6 +598,9 @@ class BrowserSession:
                 text = f"{_STILL_LOADING}\n{text}".rstrip()
             title = await page.title()
             await self._check_scope()
+            # Last, over what was just read: a page that is sealed by now gives none of it.
+            if await self._survey():
+                return PageSnapshot(_without_query(page.url), "", WAITS)
         except self._browser.error as error:
             await self._check_scope()  # an aborted navigation surfaces as a Playwright error
             # First line only: the call log that follows can quote page content.
