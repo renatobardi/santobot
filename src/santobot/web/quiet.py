@@ -2,7 +2,8 @@
 
 They wait, except those that can only take power away from the agents, so that one that never stops
 clicking cannot keep its owner from stopping it, turning off the notices that no agent waits on, and
-dropping a capture of the screen.
+dropping a capture of the screen,
+and taking an agent's browser over.
 What is not listed here waits.
 """
 
@@ -65,6 +66,9 @@ def _only_turns_off_other_notices(request: Request, form: FormData) -> bool:
 # sent twice, for one, never passes.
 _ONLY_REDUCES: dict[object, Callable[[Request, FormData], bool]] = {
     routes_ui.pause: _always,
+    # Both take power from the agent. Handing the browser back gives it: that one waits.
+    routes_ui.take_browser: _always,
+    routes_ui.refuse_takeover: _always,
     routes_ui.cancel_capture: _always,  # drops a picture of the screen, nothing else
     routes_ui.cancel_task: _always,
     routes_ui.disable_routine: _always,

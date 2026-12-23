@@ -18,6 +18,7 @@ from starlette.responses import RedirectResponse, Response
 from santobot.agents import Agent, AgentExists
 from santobot.approvals import Approval
 from santobot.audit import Event
+from santobot.browser.driver import BrowserError, BrowserUnavailable
 from santobot.computer.capture import png_size
 from santobot.core import Core
 from santobot.doctor import run_doctor
@@ -61,7 +62,8 @@ class Busy(HTTPException):
 
 def _layout(request: Request) -> dict[str, Any]:
     core: Core = request.app.state.core
-    return {"pending_count": len(core.approvals.pending())}
+    waiting = len(core.approvals.pending()) + len(core.browser.requests())
+    return {"pending_count": waiting}
 
 
 def _local(ts: str) -> str:
@@ -133,6 +135,16 @@ _templates.env.globals |= {
     "APPROVAL_STATUS": {"approved": "Aprovada", "rejected": "Rejeitada", "expired": "Expirada"},
     "EFFECTS": {"allow": "Permitir", "ask": "Perguntar", "deny": "Bloquear"},
     "CATEGORIES": CATEGORIES,
+    "HOLDERS": {
+        "agent": "Com o agente",
+        "taking": "Passando para você",
+        "person": "Com você",
+        "returning": "Voltando ao agente",
+    },
+    "TAKEOVER_EVENTS": (
+        "browser.takeover_requested browser.takeover_withdrawn browser.refused browser.taken "
+        "browser.handed_back browser.takeover_ended browser.takeover_reminder"
+    ),
     "SCHEDULES": {
         "interval": "Intervalo",
         "cron": "Cron",
@@ -357,6 +369,8 @@ def _agent_context(core: Core, agent_id: str, *, q: str = "", **extra: Any) -> d
         "agent": agent,
         "events": _history(core, agent_id),
         "conversation_kinds": " ".join(_CONVERSATION),
+        "browser": core.browser.takeover_state(agent_id),
+        "browser_error": "",
         "tasks": core.queue.list(agent_id, limit=20),
         "prompt_error": "",
         "stage": "",  # of the question about the screen: "", "ready" or "mark"
@@ -618,6 +632,70 @@ async def delete_agent(request: Request, core: CoreDep, agent_id: str) -> Respon
     return RedirectResponse("/", 303)
 
 
+# --- who has the browser -------------------------------------------------------------------------
+
+
+def _browser_changed(
+    request: Request, core: Core, agent_id: str, page: str, error: str = ""
+) -> Response:
+    """The panel that was used: the agent's, or the list of what waits for the person."""
+    status = 422 if error else 200
+    if page != "approvals":
+        return _agent_changed(
+            request, core, agent_id, "_browser.html", status=status, browser_error=error
+        )
+    return changed(
+        request,
+        page="approvals.html",
+        part="_approvals.html",
+        context=_approvals_context(core, error=error),
+        back_to="/approvals",
+        status=status,
+    )
+
+
+@router.post("/agents/{agent_id}/browser/take")
+async def take_browser(request: Request, core: CoreDep, agent_id: str, page: Text = "") -> Response:
+    _agent(core, agent_id)
+    error = ""
+    try:
+        await core.browser.take_over(agent_id)
+    except BrowserUnavailable as exc:
+        error = str(exc)
+    except BrowserError:  # in English, and about a page
+        error = "Não foi possível assumir o navegador: ele não respondeu. Tente de novo."
+    return _browser_changed(request, core, agent_id, page, error)
+
+
+@router.post("/agents/{agent_id}/browser/return")
+async def return_browser(request: Request, core: CoreDep, agent_id: str) -> Response:
+    _agent(core, agent_id)
+    await core.browser.hand_back(agent_id)
+    return _browser_changed(request, core, agent_id, "")
+
+
+@router.post("/agents/{agent_id}/browser/refuse")
+async def refuse_takeover(
+    request: Request, core: CoreDep, agent_id: str, page: Text = ""
+) -> Response:
+    _agent(core, agent_id)
+    core.browser.refuse_takeover(agent_id)  # nothing to say if it is no longer asking
+    return _browser_changed(request, core, agent_id, page)
+
+
+@router.post("/agents/{agent_id}/browser/visibility")
+async def set_browser_visibility(
+    request: Request, core: CoreDep, agent_id: str, hidden: Annotated[Literal["on", "off"], Form()]
+) -> Response:
+    _agent(core, agent_id)
+    error = ""
+    try:
+        await core.set_browser_hidden(agent_id, hidden == "on")
+    except ValueError as exc:  # the person has it; the message is for them
+        error = f"Não foi possível mudar: {exc}."
+    return _browser_changed(request, core, agent_id, "", error)
+
+
 # --- proactivity ---------------------------------------------------------------------------------
 
 
@@ -761,6 +839,7 @@ def _approvals_context(core: Core, **extra: Any) -> dict[str, Any]:
     return {
         "pending": [(approval, _as_it_will_run(core, approval)) for approval in pending],
         "standing": {a.id: core.approvals.standing_rule(a.id) for a in pending},
+        "takeovers": core.browser.requests(),
         "decided": [approval for approval in recent if approval.status != "pending"][:30],
         "names": _names(core),
         "notes": [],

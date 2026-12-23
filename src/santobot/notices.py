@@ -38,6 +38,10 @@ class Notices:
         match event["kind"]:
             case "approval.requested":
                 kind, text = "approvals", "{} pede aprovação"
+            case "browser.takeover_requested":
+                kind, text = "approvals", "{} pede que você assuma o navegador"
+            case "browser.takeover_reminder":
+                kind, text = "approvals", "O navegador de {} continua com você"
             case "task.finished":
                 status = event["payload"]["status"]
                 if status not in ("done", "failed"):
