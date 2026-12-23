@@ -270,3 +270,9 @@ def test_a_denied_owner_is_another_application() -> None:
     )
     assert denied(8) is True
     assert denied(5) is False
+
+
+def test_the_owner_of_an_element_asks_for_nothing_else() -> None:
+    source, native = reader()
+    assert source.owner({"ProcessId": 6, "value": "x"}) == 6
+    assert native.asked == ["ProcessId"]

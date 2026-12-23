@@ -550,6 +550,10 @@ class MacElements:
             return False
         return _inside(self._native.real_path(path), self._native.real_path(bundle))
 
+    def owner(self, handle: object) -> int | None:
+        pid: int | None = self._native.ax_pid(handle)
+        return pid
+
     def secure(self, handle: object) -> bool:
         return self._kind(handle)[1]
 

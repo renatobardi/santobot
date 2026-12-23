@@ -381,3 +381,9 @@ def test_what_is_known_of_a_process(policy: int, regular: bool) -> None:
     assert native.process_app(8) is None
     assert native.bundle_path("com.x") == "/Applications/X.app"
     assert native.bundle_path("com.y") is None
+
+
+def test_the_owner_of_an_element_asks_for_nothing_else() -> None:
+    source, native = reader()
+    assert source.owner({"AXRole": "AXTextField", "AXValue": "x"}) == 42
+    assert native.asked == []

@@ -181,6 +181,10 @@ class ElementSource(Protocol):
         ``app``, not one of its helpers, or ``denied`` says that a rule covers it."""
         ...
 
+    def owner(self, handle: object) -> int | None:
+        """The process it belongs to, asking nothing else."""
+        ...
+
     def secure(self, handle: object) -> bool:
         """Whether it is a password field, asking nothing else: not its value."""
         ...

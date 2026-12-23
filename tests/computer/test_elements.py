@@ -88,6 +88,12 @@ class FakeElements:
             raise ElementGone("gone")
         return handle.element.secure
 
+    def owner(self, handle: object) -> int | None:
+        assert isinstance(handle, Node)
+        if handle.gone:
+            raise ElementGone("gone")
+        return handle.element.owner
+
     def focused(self, root: object) -> object | None:
         self.focused_calls += 1
         return self.focus_on
@@ -842,3 +848,18 @@ async def test_the_policy_is_asked_on_the_event_loop(screen: Screen) -> None:
     screen.ui.window.children.append(node("button", "x", actionable=True, owner=777))
     await screen.tree()
     assert threads and set(threads) == {threading.main_thread()}
+
+
+@pytest.mark.parametrize(
+    ("owner", "rule"), [(666, None), (777, "com.example.helper")], ids=["foreign", "denied"]
+)
+@pytest.mark.parametrize(("name", "arguments"), [BY_REF[1], ("santo_screen_key", {"key": "a"})])
+async def test_nothing_is_typed_into_another_applications_element(
+    screen: Screen, name: str, arguments: dict[str, Any], owner: int, rule: str | None
+) -> None:
+    screen.ui.focus_on = node("textfield", "de fora", owner=owner)
+    if rule:
+        screen.gate.denied.add(rule)
+    with pytest.raises(ToolError, match="o foco está em outro app"):
+        await screen.call(name, arguments)
+    assert screen.backend.events == []

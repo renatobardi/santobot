@@ -751,6 +751,10 @@ class WindowsElements:
 
         return other
 
+    def owner(self, handle: object) -> int | None:
+        pid: int | None = self._native.uia_get(handle, "ProcessId")
+        return pid
+
     def secure(self, handle: object) -> bool:
         return bool(self._native.uia_get(handle, "IsPassword"))
 
