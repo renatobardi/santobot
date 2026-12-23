@@ -278,7 +278,7 @@ function followConversation(log) {
         const same = page.getElementById(details.id);
         if (same) same.open = true;
       }
-      if (!fresh || fresh.isEqualNode(current)) return;
+      if (!fresh || fresh.isEqualNode(asSent(current))) return;
       keepingTheEndInView(() => current.replaceWith(document.adoptNode(fresh)));
     });
     const onEvent = (event) => {
@@ -320,8 +320,10 @@ async function paint(canvas) {
   if (!response.ok) {
     const gone = document.createElement("p");
     gone.className = "hint";
+    gone.dataset.added = "";
     gone.textContent = "Esta imagem não está mais disponível.";
-    canvas.replaceWith(gone);
+    canvas.hidden = true;
+    canvas.after(gone);
     return;
   }
   const picture = await createImageBitmap(await response.blob());
@@ -364,6 +366,16 @@ new MutationObserver(() => {
     paint(canvas).catch(console.warn);
   }
 }).observe(document.documentElement, { childList: true, subtree: true });
+
+// As the server sent it: without what painting a picture changed in the element.
+function asSent(element) {
+  const copy = element.cloneNode(true);
+  copy.querySelectorAll("[data-added]").forEach((added) => added.remove());
+  for (const canvas of copy.querySelectorAll("canvas[data-picture]")) {
+    for (const name of ["width", "height", "hidden"]) canvas.removeAttribute(name);
+  }
+  return copy;
+}
 
 const SIDES = ["x", "y", "width", "height"];
 

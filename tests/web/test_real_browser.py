@@ -16,6 +16,8 @@ import pytest
 import screens
 from fakes.fake_provider import FakeProvider
 from santobot.browser.channels import detect_channel
+from santobot.computer.capture import capture_png
+from santobot.screen import save_crop
 from santobot.timeutil import local_tz
 from web import CSRF, LAUNCH, SESSION, Site, eventually
 
@@ -501,6 +503,37 @@ async def test_the_command_line_view_shows_the_button_and_leaves_the_keys_alone(
     assert grabs == []
     assert await page.evaluate("document.activeElement === document.body")
     assert errors == []
+
+
+async def test_a_reconnection_does_not_redraw_a_conversation_with_pictures(
+    site: Site, context: Any
+) -> None:
+    site.core.create_agent("Ana")
+    folder = site.core.agents.agent_dir("ana")
+    png = capture_png(grab=lambda: (bytes(16 * 16 * 4), 16, 16))
+    kept, gone = save_crop(folder, png), save_crop(folder, png)
+    for crop_id in (kept, gone):
+        site.core.send("ana", "o que é isto?", image=crop_id)
+    await site.core.supervisor.wait_idle("ana")
+    (folder / "crops" / f"{gone}.png").unlink()  # one picture is no longer there
+    page, _ = await launch(site, context)
+    fetched: list[str] = []
+    page.on("request", lambda r: fetched.append(r.url) if "/crops/" in r.url else None)
+    await page.goto(f"{site.origin}/agents/ana")
+    await page.wait_for_selector("#historico canvas.thumb[width]")
+    await page.wait_for_selector("#historico >> text=Esta imagem não está mais disponível.")
+    assert len(fetched) == 2
+    await page.evaluate("window.kept = document.querySelector('#historico canvas[width]')")
+
+    for hidden in (True, False, True, False):  # each return reconnects and compares
+        if hidden:
+            await hide(page, True)
+        else:
+            async with page.expect_response(lambda r: r.url == f"{site.origin}/agents/ana"):
+                await hide(page, False)
+            await asyncio.sleep(0.3)
+    assert await page.evaluate("window.kept.isConnected")
+    assert len(fetched) == 2
 
 
 # --- notices ---------------------------------------------------------------------------------
