@@ -863,3 +863,15 @@ async def test_close_all_survives_a_failing_close(
     with pytest.raises(RuntimeError, match="boom"):
         await manager.close_all()
     assert slow.closed
+
+
+def test_the_tools_say_what_a_filled_password_does(registry: ToolRegistry) -> None:
+    said = {t.name.removeprefix("santo_browser_"): t.description for t in registry.list()}
+    sealed = "While a password is filled in"
+    assert f"{sealed}, answers only that it is" in said["snapshot"]
+    for name in ("read", "click", "type", "fill", "select", "key", "scroll", "screenshot"):
+        assert "Refused while a password is filled in" in said[name], name
+    assert "with no argument" in said["wait"] and sealed in said["wait"]
+    for name in ("open", "back", "forward", "reload"):
+        assert f"{sealed}, the answer holds nothing of the page" in said[name], name
+    assert "displays a password" not in said["screenshot"]

@@ -57,6 +57,17 @@ As capturas (`santo_browser_screenshot` e `santo_screen_capture`) vão como imag
 portanto para o modelo; a auditoria guarda só caminho, tamanho e SHA-256. Imagem não passa pela
 redação: uma captura pode mostrar segredos que estejam na tela.
 
+**Senhas no navegador.** O agente nunca digita em campo de senha. Enquanto um campo de senha de um
+site aprovado está preenchido, a página fica lacrada: nenhuma ferramenta do navegador devolve nada
+dela (nem captura), e o agente só pode esperar o carregamento ou sair; quem termina o login é você.
+Conta como campo de senha o `type=password`, o `autocomplete` `current-password`/`new-password`, o
+que já foi um no mesmo documento e o que tem o mesmo `id` ou `name`. O SantoBot não guarda o valor
+de senha nenhuma. Ficam de fora: senha que o próprio site mostra como texto comum (nessa página,
+depois de o campo esvaziar, ou na seguinte), botão "mostrar senha" que troca o campo por outro sem
+nada disso, componente que não é um `input` e login dentro de quadro de site não aprovado.
+Endereços aparecem sem usuário e sem o valor de parâmetros com nome de credencial (`token`,
+`password`, `secret`, `api_key`…), pelo nome, não pelo conteúdo.
+
 ## Uso por scripts
 
 Desligado por padrão. Só com `santobot serve --scripts` um script desta máquina pode enviar pedidos
