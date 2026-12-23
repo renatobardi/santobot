@@ -61,6 +61,12 @@ _WRAPPERS = frozenset(
     ]
 )
 _SHELLS = frozenset(["bash", "sh", "zsh", "dash", "ksh", "fish"])
+# Options whose value is a name, which may well be ours, and not the program that is run.
+_NAMING_OPTIONS = {
+    "tmux": ("-s", "-n", "-t"),
+    "sudo": ("-u", "-g", "-h", "-p", "-C", "-r", "-t", "-D"),
+    "doas": ("-u", "-C"),
+}
 # Project runners, with the word after which comes what they run.
 _RUNNERS = {
     "uv": "run",
@@ -183,10 +189,13 @@ def _command_runs(words: list[str]) -> bool:
         )
     if program in _STARTERS:
         return any(_name(word) == "santobot" for word in arguments)
-    if program == "tmux":  # its subcommand comes first, and names of sessions are not programs
-        named = ("-s", "-n", "-t")
+    if named := _NAMING_OPTIONS.get(program):
         pairs = itertools.pairwise(["", *arguments])
-        return _carried_runs([word for before, word in pairs if before not in named][1:])
+        arguments = [word for before, word in pairs if before not in named]
+    if program == "tmux":  # its subcommand comes first
+        return _carried_runs(arguments[1:])
+    if program == "ssh":  # the machine comes first, and then the command
+        return any(_carried_runs(start[1:]) for start in _starts(arguments))
     if program in _WRAPPERS | _SHELLS | _CARRIERS:
         return _carried_runs(arguments)
     return False

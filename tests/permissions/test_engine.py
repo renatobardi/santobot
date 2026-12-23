@@ -371,6 +371,10 @@ _EVERY_MODE = [M.ASK, M.ACCEPT_EDITS, M.SMART, M.FULL_SANDBOX, M.FULL]
         "env.exe santobot agents",
         "wsl santobot agents",
         "wsl -- santobot agents",
+        "ssh localhost santobot agents",
+        "ssh -p 22 me@host santobot agents",
+        "sudo -u bob -E santobot agents",
+        "doas -u bob santobot agents",
     ],
 )
 def test_santobots_own_command_line_needs_the_person(ws: Path, command: str, mode: M) -> None:
@@ -410,6 +414,8 @@ def test_santobots_own_command_line_needs_the_person(ws: Path, command: str, mod
         "find . -name santobot",
         "ls s*",
         "tmux new -s santobot",
+        "ssh host ls santobot",
+        "sudo -u santobot ls",
     ],
 )
 def test_only_mentioning_santobot_is_not_calling_it(ws: Path, command: str, mode: M) -> None:
