@@ -94,6 +94,15 @@ conta). A janela que o próprio site abre com um gesto aparece por um instante a
 Senha preenchida lacra só a própria aba, mas com ela nenhuma aba é fechada (salvo uma travada que
 não seja a dela).
 
+**Vários passos numa chamada.** `santo_browser_batch` executa de 1 a 20 das outras ferramentas
+`santo_browser_*`, em ordem. Cada passo entra pela mesma porta de uma chamada isolada: mesmas
+permissões, aprovações, limites e um par de eventos na auditoria (com a posição no lote). Para no
+primeiro passo que falha ou é recusado; também antes do próximo passo se as permissões mudarem, o
+agente for pausado, o pedido for cancelado, o navegador for fechado ou o lote passar de 120 s de
+trabalho (espera por aprovação não conta). Enquanto roda, outras chamadas ao navegador do mesmo
+agente são recusadas. A resposta traz o desfecho de cada passo e um retrato final da aba
+selecionada; no máximo 2 imagens vão anexadas.
+
 **Senhas no navegador.** O agente nunca digita em campo de senha. Enquanto um campo de senha de um
 site aprovado está preenchido, a página fica lacrada: nenhuma ferramenta do navegador devolve nada
 dela (nem captura), e o agente só pode esperar o carregamento ou sair; quem termina o login é você.
