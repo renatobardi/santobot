@@ -79,6 +79,8 @@ _TREE_THREADS = 4
 _FOCUS_TRIES, _FOCUS_WAIT_S = 5, 0.05  # focusing may take a moment to show
 _STALE = "referência velha ou desconhecida: leia de novo com santo_screen_elements"
 _NOT_FOCUSED = "o foco não está no elemento pedido"
+_SECURE = "é um campo seguro (senha): quem digita nele é a pessoa"
+_SETTLE_S = 0.1  # after a tab or a newline, for the focus to show where it went
 _NO_ELEMENTS = "a leitura de elementos da tela não é suportada neste sistema"
 _PREVIEW = 200
 _KEEP_SHOTS = 20
@@ -108,12 +110,16 @@ _SCOPE_NOTE = (
 
 
 def _pieces(text: str) -> Iterator[str]:
-    """Short runs of a text, each newline on its own: it is what runs a command line."""
+    """Short runs of a text, each newline and tab on its own: one runs a command line, both may
+    move the focus, which is checked before every run."""
     for line_number, line in enumerate(text.replace("\r\n", "\n").replace("\r", "\n").split("\n")):
         if line_number:
             yield "\n"
-        for start in range(0, len(line), _TYPE_PIECE):
-            yield line[start : start + _TYPE_PIECE]
+        for cell_number, cell in enumerate(line.split("\t")):
+            if cell_number:
+                yield "\t"
+            for start in range(0, len(cell), _TYPE_PIECE):
+                yield cell[start : start + _TYPE_PIECE]
 
 
 def _layers(
@@ -693,16 +699,21 @@ class ComputerController:
                 await self._ask_backend(backend, whole)
             except (ComputerUnavailable, ValueError) as error:
                 raise ToolError(str(error)) from error
-            field = None if ref is None else await self._focus_element(backend, record[0], ref, app)
+            field = None
+            if ref is None:
+                await self._check_focus(backend, None)
+            else:
+                field = await self._focus_element(backend, record[0], ref, app)
             self._record(*record)
             try:
                 for piece in pieces:
                     await self._require_front(backend, app)
-                    if field is not None:
-                        await self._require_focus(backend, field)
+                    await self._check_focus(backend, field)
                     sending = len(piece)
                     await self._post(functools.partial(backend.type_text, piece))
                     typed, sending = typed + sending, 0
+                    if piece in ("\n", "\t") and backend.elements is not None:
+                        await asyncio.sleep(_SETTLE_S)
             except (ToolError, ComputerUnavailable, ValueError) as error:
                 stopped = f"digitação interrompida após {typed} de {total} caracteres: "
                 why = getattr(error, "why", str(error))
@@ -717,6 +728,8 @@ class ComputerController:
         """Put the keyboard focus on the element of ``ref``, and make sure it is there."""
         source = self._source(backend)
         seen = self._seen(agent_id, ref, app)
+        if seen.secure:
+            raise _Refused(_SECURE)
 
         def focus() -> None:
             _current(source, seen)
@@ -726,7 +739,7 @@ class ComputerController:
         await self._in_tree_thread(focus)
         for attempt in range(_FOCUS_TRIES):
             try:
-                await self._require_focus(backend, seen)
+                await self._check_focus(backend, seen)
                 break
             except _Refused:
                 if attempt == _FOCUS_TRIES - 1:
@@ -734,17 +747,37 @@ class ComputerController:
                 await asyncio.sleep(_FOCUS_WAIT_S)
         return seen
 
-    async def _require_focus(self, backend: InputBackend, seen: _Seen) -> None:
-        """Refuse unless the keyboard focus is on ``seen``."""
-        source = self._source(backend)
-        target = await self._ask_backend(backend, source.target)
+    async def _check_focus(self, backend: InputBackend, field: _Seen | None) -> None:
+        """Before writing: never into a password field, and only into ``field`` if one was asked.
 
-        def check() -> None:
+        Without ``field``, what cannot be told (an application that exposes no focus, a system
+        with no accessibility tree) does not stop ordinary typing; a hung application does.
+        """
+        source = backend.elements
+        if source is None:
+            return
+
+        def check(target: object) -> None:
             focused = source.focused(source.root(target))
-            if focused is None or not source.same(focused, seen.handle):
+            if field is not None and (focused is None or not source.same(focused, field.handle)):
                 raise _Refused(_NOT_FOCUSED)
+            if focused is not None and source.read(focused).secure:
+                raise _Refused(_SECURE)
 
-        await self._in_tree_thread(check)
+        try:
+            target = await self._ask_backend(backend, source.target)
+
+            def told() -> None:
+                try:
+                    check(target)
+                except (ElementGone, ComputerUnavailable):
+                    if field is not None:
+                        raise
+
+            await self._in_tree_thread(told)
+        except ComputerUnavailable as error:
+            if field is not None:
+                raise ToolError(str(error)) from error
 
     async def press_key(self, agent_id: str, arguments: JsonDict) -> str:
         backend = await self._load()
@@ -760,8 +793,15 @@ class ComputerController:
         produces_text = key not in SPECIAL_KEYS and set(modifiers) <= {"shift"}
         shown = "(caractere)" if produces_text else key
         record = {"tool": "santo_screen_key", "app": app.target, **detail, "key": shown}
+        # What would put something into the field: a character, the space bar or a paste.
+        writes = produces_text or (key == "space" and set(modifiers) <= {"shift"})
+        writes = writes or (key.lower() == "v" and bool({"cmd", "ctrl"} & set(modifiers)))
         await self._send(
-            backend, app, lambda: backend.press_key(key, modifiers), record=(agent_id, record)
+            backend,
+            app,
+            lambda: backend.press_key(key, modifiers),
+            record=(agent_id, record),
+            writes=writes,
         )
         return f"Pressed {'+'.join([*modifiers, key])}."
 
@@ -905,9 +945,12 @@ class ComputerController:
         *,
         strict: bool = False,
         record: tuple[str, JsonDict] | None = None,
+        writes: bool = False,
     ) -> None:
         async with self._input_lock:
             await self._require_front(backend, app)  # again: waiting for the lock takes time
+            if writes:
+                await self._check_focus(backend, None)
             try:
                 for point in points:
                     await self._require_owner(backend, app, point, strict=strict)
@@ -1019,7 +1062,8 @@ def register_computer_tools(registry: ToolRegistry, controller: ComputerControll
         (
             "santo_screen_type",
             "Type text into the focused field, or into the element ref of your last "
-            "santo_screen_elements, which is focused first.",
+            "santo_screen_elements, which is focused first. Password fields are refused: the "
+            "person types those.",
             _schema(
                 {
                     "text": {"type": "string", "minLength": 1, "maxLength": _MAX_TEXT},

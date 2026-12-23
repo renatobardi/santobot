@@ -415,3 +415,100 @@ async def test_an_element_without_position_is_not_clicked(screen: Screen) -> Non
     with pytest.raises(ToolError, match="posição"):
         await screen.call("santo_screen_click", {"ref": ref})
     assert screen.backend.events == []
+
+
+# --- password fields ---------------------------------------------------------
+
+SECURE = "campo seguro"
+
+
+async def test_typing_into_a_secure_field_by_reference_is_refused(screen: Screen) -> None:
+    ref = await screen.ref_of("Senha")
+    with pytest.raises(ToolError, match=SECURE):
+        await screen.call("santo_screen_type", {"text": "hunter2", "ref": ref})
+    assert screen.backend.events == []
+    assert screen.ui.focus_on is None
+
+
+async def test_typing_is_refused_when_the_focused_element_is_secure(screen: Screen) -> None:
+    screen.ui.focus_on = screen.ui.password
+    with pytest.raises(ToolError, match=SECURE):
+        await screen.call("santo_screen_type", {"text": "hunter2"})
+    assert screen.backend.events == []
+    assert [kind for kind, _, _ in screen.audit.events] == ["computer.refused"]
+
+
+async def test_the_focus_moving_to_a_secure_field_stops_typing(screen: Screen) -> None:
+    screen.ui.focus_on = screen.ui.field
+    screen.backend.on_type = lambda: setattr(screen.ui, "focus_on", screen.ui.password)
+    with pytest.raises(ToolError, match=f"interrompida após 32 de 40 .*{SECURE}"):
+        await screen.call("santo_screen_type", {"text": "a" * 40})
+    assert screen.backend.events == [("type", "a" * 32)]
+
+
+async def test_a_tab_is_sent_alone_and_what_follows_is_checked(screen: Screen) -> None:
+    screen.ui.focus_on = screen.ui.field
+
+    def tab_to_password() -> None:
+        if screen.backend.events[-1] == ("type", "\t"):
+            screen.ui.focus_on = screen.ui.password
+
+    screen.backend.on_type = tab_to_password
+    with pytest.raises(ToolError, match=SECURE):
+        await screen.call("santo_screen_type", {"text": "ana\thunter2"})
+    assert screen.backend.events == [("type", "ana"), ("type", "\t")]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"key": "a"},
+        {"key": "A", "modifiers": ["shift"]},
+        {"key": "space"},
+        {"key": "v", "modifiers": ["cmd"]},
+        {"key": "v", "modifiers": ["ctrl"]},
+    ],
+)
+async def test_keys_that_write_are_refused_in_a_secure_field(
+    screen: Screen, arguments: dict[str, Any]
+) -> None:
+    screen.ui.focus_on = screen.ui.password
+    with pytest.raises(ToolError, match=SECURE):
+        await screen.call("santo_screen_key", arguments)
+    assert screen.backend.events == []
+
+
+@pytest.mark.parametrize("key", ["tab", "enter", "escape", "backspace"])
+async def test_other_keys_still_work_in_a_secure_field(screen: Screen, key: str) -> None:
+    screen.ui.focus_on = screen.ui.password
+    await screen.call("santo_screen_key", {"key": key})
+    assert screen.backend.events == [("key", key, ())]
+
+
+@pytest.mark.parametrize("why", ["nothing", "gone", "silent"])
+async def test_ordinary_typing_goes_on_when_the_focus_cannot_be_told(
+    screen: Screen, why: str
+) -> None:
+    if why != "nothing":
+        screen.ui.focus_on = screen.ui.field
+        screen.ui.field.gone = why == "gone"
+
+    def silent(n: Node) -> None:
+        if why == "silent":
+            raise ComputerUnavailable("sem resposta")
+
+    screen.ui.on_read = silent
+    await screen.call("santo_screen_type", {"text": "oi"})
+    assert screen.backend.events == [("type", "oi")]
+
+
+async def test_typing_is_refused_if_the_app_hangs_on_the_focus(
+    screen: Screen, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(elements, "CALL_TIMEOUT_S", 0.2)
+    screen.ui.focus_on = screen.ui.field
+    screen.ui.hang = threading.Event()
+    with pytest.raises(ToolError, match="não respondeu a tempo"):
+        await screen.call("santo_screen_type", {"text": "oi"})
+    screen.ui.hang.set()
+    assert screen.backend.events == []
