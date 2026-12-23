@@ -1999,3 +1999,42 @@ async def test_a_script_that_throws_is_an_error_not_a_success(
         await session.type("form", "x")
     with pytest.raises(BrowserError, match=r"refused: .*could not be acted on"):
         await session.fill([{"selector": "form", "text": "x"}])
+
+
+# --- events the page makes up do not count as the press arriving ------------------------------
+
+_MADE_UP = (
+    "setInterval(() => { for (const e of [new PointerEvent('pointerdown', {bubbles: true}), "
+    "new PointerEvent('pointerup', {bubbles: true}), "
+    "new KeyboardEvent('keydown', {bubbles: true})]) b.dispatchEvent(e) }, 1)"
+)
+
+
+async def test_made_up_events_do_not_hide_a_click_that_left(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/jumps"))
+    _after_the_hit_test(session, f"f.style.display = 'block'; {_MADE_UP}")
+    with pytest.raises(BrowserError, match=_ELSEWHERE):
+        await session.click("#b")
+
+
+async def test_made_up_events_do_not_hide_a_key_that_left(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/jumps"))
+    await session.press_key("Tab")  # to the button
+    assert session._page is not None
+    await session._page.evaluate(f"() => {{ f.style.display = 'block'; b.focus(); {_MADE_UP} }}")
+    await session._page.wait_for_timeout(300)
+    press = session._page.keyboard.press
+
+    async def racing(key: str) -> None:
+        assert session._page is not None
+        session._page.keyboard.press = press
+        await session._page.frames[1].locator("#in").focus()
+        await press(key)
+
+    session._page.keyboard.press = racing
+    with pytest.raises(BrowserError, match=_ELSEWHERE):
+        await session.press_key("Enter")

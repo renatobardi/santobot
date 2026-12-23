@@ -70,14 +70,18 @@ _DOUBT = (
 # cancel the mouse ones; they are not heard if the press went into a frame.
 _HEAR_PRESS = """function () {
   const heard = globalThis.santoPress = {};
-  const options = {capture: true, once: true};
-  addEventListener('pointerdown', event => { heard.down = event.composedPath()[0]; }, options);
-  addEventListener('pointerup', () => { heard.up = true; }, options);
+  // Only the browser's own events: a page can dispatch as many of its own as it likes.
+  addEventListener('pointerdown', event => {
+    if (event.isTrusted) heard.down ??= event.composedPath()[0];
+  }, true);
+  addEventListener('pointerup', event => { if (event.isTrusted) heard.up = true; }, true);
 }"""
 # Where the keys of one press went, as the document they were meant for saw it.
 _HEAR_KEYS = """function () {
   const heard = globalThis.santoKeys = [];
-  addEventListener('keydown', event => heard.push(event.composedPath()[0]), true);
+  addEventListener('keydown', event => {
+    if (event.isTrusted) heard.push(event.composedPath()[0]);
+  }, true);
 }"""
 _FOCUSED = "function () { return this.getRootNode().activeElement === this; }"
 _HEARD_KEYS = """function (count) {
