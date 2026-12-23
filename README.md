@@ -226,8 +226,10 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
   `/System/Library/CoreServices`, os *cryptexes* do sistema (Safari) e, sempre perguntando,
   `~/Applications`. Um app que a sua conta pode alterar sem senha (a maioria dos arrastados para
   `/Applications`) também sempre pergunta. Windows: só o que está, seguidos links e junções, em
-  `%SystemRoot%` ou *Program Files* dispensa a pergunta. Linux: entradas `.desktop`; a que está (ou
-  roda algo que está) numa pasta que você pode alterar, ou abaixo de uma, sempre pergunta; entradas
+  `%SystemRoot%` ou *Program Files* dispensa a pergunta. Linux: **só entradas `.desktop` do
+  sistema** (arquivo regular do root que você não pode alterar em nenhum nível do caminho); apps
+  instalados pelo usuário (`~/.local/share/applications`, Flatpak do usuário) **não podem ser
+  abertos por um agente**. Um programa que você pode alterar sempre pergunta; entradas
   `DBusActivatable` não são abertas e `Terminal=true` sempre pergunta. Nada dentro da pasta de um
   agente ou de `~/.santobot` é aberto. O que mudou entre a aprovação e a abertura não é aberto (no
   macOS a assinatura de código **não** é conferida).

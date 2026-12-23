@@ -30,6 +30,10 @@ class ComputerUnavailable(Exception):
     """Computer use cannot work here; the PT-BR message says how to fix it."""
 
 
+class LaunchRefused(ValueError):
+    """The application is there and is never launched: nobody is asked. The message says why."""
+
+
 def clean_name(text: str) -> str:
     """A name the system reports, with whatever could forge a line or hide text escaped."""
     return "".join(

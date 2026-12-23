@@ -45,6 +45,7 @@ from santobot.computer.backend import (
     AppInfo,
     ComputerUnavailable,
     InputBackend,
+    LaunchRefused,
     Resolved,
     ScreenWindow,
     clean_name,
@@ -420,6 +421,8 @@ class ComputerController:
             raise ToolError("bloqueado por regra")
         try:
             resolved = await self._ask_backend(backend, functools.partial(find, asked.target))
+        except LaunchRefused as error:  # never launched: there is nothing to ask a person
+            raise ToolError(str(error)) from error
         except (ComputerUnavailable, ValueError) as error:
             return None, str(error)
         for file in resolved.files:

@@ -16,6 +16,7 @@ from santobot.computer import tools
 from santobot.computer.backend import (
     AppInfo,
     ComputerUnavailable,
+    LaunchRefused,
     Resolved,
     ScreenWindow,
     WindowInfo,
@@ -1585,3 +1586,14 @@ async def test_a_denied_app_in_front_is_not_announced(rig: Rig, name: str) -> No
     with pytest.raises(ToolError, match=NOT_HERE):
         await rig.call(name, arguments)
     assert rig.audit.events[-1][2]["reason"] == "Bloqueado por regra do agente."
+
+
+async def test_what_the_backend_refuses_outright_is_not_asked_about(rig: Rig) -> None:
+    def refuse(identifier: str) -> Resolved:
+        raise LaunchRefused("o SantoBot só abre apps instalados no sistema")
+
+    rig.backend.resolve_app = refuse  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match=r"^não foi possível abrir este app$"):
+        await rig.call("santo_app_open", {"app": "com.apple.Notes"})
+    assert rig.gate.calls == []
+    assert rig.audit.events[-1][2]["reason"] == "o SantoBot só abre apps instalados no sistema"

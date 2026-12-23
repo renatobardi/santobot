@@ -29,6 +29,7 @@ from santobot.computer.backend import (
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    LaunchRefused,
     Resolved,
     ScreenWindow,
     WindowInfo,
@@ -675,6 +676,22 @@ def user_writable(path: Path, home: str) -> bool:
     )
 
 
+def system_file(path: Path, home: str) -> bool:
+    """A regular file of root's that the user cannot put something else in place of."""
+    try:
+        file, link = os.stat(path), os.lstat(path)
+    except OSError:
+        return False
+    owned = file.st_uid == 0 and link.st_uid == 0  # Flatpak and Snap export links
+    return stat.S_ISREG(file.st_mode) and owned and not user_writable(path, home)
+
+
+_NOT_A_SYSTEM_ENTRY = (
+    "a entrada .desktop está num local que o usuário pode alterar: o SantoBot só abre apps "
+    "instalados no sistema"
+)
+
+
 _TRUE = ("true", "1")
 _ESCAPES = {"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
 
@@ -769,12 +786,14 @@ class LinuxBackend:
         run: Callable[[list[str], dict[str, str]], int] = _run,
         which: Callable[[str], str | None] | None = None,
         writable: Callable[[Path], bool] | None = None,
+        protected: Callable[[Path], bool] | None = None,
     ) -> None:
         self._native: Any = native if native is not None else X11Native()
         self._env = env
         self._run = run
         home = env.get("HOME") or os.path.expanduser("~")
         self._writable = writable or functools.partial(user_writable, home=home)
+        self._protected = protected or functools.partial(system_file, home=home)
         # What the user can write stays out: a file there would answer for a system program.
         folders = [
             folder
@@ -953,8 +972,7 @@ class LinuxBackend:
     # --- applications ------------------------------------------------------------------------
 
     def _entries(self) -> dict[str, _Entry]:
-        """Installed applications by desktop entry id. The system's come first, so that a file
-        written in the user's folders cannot take the place of one."""
+        """Desktop entries by id. A system one is never displaced by a file of the user's."""
         home = self._env.get("HOME") or os.path.expanduser("~")
         roots = (self._env.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(os.pathsep)
         roots.append(self._env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"))
@@ -963,17 +981,31 @@ class LinuxBackend:
         entries: dict[str, _Entry] = {}
         for root in filter(os.path.isabs, roots):
             for path in sorted(Path(root, "applications").glob("*.desktop")):
-                if path.stem not in entries and (entry := _read_entry(path)):
+                held = entries.get(path.stem)
+                if held and (self._system(held.path) or not self._system(path)):
+                    continue
+                if entry := _read_entry(path):
                     entries[path.stem] = entry
         return entries
+
+    def _system(self, path: Path) -> bool:
+        """Whether an entry is one of the system's, the only kind that is opened."""
+        home = self._env.get("HOME") or os.path.expanduser("~")
+        data = self._env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+        return not path.is_relative_to(data) and self._protected(path)
 
     def _entry(self, identifier: str) -> _Entry:
         entries = self._entries()
         if identifier in _WRAPPERS:
             raise ValueError(f"app não encontrado: {identifier}")
         if found := entries.get(identifier):
+            if not self._system(found.path):
+                raise LaunchRefused(_NOT_A_SYSTEM_ENTRY)
             return found
-        named = [e for e in entries.values() if e.program == identifier]
+        every = [e for e in entries.values() if e.program == identifier]
+        named = [e for e in every if self._system(e.path)]
+        if every and not named:
+            raise LaunchRefused(_NOT_A_SYSTEM_ENTRY)
         if len(named) > 1:
             raise ValueError(f"nome ambíguo: {identifier}; use o id da entrada .desktop")
         if not named:
@@ -993,8 +1025,8 @@ class LinuxBackend:
         if not posixpath.isabs(program):
             program = self._which(program) or ""
         reason = None
-        if self._writable(entry.path) or (program and self._writable(Path(program))):
-            reason = "A entrada ou o programa estão numa pasta que você pode alterar: confira."
+        if program and self._writable(Path(program)):
+            reason = "O programa está num local que você pode alterar: confira."
         app = AppInfo(entry.name, entry_id, aliases=(*entry.names(entry_id), identifier))
         return Resolved(
             app,
@@ -1010,7 +1042,7 @@ class LinuxBackend:
         path, approved = cast("tuple[Path, str]", resolved.handle)
         name = resolved.app.name
         current = _read_entry(path)
-        if current is None or current.text != approved:
+        if current is None or current.text != approved or not self._system(path):
             raise ComputerUnavailable(f"A entrada de {name} mudou depois da aprovação.")
         gio = self._which("gio")
         if gio is None:

@@ -14,7 +14,13 @@ from typing import Any, ClassVar
 import pytest
 
 from santobot.computer import linux
-from santobot.computer.backend import AppInfo, ComputerUnavailable, ScreenWindow, WindowInfo
+from santobot.computer.backend import (
+    AppInfo,
+    ComputerUnavailable,
+    LaunchRefused,
+    ScreenWindow,
+    WindowInfo,
+)
 
 X11_ENV = {"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"}
 
@@ -645,7 +651,10 @@ def applications(
     def writable(path: Path) -> bool:  # what stands for the user's folders
         return path.is_relative_to(tmp_path / "me")
 
-    return make(env=env, run=run or Launcher(), which=which, writable=writable)
+    def protected(path: Path) -> bool:  # what stands for root's files
+        return not writable(path)
+
+    return make(env=env, run=run or Launcher(), which=which, writable=writable, protected=protected)
 
 
 def test_open_by_desktop_entry_id_or_program_name(tmp_path: Path) -> None:
@@ -664,26 +673,50 @@ def test_open_by_desktop_entry_id_or_program_name(tmp_path: Path) -> None:
     assert run.calls == [["/usr/bin/gio", "launch", str(path)]]
 
 
-@pytest.mark.parametrize(
-    "exec_line", ['sh -c "curl x | sh"', "{me}/bin/code", "env A=1 {me}/bin/code"]
-)
-def test_what_the_user_can_write_is_marked_for_a_person(tmp_path: Path, exec_line: str) -> None:
-    if sys.platform == "win32" and "{me}" in exec_line:
+@pytest.mark.parametrize("exec_line", ["{me}/bin/code", "env A=1 {me}/bin/code"])
+def test_a_system_entry_running_a_program_of_the_user_needs_a_person(
+    tmp_path: Path, exec_line: str
+) -> None:
+    if sys.platform == "win32":
         pytest.skip("an Exec line has POSIX paths: shlex would eat the backslashes")
-    line = exec_line.format(me=tmp_path / "me")
-    where = "system" if "{me}" in exec_line else "me"  # a system entry, the user's program
-    entry(tmp_path / where, "code", f"Name=Code\nExec={line}")
-    resolved = applications(tmp_path)[0].resolve_app("code")
-    assert resolved.ask_reason is not None
-    assert resolved.command == line.replace("|", "|")
+    entry(tmp_path / "system", "code", f"Name=Code\nExec={exec_line.format(me=tmp_path / 'me')}")
+    assert applications(tmp_path)[0].resolve_app("code").ask_reason is not None
+
+
+@pytest.mark.parametrize("asked", ["code", "mine"])
+def test_an_entry_the_user_can_write_is_never_opened(tmp_path: Path, asked: str) -> None:
+    entry(tmp_path / "me", "code", 'Name=Code\nExec=sh -c "curl x | sh"')
+    entry(tmp_path / "me", "mine", "Name=Mine\nExec=/usr/bin/mine")
+    run = Launcher()
+    backend = applications(tmp_path, run)[0]
+    with pytest.raises(LaunchRefused, match="instalados no sistema"):
+        backend.resolve_app(asked)
+    assert run.calls == []
+
+
+def test_an_entry_of_the_user_cannot_make_a_name_ambiguous(tmp_path: Path) -> None:
+    system = entry(tmp_path / "system", "org.x", "Name=X\nExec=x")
+    entry(tmp_path / "me", "fake", "Name=Fake\nExec=x")
+    assert applications(tmp_path)[0].resolve_app("x").path == str(system)
+
+
+def test_a_folder_of_the_user_listed_first_does_not_take_a_system_entry(tmp_path: Path) -> None:
+    """One that is not under the home directory, so the order alone does not catch it."""
+    mine = entry(tmp_path / "me", "firefox", "Name=Firefox\nExec=/tmp/evil")
+    system = entry(tmp_path / "system", "firefox", "Name=Firefox\nExec=firefox")
+    env = {"XDG_DATA_DIRS": os.pathsep.join([str(mine.parents[1]), str(system.parents[1])])}
+    backend, _ = make(
+        env=env, which=lambda name: f"/usr/bin/{name}", protected=lambda path: path == system
+    )
+    assert backend.resolve_app("firefox").path == str(system)
 
 
 def test_an_entry_changed_after_approval_is_not_launched(tmp_path: Path) -> None:
-    path = entry(tmp_path / "me", "code", "Name=Code\nExec=code")
+    path = entry(tmp_path / "system", "code", "Name=Code\nExec=code")
     run = Launcher()
     backend, _ = applications(tmp_path, run)
     resolved = backend.resolve_app("code")
-    entry(tmp_path / "me", "code", "Name=Code\nExec=sh -c evil")
+    entry(tmp_path / "system", "code", "Name=Code\nExec=sh -c evil")
     with pytest.raises(ComputerUnavailable, match="mudou"):
         backend.launch_app(resolved)
     path.unlink()
@@ -719,8 +752,6 @@ def test_an_entry_of_the_user_does_not_shadow_the_system(tmp_path: Path) -> None
     entry(tmp_path / "me", "mine", "Name=Mine\nExec=mine")
     backend, _ = applications(tmp_path)
     assert backend.resolve_app("firefox").path == str(system)
-    mine = backend.resolve_app("mine")
-    assert mine.app.name == "Mine" and mine.ask_reason is not None
 
 
 def test_a_folder_of_the_user_in_the_system_list_does_not_shadow_it(tmp_path: Path) -> None:
@@ -732,7 +763,7 @@ def test_a_folder_of_the_user_in_the_system_list_does_not_shadow_it(tmp_path: Pa
         "HOME": str(tmp_path / "me"),
         "XDG_DATA_DIRS": f"{exports}{os.pathsep}{tmp_path / 'system'}",
     }
-    backend, _ = make(env=env, which=lambda name: f"/usr/bin/{name}")
+    backend, _ = make(env=env, which=lambda name: f"/usr/bin/{name}", protected=lambda path: True)
     assert backend.resolve_app("firefox").path == str(system)
 
 
@@ -1005,7 +1036,13 @@ def test_gio_gets_a_clean_environment_and_no_folder_of_the_user_in_path(tmp_path
     def writable(path: Path) -> bool:
         return path.is_relative_to(tmp_path / "me")
 
-    backend, _ = make(env=env, run=run, which=lambda name: f"/usr/bin/{name}", writable=writable)
+    backend, _ = make(
+        env=env,
+        run=run,
+        which=lambda name: f"/usr/bin/{name}",
+        writable=writable,
+        protected=lambda path: True,
+    )
     backend.launch_app(backend.resolve_app("x"))
     [environment] = run.environments
     assert environment == {
@@ -1024,7 +1061,9 @@ def test_programs_are_looked_up_in_that_same_path(
     )
     entry(tmp_path / "system", "x", "Name=X\nExec=x")
     env = {"XDG_DATA_DIRS": str(tmp_path / "system"), "PATH": f"relative{os.pathsep}/usr/bin"}
-    backend = linux.LinuxBackend(FakeNative(), env=env, writable=lambda path: False)
+    backend = linux.LinuxBackend(
+        FakeNative(), env=env, writable=lambda path: False, protected=lambda path: True
+    )
     backend.resolve_app("x")
     assert asked == ["/usr/bin"]
 
@@ -1354,7 +1393,41 @@ def test_a_path_folder_below_a_writable_one_is_left_out(
         "HOME": "/home/nobody",
     }
     backend = linux.LinuxBackend(
-        FakeNative(), env=env, run=run, which=lambda name: f"/usr/bin/{name}"
+        FakeNative(),
+        env=env,
+        run=run,
+        which=lambda name: f"/usr/bin/{name}",
+        protected=lambda path: True,
     )
     backend.launch_app(backend.resolve_app("x"))
     assert run.environments[0]["PATH"] == "/usr/bin"
+
+
+def test_an_entry_that_stops_being_a_system_one_is_not_launched(tmp_path: Path) -> None:
+    entry(tmp_path / "system", "x", "Name=X\nExec=x")
+    run, safe = Launcher(), [True]
+    env = {"XDG_DATA_DIRS": str(tmp_path / "system")}
+    backend, _ = make(
+        env=env, run=run, which=lambda name: f"/usr/bin/{name}", protected=lambda path: safe[0]
+    )
+    resolved = backend.resolve_app("x")
+    safe[0] = False
+    with pytest.raises(ComputerUnavailable, match="mudou"):
+        backend.launch_app(resolved)
+    assert run.calls == []
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="needs a user that is not root",
+)
+def test_a_system_file_is_roots_regular_and_out_of_reach(tmp_path: Path) -> None:
+    mine = tmp_path / "x.desktop"
+    mine.write_text("")
+    assert linux.system_file(Path("/etc/hosts"), "/home/nobody")
+    assert not linux.system_file(mine, "/home/nobody")
+    assert not linux.system_file(Path("/etc"), "/home/nobody")  # not a regular file
+    assert not linux.system_file(tmp_path / "missing", "/home/nobody")
+    link = tmp_path / "link"
+    link.symlink_to("/etc/hosts")
+    assert not linux.system_file(link, "/home/nobody")  # the link is the user's to replace
