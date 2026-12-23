@@ -55,10 +55,11 @@ _STATES = (
 
 TYPED_BY_PERSON = "password fields are typed by the person, not by the agent"
 OUTSIDE = "a frame outside the approved sites"
-_FRAME_OWNERS = frozenset(("IFRAME", "FRAME", "OBJECT", "EMBED"))
 # A field with one of these, or of type password, holds what only the person may type and see.
 _AUTOCOMPLETE = frozenset(("current-password", "new-password"))
-_ONLY_THEIRS = r"""const secret = node => node?.tagName === 'INPUT' && (node.type === 'password'
+# Never by tag name: a prefix (``x:input``) or an XHTML document changes how it reads.
+_ONLY_THEIRS = r"""const secret = node => node instanceof HTMLInputElement
+  && (node.type === 'password'
   || /(^|\s)(current|new)-password(\s|$)/i.test(node.getAttribute('autocomplete') || ''));"""
 _IS_SECRET = "function () {" + _ONLY_THEIRS + " return secret(this); }"
 
@@ -210,6 +211,14 @@ def _box(quad: list[float], left: float, top: float) -> dict[str, float]:
         "width": max(xs) - min(xs),
         "height": max(ys) - min(ys),
     }
+
+
+def _holds_frame(node: dict[str, Any], own: str) -> bool:
+    """Whether a frame hangs from the node of a document of frame ``own``, whatever its name.
+
+    A document's root element carries the id of its own frame.
+    """
+    return "contentDocument" in node or node.get("frameId", own) != own
 
 
 def _attributes(node: dict[str, Any]) -> dict[str, str]:
@@ -532,14 +541,13 @@ class References:
                         frame == root or self._in_scope(frames[frame][1])
                     ):
                         continue  # nothing is read from it
-                    name = node["nodeName"].upper()
-                    if name == "INPUT":
+                    if node.get("localName") == "input":
                         loader = frames[frame][1]["loaderId"]
                         if await self._shows_secret(session, frame, loader, node):
                             revealed.extend(await self._places(session, node, cdp, sessions))
-                    if name not in _FRAME_OWNERS or "frameId" not in node:
+                    if not _holds_frame(node, frame):
                         continue
-                    child = node["frameId"]
+                    child = node.get("frameId", "")
                     if child not in frames and not attached:
                         attached = True
                         frames |= await self._remote_frames(context, page, sessions)
@@ -554,7 +562,7 @@ class References:
 
     def _note(self, loader: str, node: dict[str, Any]) -> bool:
         """Whether the DOM node is a password field, remembering it if it is one now."""
-        if node.get("nodeName", "").upper() != "INPUT":
+        if node.get("localName") != "input":
             return False
         secret = (loader, node["backendNodeId"])
         attributes = _attributes(node)
@@ -604,9 +612,9 @@ class References:
         try:
             while True:
                 node = await self._focused(frames[frame][0], frame)
-                if node.get("nodeName", "").upper() not in _FRAME_OWNERS or "frameId" not in node:
+                if not _holds_frame(node, frame):
                     return self._note(frames[frame][1]["loaderId"], node)
-                frame = node["frameId"]
+                frame = node.get("frameId", "")
                 if frame not in frames:
                     frames |= await self._remote_frames(context, page, sessions)
                 if frame not in frames or not self._in_scope(frames[frame][1]):

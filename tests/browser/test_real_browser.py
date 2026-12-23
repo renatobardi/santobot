@@ -209,6 +209,24 @@ def site() -> Iterator[Site]:
                 "for(let i=0;i<600;i++){n=n.appendChild(document.createElement('div'))}"
                 "n.innerHTML='bottom <input id=q aria-label=Deep>'</script>"
             )
+            xhtml = "const x = name => document.createElementNS("
+            xhtml += "'http://www.w3.org/1999/xhtml', 'x:' + name);"
+            pages["/prefixed"] = (
+                f"<title>Prefixed</title><body><script>{xhtml}"
+                "const i = x('input'); i.type='password'; i.id='p'; i.value='hunter2';"
+                "i.setAttribute('aria-label','Secret'); document.body.appendChild(i);"
+                "</script>"
+            )
+            pages["/prefixedframe"] = (
+                f"<title>Prefixed</title><body><script>{xhtml}"
+                f"const f = x('iframe'); f.src='{state.other('/inner?away')}';"
+                "document.body.appendChild(f)</script>"
+            )
+            pages["/sly.xhtml"] = (
+                "<html xmlns='http://www.w3.org/1999/xhtml'><body>"
+                "<input id='sly' aria-label='Sly' onfocus=\"this.type='password'\"/>"
+                "</body></html>"
+            )
             pages["/frames"] = (
                 "<title>Frames</title><iframe src='/inner'></iframe>"
                 f"<iframe src='{state.other('/inner?away')}'></iframe>"
@@ -222,7 +240,8 @@ def site() -> Iterator[Site]:
             pages["/private"] = pages["/private?box"] = "<button>TOPSECRET</button>"
             body = pages.get(self.path, "<title>Other</title>other page").encode()
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            kind = "application/xhtml+xml" if self.path.endswith(".xhtml") else "text/html"
+            self.send_header("Content-Type", f"{kind}; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1217,3 +1236,37 @@ async def test_a_page_that_cannot_be_looked_through_can_be_left(
     session._refs.survey = noting  # type: ignore[method-assign]
     await actions[leave]()
     assert len(calls) == 1  # only of the page arrived at, never of the one being left
+
+
+# --- an element is what it is, whatever it is called ----------------------------------------
+
+
+@pytest.mark.parametrize("by", ["selector", "ref"])
+@pytest.mark.parametrize(("path", "name"), [("/prefixed", "Secret"), ("/sly.xhtml", "Sly")])
+async def test_a_password_field_under_another_name_takes_no_text(
+    site: Site, session: BrowserSession, path: str, name: str, by: str
+) -> None:
+    await session.goto(site.ok(path))
+    tree = (await session.accessibility_tree()).text
+    assert "hunter" not in tree
+    ref = _ref(tree, "textbox", name)
+    with pytest.raises(BrowserError, match=_PASSWORD):
+        if by == "ref":
+            await session.type_ref(ref, "guess")
+        else:
+            await session.type(f"[aria-label={name}]", "guess")
+    assert "guess" not in await _values(session)
+
+
+async def test_a_frame_under_another_name_is_still_a_frame(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/prefixedframe"))
+    assert session._page is not None
+    away = session._page.frames[1]
+    await away.locator("button").focus()
+    with pytest.raises(BrowserError, match="frame outside the approved sites"):
+        await session.press_key("Enter")
+    assert await away.locator("button").inner_text() == "Press"
+    with pytest.raises(BrowserError, match="frame outside the approved sites"):
+        await session.screenshot()
