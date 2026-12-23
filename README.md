@@ -219,7 +219,17 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
   Atalhos de sistema e cantos da tela são recusados.
 - **Abrir e trocar de app**: só por identificador (bundle id, `.exe`, id de entrada `.desktop` ou
   nome do programa), nunca caminho, URL ou argumentos. Sem regra `Open(…)`, abrir pede aprovação
-  **a cada vez**, e essa aprovação não libera controlar o app.
+  **a cada vez**, e essa aprovação não libera controlar o app. O app é resolvido uma vez só: o
+  pedido mostra o caminho (no Linux, também a linha `Exec=`) e é esse que abre. Toda recusa volta
+  ao agente com a mesma frase, para não revelar o que há na máquina; o motivo fica na auditoria.
+- **De onde se abre**: macOS, só `/Applications`, `/System/Applications`,
+  `/System/Library/CoreServices` e, sempre perguntando, `~/Applications`; Windows, *App Paths* do
+  registro da máquina, `System32` e `%SystemRoot%`, e o que só o registro do usuário aponta sempre
+  pergunta; Linux, entradas `.desktop`, e a que está (ou roda algo que está) numa pasta que você
+  pode alterar sempre pergunta. Nada dentro da pasta de um agente ou de `~/.santobot` é aberto.
+- **Ambiente do app aberto**: só uma lista fixa de variáveis (`LAUNCH_ENVIRONMENT` de cada
+  backend: casa, usuário, `PATH`, idioma, sessão gráfica); nenhuma chave ou `SANTOBOT_*`.
+- **Arrasto**: o app da frente e o dono de cada ponto são conferidos de novo a cada passo.
 - **Sempre perguntam**, em qualquer modo e apesar de regras allow, com o aviso "equivale a dar um
   shell": terminais e shells, editores de script e automação, lançadores (inclusive Finder e
   Explorer), ajustes do sistema, cofres de senha e o que encerra a sessão (`logoff.exe`,
@@ -231,8 +241,7 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
   mudarem durante a captura, é recusada. As coordenadas das outras ferramentas são pixels dessa
   imagem. Janelas translúcidas, cantos arredondados e desfoque podem deixar ver algo de trás.
 - **Listar janelas**: só de apps liberados; títulos passam pela redação de segredos.
-- **macOS**: exige Acessibilidade e Gravação de Tela. **Windows**: apps abertos vêm de *App Paths*
-  ou `System32`. **Linux**: só X11 (libX11, libXtst/XTEST, `gio` para abrir apps); **Wayland não é
+- **macOS**: exige Acessibilidade e Gravação de Tela. **Linux**: só X11 (libX11, libXtst/XTEST, `gio` para abrir apps); **Wayland não é
   suportado**; a captura cobre a tela X inteira, com todos os monitores.
 
 ## Desenvolvimento
@@ -283,8 +292,8 @@ Segurança — riscos residuais aceitos nesta versão:
   com parcimônia. Liberar terminal ou lançador de programas equivale a liberar o shell.
 - **Tela no Linux**: o dono de uma janela vem de `_NET_WM_PID`, que o próprio app declara — um app X11
   hostil pode se passar por outro. Janela remota (`ssh -X`) pode ser atribuída a um processo local.
-  Apps Java, Flatpak, Snap ou Python aparecem pelo nome do executável (`java`, `python3`…), e
-  `App(python3)` libera todos eles. Digitar caracteres fora do layout remapeia uma tecla livre.
+  Apps Java, Flatpak, Snap ou Python aparecem pelo nome do executável (`java`, `python3`…): uma
+  regra `App(java)` libera todos eles (os de Python sempre perguntam). Digitar caracteres fora do layout remapeia uma tecla livre.
 - **Token da bridge** fica no ambiente do processo MCP: outro processo do mesmo usuário pode lê-lo.
   Ele é trocado a cada início, revogado ao parar e só vale enquanto o agente tem tarefa em execução.
 - **Regras de shell** são análise de texto: expansão de chaves (`{a,b}`), escapes `$'\x..'` e
