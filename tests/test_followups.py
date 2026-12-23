@@ -56,8 +56,9 @@ class Box(Rig):
     def person_turn(self, agent_id: str = "ana") -> None:
         """The agent is now working on something the human asked."""
         self.idle(agent_id)
-        self.queue.enqueue(agent_id, "do humano")
-        self.run_next(agent_id)
+        task = self.queue.enqueue(agent_id, "do humano")
+        # Not claim_next: fired follow-ups may be waiting ahead of it in the queue.
+        self.db.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task.id,))
 
     def run_next(self, agent_id: str = "ana") -> Task:
         self.idle(agent_id)
