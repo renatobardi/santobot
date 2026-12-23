@@ -499,7 +499,8 @@ class ComputerController:
         detail = {"key": key, "modifiers": list(modifiers)}
         app = await self._authorize(agent_id, backend, "santo_screen_key", detail)
         # A lone character may be part of a password typed key by key.
-        shown = key if key in SPECIAL_KEYS or modifiers else "(caractere)"
+        produces_text = key not in SPECIAL_KEYS and set(modifiers) <= {"shift"}
+        shown = "(caractere)" if produces_text else key
         record = {"tool": "santo_screen_key", "app": app.target, **detail, "key": shown}
         await self._send(
             backend, app, lambda: backend.press_key(key, modifiers), record=(agent_id, record)

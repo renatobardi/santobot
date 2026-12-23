@@ -1329,6 +1329,16 @@ async def test_slow_lookups_run_outside_the_event_loop(rig: Rig, threaded: bool)
         ),
         # A password may be typed key by key: the character is not kept.
         ("santo_screen_key", {"key": "s"}, {"key": "(caractere)", "modifiers": []}),
+        (
+            "santo_screen_key",
+            {"key": "S", "modifiers": ["shift"]},
+            {"key": "(caractere)", "modifiers": ["shift"]},
+        ),
+        (
+            "santo_screen_key",
+            {"key": "tab", "modifiers": ["shift"]},
+            {"key": "tab", "modifiers": ["shift"]},
+        ),
     ],
 )
 async def test_each_older_action_has_one_audit_event(
