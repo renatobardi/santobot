@@ -86,7 +86,8 @@ a menos que precise dela.
 
 Com ela, outro terminal, um script ou um atalho pode pedir coisas a um agente:
 `santobot agents`, `santobot run <agente> "<pedido>"`, `santobot status <pedido>`,
-`santobot routine list [<agente>]`, `santobot routine run <id>` e `santobot approvals`. Todos aceitam
+`santobot routine list [<agente>]`, `santobot routine run <id>`, `santobot approvals` e
+`santobot ask-screen <agente>`. Todos aceitam
 `--json`.
 
 Pedir e esperar o resultado num script de build (`-` lê o pedido da entrada padrão):
@@ -115,6 +116,11 @@ entrada sintética recente);
 
 Antes de mandar a credencial, o comando exige que o servidor prove que a conhece
 (`/api/v1/hello`): um programa que tenha ocupado a porta de um SantoBot encerrado não a recebe.
+
+`santobot ask-screen <agente>` serve para um atalho do sistema que você configure (o SantoBot não
+registra atalho global): abre o agente no navegador padrão, com o botão **Perguntar sobre a tela**
+em foco. O comando não captura nada — quem captura é você, no botão. O endereço não leva chave: só
+funciona no navegador que já entrou pelo link do `serve`.
 
 O pedido entra como seu (origem `cli` na auditoria). A linha de comando não aprova, não muda
 permissões e não cria nem exclui nada. O `serve --scripts` grava a credencial em
