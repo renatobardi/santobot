@@ -58,8 +58,11 @@ class FakeElements:
     def root(self, target: object) -> object:
         return self.top
 
-    def foreign(self, app: AppInfo) -> Callable[[int | None], bool]:
-        return lambda owner: owner == 666
+    def foreign(
+        self, app: AppInfo, denied: Callable[[AppInfo], bool] = lambda owner: False
+    ) -> Callable[[int | None], bool]:
+        helper = AppInfo("Helper", "com.example.helper")
+        return lambda owner: owner == 666 or (owner == 777 and denied(helper))
 
     def read(self, handle: object) -> Element:
         assert isinstance(handle, Node)
@@ -817,3 +820,25 @@ async def test_content_of_another_application_is_left_out(screen: Screen) -> Non
     assert "alheio" not in text and "segredo" not in text and "Enviar" not in text
     assert inside not in screen.ui.read_nodes
     assert '"Salvar"' in text
+
+
+async def test_what_a_deny_rule_covers_is_left_out(screen: Screen) -> None:
+    screen.ui.window.children.append(node("button", "Do auxiliar", actionable=True, owner=777))
+    assert '"Do auxiliar"' in await screen.tree()
+    screen.gate.denied.add("com.example.helper")
+    text = await screen.tree()
+    assert "Do auxiliar" not in text and "conteúdo de outro app omitido" in text
+
+
+async def test_the_policy_is_asked_on_the_event_loop(screen: Screen) -> None:
+    threads: list[threading.Thread] = []
+    real = screen.gate.denies
+
+    def denies(agent_id: str, action: Any) -> bool:
+        threads.append(threading.current_thread())
+        return real(agent_id, action)
+
+    screen.gate.denies = denies  # type: ignore[method-assign]
+    screen.ui.window.children.append(node("button", "x", actionable=True, owner=777))
+    await screen.tree()
+    assert threads and set(threads) == {threading.main_thread()}

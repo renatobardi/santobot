@@ -333,6 +333,7 @@ class ComputerController:
             raise ToolError(str(error)) from error
 
         place = self._placer(agent_id)
+        denied = self._denied(agent_id)
 
         def read() -> tuple[str, dict[str, _Seen]]:
             if seen is None:
@@ -340,7 +341,7 @@ class ComputerController:
             else:
                 _current(source, seen)
                 top = seen.handle
-            walked = elements.walk(source, top, source.foreign(app))
+            walked = elements.walk(source, top, source.foreign(app, denied))
             text, refs = elements.render(*walked, place, self._refs)
             found = {r: _Seen(n.handle, *_identity(n.element)) for r, n in refs.items()}
             return text, found
@@ -349,6 +350,19 @@ class ComputerController:
         await self._require_front(backend, app)
         self._trees[agent_id] = _Tree(app, refs)
         return text
+
+    def _denied(self, agent_id: str) -> Callable[[AppInfo], bool]:
+        """For a worker thread: the policy is read and audited on the event loop."""
+        loop = asyncio.get_running_loop()
+
+        async def ask(owner: AppInfo) -> bool:
+            return self._gate.denies(agent_id, _app_action(owner))
+
+        def denied(owner: AppInfo) -> bool:
+            asked = asyncio.run_coroutine_threadsafe(ask(owner), loop)
+            return asked.result(timeout=elements.CALL_TIMEOUT_S)
+
+        return denied
 
     def _placer(self, agent_id: str) -> elements.Place:
         """Positions in the pixels of the last screenshot, as the coordinates of other tools."""

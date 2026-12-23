@@ -730,9 +730,12 @@ class WindowsElements:
     def root(self, target: object) -> object:
         return self._native.uia_from_window(target)
 
-    def foreign(self, app: AppInfo) -> Callable[[int | None], bool]:
+    def foreign(
+        self, app: AppInfo, denied: Callable[[AppInfo], bool]
+    ) -> Callable[[int | None], bool]:
         """A process is another application if it has windows of its own: helpers that draw
-        inside the application's window, such as web views and renderers, have none."""
+        inside the application's window, such as web views and renderers, have none. What a
+        deny rule covers is left out whatever it is."""
         own = app.target.casefold()
         applications: set[str] = set()
 
@@ -740,6 +743,8 @@ class WindowsElements:
             name = None if pid is None else self._native.process_of(pid)
             if name is None or name.casefold() == own:
                 return False
+            if denied(_app(name)):
+                return True
             if not applications:
                 applications.update(exe.casefold() for _, exe, _ in self._native.windows())
             return name.casefold() in applications

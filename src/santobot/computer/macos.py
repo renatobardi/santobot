@@ -337,13 +337,25 @@ class PyObjCNative:
             return None
         return app.localizedName(), app.bundleIdentifier(), int(app.processIdentifier())
 
-    def application_of(self, pid: int) -> str | None:
-        """Bundle id or name of the application ``pid`` is; ``None`` if it is not one."""
+    def process_app(self, pid: int) -> tuple[str, str | None, str | None, bool] | None:
+        """(name, bundle id, bundle path, whether a person would call it an application)."""
         app = self._appkit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
-        if app is None or app.activationPolicy() == _PROHIBITED:
+        if app is None:
             return None
-        found = app.bundleIdentifier() or app.localizedName()
-        return None if found is None else str(found)
+        bundle_id, name, url = app.bundleIdentifier(), app.localizedName(), app.bundleURL()
+        return (
+            str(name or bundle_id or pid),
+            None if bundle_id is None else str(bundle_id),
+            None if url is None else str(url.path()),
+            app.activationPolicy() != _PROHIBITED,
+        )
+
+    def bundle_path(self, bundle_id: str) -> str | None:
+        """Where the running application of that id is."""
+        running = self._appkit.NSRunningApplication
+        apps = running.runningApplicationsWithBundleIdentifier_(bundle_id)
+        url = apps[0].bundleURL() if apps else None
+        return None if url is None else str(url.path())
 
     def ax_application(self, pid: int) -> Any:
         services = self._services
@@ -423,7 +435,15 @@ AX_TIMEOUT_S = 1.0
 _AX_OK, _AX_INVALID, _AX_CANNOT, _AX_UNSUPPORTED, _AX_NO_VALUE = 0, -25202, -25204, -25205, -25212
 _SECURE_FIELD = "AXSecureTextField"
 # Parts of the system that show inside an application's window: web content, open and save panels.
-_SYSTEM_HELPERS = ("com.apple.webkit.", "com.apple.appkit.xpc.")
+# Named one by one: any process may claim an id under these prefixes.
+_SYSTEM_HELPERS = frozenset(
+    [
+        "com.apple.webkit.webcontent",
+        "com.apple.webkit.networking",
+        "com.apple.webkit.gpu",
+        "com.apple.appkit.xpc.openandsavepanelservice",
+    ]
+)
 _PROHIBITED = 2  # NSApplicationActivationPolicy of what is not an application to a person
 _SILENT = "O app não respondeu à leitura de acessibilidade."
 _PRESSABLE = frozenset(
@@ -489,24 +509,46 @@ class MacElements:
         secure = _SECURE_FIELD in (role, self._get(handle, "AXSubrole", strict=True))
         return str(role), secure
 
-    def foreign(self, app: AppInfo) -> Callable[[int | None], bool]:
+    def foreign(
+        self, app: AppInfo, denied: Callable[[AppInfo], bool]
+    ) -> Callable[[int | None], bool]:
         """A process is another application if the system lists it as one (in the Dock or as an
-        agent) under another identity: background helpers, such as web content processes and
-        XPC services, are not."""
+        agent) and it is neither a known part of the system nor a part of ``app``. What a deny
+        rule covers is left out whatever it is."""
         own = app.target.casefold()
         known: dict[int, bool] = {}
+
+        def judge(pid: int) -> bool:
+            found = self._native.process_app(pid)
+            if found is None:
+                return False
+            name, bundle_id, path, regular = found
+            identity = (bundle_id or name).casefold()
+            if identity == own:
+                return False
+            aliases = () if bundle_id is None else self._native.other_names(bundle_id)
+            if denied(AppInfo(name, bundle_id, aliases=tuple(aliases))):
+                return True
+            # Background processes, web content ones among them, are not applications.
+            if not regular or identity in _SYSTEM_HELPERS:
+                return False
+            # An id under the application's own is anyone's to claim: its place is not.
+            return not (identity.startswith(f"{own}.") and self._inside_bundle(path, app))
 
         def other(pid: int | None) -> bool:
             if pid is None:
                 return False
             if pid not in known:
-                found = self._native.application_of(pid)
-                name = own if found is None else str(found).casefold()
-                part = name == own or name.startswith((f"{own}.", *_SYSTEM_HELPERS))
-                known[pid] = not part
+                known[pid] = judge(pid)
             return known[pid]
 
         return other
+
+    def _inside_bundle(self, path: str | None, app: AppInfo) -> bool:
+        bundle = None if app.bundle_id is None else self._native.bundle_path(app.bundle_id)
+        if path is None or bundle is None:
+            return False
+        return _inside(self._native.real_path(path), self._native.real_path(bundle))
 
     def secure(self, handle: object) -> bool:
         return self._kind(handle)[1]
