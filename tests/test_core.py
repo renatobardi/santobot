@@ -552,3 +552,10 @@ async def test_routines_hear_the_channels_and_each_other(core: Core) -> None:
     async with asyncio.timeout(5):
         while [r.status for r in core.routines.runs(second.id)] != ["done"]:  # noqa: ASYNC110
             await asyncio.sleep(0.01)
+
+
+async def test_a_takeover_waits_for_the_screen_tools(tmp_path: Path) -> None:
+    core = build_core(tmp_path / "home", bridge_url="http://127.0.0.1:45678", env={})
+    assert core.browser.screen_settled == core.computer.settle
+    core.computer.held("nobody")  # asks the browser who has it
+    await core.stop()

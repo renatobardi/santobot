@@ -663,7 +663,10 @@ async def take_browser(request: Request, core: CoreDep, agent_id: str, page: Tex
     except BrowserUnavailable as exc:
         error = str(exc)
     except BrowserError:  # in English, and about a page
-        error = "Não foi possível assumir o navegador: ele não respondeu. Tente de novo."
+        error = (
+            "Não foi possível assumir o navegador: ele não respondeu, ou uma ação do agente "
+            "ainda não terminou. Tente de novo."
+        )
     return _browser_changed(request, core, agent_id, page, error)
 
 

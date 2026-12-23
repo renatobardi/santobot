@@ -82,6 +82,10 @@ _ENDED = {  # why a takeover ended without a hand-back
 }
 
 
+async def _settled(agent_id: str) -> bool:
+    return True
+
+
 @dataclass(eq=False)
 class _Request:
     reason: str
@@ -178,6 +182,8 @@ class BrowserManager:
         self._sealed: set[str] = set()
         self._barred: dict[str, tuple[object, str]] = {}  # the turn that gets no browser, why
         self._ending: set[asyncio.Task[None]] = set()
+        # Whether the agent's screen tools are done, which could see or drive the window.
+        self.screen_settled: Callable[[str], Awaitable[bool]] = _settled
 
     # --- who has the browser ------------------------------------------------------------------
 
@@ -218,6 +224,8 @@ class BrowserManager:
             control.hold()
             request = self._requests.get(agent_id)
             try:
+                if not await self.screen_settled(agent_id):
+                    raise BrowserError("an action of the screen tools is still under way")
                 session = self._session(agent_id)
                 reloaded = await session.take_over(request.tab if request else "")
             except BaseException:

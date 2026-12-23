@@ -378,7 +378,9 @@ def build_core(
         audit=audit,
         shots_dir=ensure_private_dir(home / "screenshots"),
         forbidden=lambda: [home, *(agent.workspace for agent in agents.list())],
+        held=lambda agent_id: not browser.control(agent_id).free,
     )
+    browser.screen_settled = computer.settle
     register_computer_tools(tools, computer)
 
     routines = RoutineStore(db, tz=local_tz(env))
