@@ -354,6 +354,17 @@ class BrowserManager:
         if interrupts:
             self._changes[agent_id] += 1
 
+    async def restart(self, agent_id: str) -> None:
+        """Close the agent's browser: the next one opens as the setting now says."""
+        self._changes[agent_id] += 1
+        session = self._sessions.get(agent_id)
+        if session is not None:
+            session.headless = self._hidden(agent_id)
+            await session.close()
+
+    def _hidden(self, agent_id: str) -> bool:
+        return self._headless or self._agents.get(agent_id).browser_hidden
+
     async def close_agent(self, agent_id: str) -> None:
         self.forget_agent(agent_id)
         session = self._sessions.pop(agent_id, None)
@@ -414,7 +425,7 @@ class BrowserManager:
             session = self._sessions[agent_id] = self._factory(
                 self._agents.agent_dir(agent_id) / "browser-profile",
                 channel=channel,
-                headless=self._headless,
+                headless=self._hidden(agent_id),
                 is_allowed=lambda url: self._is_allowed(agent_id, url),
                 is_forbidden=self._is_forbidden,
                 on_popup_blocked=lambda url: self._popup_blocked(agent_id, url),

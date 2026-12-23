@@ -174,6 +174,11 @@ class Core:
             "agent.proactivity_changed", agent_id=agent_id, payload={"proactive": proactive}
         )
 
+    async def set_browser_hidden(self, agent_id: str, hidden: bool) -> None:
+        self.agents.set_browser_hidden(agent_id, hidden)
+        self.audit.record("agent.browser_changed", agent_id=agent_id, payload={"hidden": hidden})
+        await self.browser.restart(agent_id)
+
     def set_categories(self, agent_id: str, categories: Iterable[str]) -> None:
         chosen = sorted(set(categories))
         unknown = [key for key in chosen if key not in CATEGORIES]

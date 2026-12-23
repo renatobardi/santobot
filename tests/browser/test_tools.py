@@ -1043,3 +1043,20 @@ async def test_an_agent_that_is_gone_leaves_no_list_of_downloads(
     await manager.close_agent("alpha")
     await _open(registry, A)
     assert world.sessions[1].downloads is not kept  # type: ignore[attr-defined]
+
+
+async def test_the_setting_says_whether_the_browser_is_opened_hidden(
+    world: World, agents: AgentStore
+) -> None:
+    manager = BrowserManager(
+        agents=agents, gate=world.gate, channel="chrome", session_factory=world.factory
+    )
+    agents.set_browser_hidden("beta", True)
+    await manager.open("alpha", A)
+    await manager.open("beta", A)
+    assert [session.headless for session in world.sessions] == [False, True]
+    # Changing it closes the browser; the next one is opened the other way, hosts still approved.
+    agents.set_browser_hidden("alpha", True)
+    await manager.restart("alpha")
+    assert world.sessions[0].closed
+    assert world.sessions[0].headless is True
