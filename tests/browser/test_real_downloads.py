@@ -315,3 +315,16 @@ async def test_the_agent_cancels_its_running_download(web: Web, whole: App) -> N
     )
     assert "All 5 steps ran" in text and "cancelled by the agent" in text, text
     assert "no download is running" in text, text
+
+
+async def test_a_download_that_keeps_coming_is_not_taken_for_stalled(
+    web: Web, saved: Saved
+) -> None:
+    web.pages["/slow"] = attachment(_PLENTY, name="slow.zip")
+    web.dripped["/slow"] = (10, 0.4)  # longer than the limit, its length known from the start
+    saved.session.downloads.stall_s = 1.5  # type: ignore[union-attr]
+    await saved.session.goto(web.ok())
+    await saved.session.click("#slow")
+    listing = await saved.settled()
+    assert "saved" in listing, listing
+    assert (saved.folder / "slow.zip").stat().st_size == len(_PLENTY) + 10 * 65536

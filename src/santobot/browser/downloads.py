@@ -237,7 +237,8 @@ class _Record:
 
 class _Running:
     def __init__(self) -> None:
-        self.size = 0  # the most it is known to have
+        self.size = 0  # the most it is known to have, or to be going to have
+        self.received = 0  # what has arrived, which is what tells that it still comes
         self.limit = _MAX_FILE
         self.ended: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self.gone = asyncio.Event()  # the browser said it is over with it
@@ -259,9 +260,11 @@ class _Running:
                 await asyncio.wait({self.ended}, timeout=left)
         return self.ended.result()
 
-    def grew(self, size: int) -> None:
-        if size > self.size:
-            self.size, self.moved = size, asyncio.get_running_loop().time()
+    def grew(self, total: int, received: int) -> None:
+        """``total``: the length the server said, or 0."""
+        if received > self.received:
+            self.received, self.moved = received, asyncio.get_running_loop().time()
+        self.size = max(self.size, total, received)
         if self.size > self.limit:
             self.end("over")
 
@@ -435,7 +438,7 @@ class Downloads:
         running = self._running.get(event["guid"])
         if running is None:
             return
-        running.grew(int(max(event.get("totalBytes", 0), event.get("receivedBytes", 0))))
+        running.grew(int(event.get("totalBytes", 0)), int(event.get("receivedBytes", 0)))
         if event["state"] != "inProgress":
             running.gone.set()
             running.end(str(event["state"]))
@@ -463,7 +466,7 @@ class Downloads:
             known = f' (the site called it "{record.called}")' if record.called else ""
             started = "a download started"
             self._say(watched, f'{started}: "{record.name}"{known}', started)
-            running.grew(running.size)  # it may have outgrown the limit already
+            running.grew(0, 0)  # it may have outgrown the limit already
             state = await running.outcome(self.stall_s)
             if state == "stalled":
                 why = f"no progress for {self.stall_s:g} s: it was cancelled"
