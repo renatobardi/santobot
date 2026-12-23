@@ -589,3 +589,16 @@ async def test_the_front_is_checked_after_the_focus_of_every_chunk(screen: Scree
     with pytest.raises(ToolError, match="interrompida após 32 de 40"):
         await screen.call("santo_screen_type", {"text": "a" * 40})
     assert screen.backend.events == [("type", "a" * 32)]
+
+
+@pytest.mark.parametrize(
+    "bounds", [(0, 0, 2, 2), (1468, 0, 2, 2), (0, 954, 2, 2), (1468, 954, 2, 2)]
+)
+async def test_click_by_reference_refuses_the_screen_corners(
+    screen: Screen, bounds: tuple[int, int, int, int]
+) -> None:
+    screen.ui.save.element = Element("button", "Salvar", actionable=True, owner=100, bounds=bounds)
+    ref = await screen.ref_of("Salvar")
+    with pytest.raises(ToolError, match="canto da tela"):
+        await screen.call("santo_screen_click", {"ref": ref})
+    assert screen.backend.events == []

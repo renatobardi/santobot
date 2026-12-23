@@ -163,6 +163,11 @@ def _sensitive(backend: InputBackend, app: AppInfo) -> bool:
     return any(base(name) in listed for name in app.names)
 
 
+def _refuse_corner(x: int, y: int, width: int, height: int) -> None:
+    if min(x, width - 1 - x) < _CORNER and min(y, height - 1 - y) < _CORNER:
+        raise ToolError("canto da tela: atalho de sistema não permitido")
+
+
 class _Refused(ToolError):
     """A refusal that tells the agent less than the audit: ``why`` is for the person."""
 
@@ -436,6 +441,7 @@ class ComputerController:
                 screen = await self._ask_backend(backend, backend.screen_size)
                 if not (0 <= x < screen[0] and 0 <= y < screen[1]):
                     raise ToolError("o elemento está fora da tela: role até ele e leia de novo")
+                _refuse_corner(x, y, *screen)
                 await self._require_owner(backend, app, (x, y), strict=False)
                 await self._require_front(backend, app)
                 record = {"tool": "santo_screen_click", "app": app.target, **detail}
@@ -926,9 +932,7 @@ class ComputerController:
 
     async def _point(self, agent_id: str, backend: InputBackend, x: int, y: int) -> tuple[int, int]:
         x, y = await self._on_screen(agent_id, backend, x, y)
-        width, height = await self._ask_backend(backend, backend.screen_size)
-        if min(x, width - 1 - x) < _CORNER and min(y, height - 1 - y) < _CORNER:
-            raise ToolError("canto da tela: atalho de sistema não permitido")
+        _refuse_corner(x, y, *await self._ask_backend(backend, backend.screen_size))
         return x, y
 
     async def _pointer_action(
