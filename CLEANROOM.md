@@ -30,6 +30,11 @@ Não entra no repositório:
 - Observação caixa-preta do comportamento do CLI pela interface pública: o que se
   envia e o que se recebe.
 
+- Documentação pública de **outros produtos** de agentes (README, site, documentos de
+  arquitetura publicados), só para saber **o que** eles fazem. Decisão do dono em 2026-12-22
+  (issue #51). Nunca para saber **como**: o código deles continua fora, mesmo visível, e nada
+  do texto é copiado — o comportamento desejado é descrito nas issues com palavras próprias.
+
 Fatos observados que viram requisito devem ser registrados em `docs/`, com versão
 do CLI e sistema operacional.
 
@@ -57,6 +62,23 @@ Decisão do dono em 2026-12-22 (issue #35). Vale **só** para arquivos estático
 Cada arquivo dessa pasta precisa do texto da sua licença ao lado, em `<nome>.LICENSE`.
 `python scripts/check_licenses.py --assets src/santobot/web/static/vendor` confere, e o CI
 roda essa checagem.
+
+### Exceção condicionada: binário de terceiros para controle de tela
+
+Decisão do dono em 2026-12-22 (issue #51). Um binário de terceiros para controle de
+computador (o candidato é o `cua-driver`) pode ser adotado **somente se** a avaliação da
+issue #64 confirmar, com evidência registrada em `docs/`:
+
+- licença **MIT, BSD ou Apache-2.0** para o binário e para tudo o que ele embute;
+- procedência verificável, com **versão e SHA-256 fixados por plataforma** e conferidos antes
+  de executar;
+- que o SantoBot fica **entre** o agente e o binário: o agente chama as ferramentas do
+  SantoBot, o motor de permissões decide, e só então o binário é chamado. O binário nunca é
+  entregue direto ao Devin;
+- o que ele acessa de rede e o que guarda em disco.
+
+Enquanto a #64 não fechar com esse resultado, a exceção não vale e nenhum binário externo
+entra. Se a avaliação reprovar, o caminho é estender os backends próprios.
 
 ### Exemplo real
 

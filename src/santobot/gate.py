@@ -20,6 +20,8 @@ from santobot.tools import ToolError
 
 # These tools ask through the gate, about the very site or app, before doing anything.
 _SELF_GATED = ("mcp__santobot__santo_browser_", "mcp__santobot__santo_screen_")
+# What the "Proatividade" switch of an agent turns off.
+_PROACTIVE_TOOLS = frozenset({"mcp__santobot__santo_followup_create"})
 
 
 def asks_by_itself(tool: str, decision: Decision) -> bool:
@@ -84,9 +86,11 @@ def build_agent_policy(
         except RuleSyntaxError:
             if on_invalid_rule is not None:
                 on_invalid_rule(stored.rule)
+    agent = agents.get(agent_id)
     return AgentPolicy(
         mode=mode,
-        workspace=agents.get(agent_id).workspace,
+        workspace=agent.workspace,
+        off=frozenset() if agent.proactive else _PROACTIVE_TOOLS,
         categories=_categories(agents.categories(agent_id), mode),
         allow=tuple(rules["allow"]),
         ask=tuple(rules["ask"]),

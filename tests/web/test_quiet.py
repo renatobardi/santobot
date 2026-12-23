@@ -144,6 +144,20 @@ async def test_removing_categories_always_works(site: Site, clock: Clock) -> Non
     assert site.core.agents.categories("ana") == frozenset()
 
 
+async def test_turning_proactivity_off_always_works(site: Site, clock: Clock) -> None:
+    path = "/agents/ana/proactivity"
+    assert (await during_input(site, clock, path, {"proactive": "off"})).status == 200
+    assert not site.core.agents.get("ana").proactive
+
+
+async def test_turning_proactivity_on_waits(site: Site, clock: Clock) -> None:
+    site.core.set_proactive("ana", False)
+    for value in ("on", ["off", "on"], ["on", "off"], ""):
+        form: Form = {"proactive": value}
+        assert is_busy(await during_input(site, clock, "/agents/ana/proactivity", form)), value
+    assert not site.core.agents.get("ana").proactive
+
+
 # --- everything else waits ---------------------------------------------------------------------
 
 
@@ -187,6 +201,7 @@ async def test_allowing_waits(site: Site, clock: Clock) -> None:
         "/agents/ana/resume",
         "/agents/ana/memory",
         "/agents/ana/memory/1/delete",
+        "/agents/ana/followups/1/cancel",
         "/routines",
         "/routines/1/enable",
         "/routines/1/delete",
@@ -215,3 +230,53 @@ async def test_a_new_route_waits_until_it_is_listed(site: Site, clock: Clock) ->
         assert is_busy(await during_input(site, clock, path)), path
         clock.last = None
         assert (await site.post(path)).status == 200
+
+
+# --- notices -----------------------------------------------------------------------------------
+
+NOTICES = "/notices/preferences"
+KINDS = {"approvals", "requests", "routines"}
+
+
+@pytest.mark.parametrize("kind", ["requests", "routines"])
+async def test_turning_off_a_notice_that_nothing_waits_on_always_works(
+    site: Site, clock: Clock, kind: str
+) -> None:
+    form: Form = {"kinds": sorted(KINDS - {kind})}
+    assert (await during_input(site, clock, NOTICES, form)).status == 200
+    assert site.core.notices.enabled() == KINDS - {kind}
+
+
+async def test_with_approval_notices_off_the_others_still_turn_off(
+    site: Site, clock: Clock
+) -> None:
+    site.core.set_notices(["requests", "routines"])
+    for kinds in (["routines"], []):
+        assert (await during_input(site, clock, NOTICES, {"kinds": kinds})).status == 200, kinds
+    assert site.core.notices.enabled() == set()
+
+
+async def test_turning_off_the_approval_notices_waits(site: Site, clock: Clock) -> None:
+    """An agent with the screen could silence the one notice that it is waiting, then ask."""
+    forms: list[Form] = [
+        {"kinds": ["requests", "routines"]},
+        {"kinds": ["requests", "requests"]},
+        {"kinds": ["requests", "routines"], "decision": "reject", "mode": "ask"},
+        {},
+    ]
+    for form in forms:
+        assert is_busy(await during_input(site, clock, NOTICES, form)), form
+    # Only what the route reads counts, not the address it is sent to.
+    query = f"{NOTICES}?kinds=approvals"
+    assert is_busy(await during_input(site, clock, query, {"kinds": ["requests"]}))
+    assert site.core.notices.enabled() == KINDS
+
+
+@pytest.mark.parametrize("kind", sorted(KINDS))
+async def test_turning_a_notice_on_waits(site: Site, clock: Clock, kind: str) -> None:
+    site.core.set_notices(KINDS - {kind})
+    for kinds in (sorted(KINDS), [kind], [kind, kind]):
+        assert is_busy(await during_input(site, clock, NOTICES, {"kinds": kinds})), kinds
+    assert site.core.notices.enabled() == KINDS - {kind}
+    unknown: Form = {"kinds": [*sorted(KINDS), "tudo"]}
+    assert is_busy(await during_input(site, clock, NOTICES, unknown))

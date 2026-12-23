@@ -1,7 +1,8 @@
 """Changes in the UI while an agent may be the one clicking.
 
-They wait, except those that can only take power away from the agents: an agent that never stops
-clicking must not keep its owner from stopping it. What is not listed here waits.
+They wait, except those that can only take power away from the agents, so that one that never stops
+clicking cannot keep its owner from stopping it, and turning off the notices that no agent waits on.
+What is not listed here waits.
 """
 
 from __future__ import annotations
@@ -31,6 +32,10 @@ def _lowers_mode(request: Request, form: FormData) -> bool:
     return form.getlist("mode") == ["ask"]
 
 
+def _turns_proactivity_off(request: Request, form: FormData) -> bool:
+    return form.getlist("proactive") == ["off"]
+
+
 def _restricts(request: Request, form: FormData) -> bool:
     return form.getlist("effect") in (["deny"], ["ask"])
 
@@ -48,6 +53,13 @@ def _only_removes_categories(request: Request, form: FormData) -> bool:
     return current.issuperset(form.getlist("categories"))
 
 
+def _only_turns_off_other_notices(request: Request, form: FormData) -> bool:
+    """Not the one of approvals: an agent could silence it right before asking for something."""
+    core: Core = request.app.state.core
+    on, kept = core.notices.enabled(), form.getlist("kinds")
+    return on.issuperset(kept) and ("approvals" in kept or "approvals" not in on)
+
+
 # By the function that serves the route. Each looks at what will really be done, in full: a field
 # sent twice, for one, never passes.
 _ONLY_REDUCES: dict[object, Callable[[Request, FormData], bool]] = {
@@ -56,9 +68,12 @@ _ONLY_REDUCES: dict[object, Callable[[Request, FormData], bool]] = {
     routes_ui.disable_routine: _always,
     routes_ui.decide: _rejects,
     routes_ui.set_mode: _lowers_mode,
+    routes_ui.set_proactivity: _turns_proactivity_off,
     routes_ui.add_rule: _restricts,
     routes_ui.remove_rule: _removes_allow_rule,
     routes_ui.set_categories: _only_removes_categories,
+    # Stopping pop-ups that nothing waits on must not wait for an agent that keeps clicking.
+    routes_ui.save_notices: _only_turns_off_other_notices,
 }
 
 

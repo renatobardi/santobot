@@ -20,6 +20,7 @@ from santobot.audit import Event
 from santobot.core import Core
 from santobot.doctor import run_doctor
 from santobot.messaging import MessagingError
+from santobot.notices import KINDS
 from santobot.permissions.categories import CATEGORIES
 from santobot.permissions.modes import MODE_LABELS_PT
 from santobot.routines import Routine
@@ -340,6 +341,7 @@ def _agent_context(core: Core, agent_id: str, *, q: str = "", **extra: Any) -> d
         "q": q,
         "memory_form": {"content": "", "tags": ""},
         "memory_error": "",
+        "followups": core.routines.pending_followups(agent_id),
         **extra,
     }
 
@@ -425,6 +427,32 @@ async def delete_agent(request: Request, core: CoreDep, agent_id: str) -> Respon
     if "hx-request" in request.headers:
         return Response(status_code=204, headers={"HX-Redirect": "/"})
     return RedirectResponse("/", 303)
+
+
+# --- proactivity ---------------------------------------------------------------------------------
+
+
+@router.post("/agents/{agent_id}/proactivity")
+async def set_proactivity(
+    request: Request,
+    core: CoreDep,
+    agent_id: str,
+    proactive: Annotated[Literal["on", "off"], Form()],
+) -> Response:
+    _agent(core, agent_id)
+    core.set_proactive(agent_id, proactive == "on")
+    return _agent_changed(request, core, agent_id, "_followups.html")
+
+
+@router.post("/agents/{agent_id}/followups/{routine_id}/cancel")
+async def cancel_followup(
+    request: Request, core: CoreDep, agent_id: str, routine_id: int
+) -> Response:
+    _agent(core, agent_id)
+    if routine_id not in [r.id for r in core.routines.pending_followups(agent_id)]:
+        raise NotFound("Este retorno não está mais pendente.")
+    core.routines.delete(routine_id)
+    return _agent_changed(request, core, agent_id, "_followups.html")
 
 
 # --- permissions ---------------------------------------------------------------------------------
@@ -548,6 +576,9 @@ def _approvals_context(core: Core, **extra: Any) -> dict[str, Any]:
         "names": _names(core),
         "notes": [],
         "error": "",
+        "notices_on": core.notices.enabled(),
+        "notices_note": "",
+        "notices_error": "",
         **extra,
     }
 
@@ -627,6 +658,24 @@ def _decide(core: Core, chosen: set[int], *, approve: bool) -> list[str]:
     return notes
 
 
+@router.post("/notices/preferences")
+async def save_notices(request: Request, core: CoreDep, kinds: Many = None) -> Response:
+    context: dict[str, Any] = {}
+    if set(kinds or ()) <= set(KINDS):
+        core.set_notices(kinds or ())
+        context["notices_note"] = "Preferências salvas."
+    else:
+        context["notices_error"] = "Tipo de aviso desconhecido."
+    return changed(
+        request,
+        page="approvals.html",
+        part="_notices.html",
+        context=_approvals_context(core, **context),
+        back_to="/approvals",
+        status=422 if "notices_error" in context else 200,
+    )
+
+
 def _count(number: int, one: str, many: str) -> str:
     return f"{number} {one if number == 1 else many}"
 
@@ -642,7 +691,11 @@ def _routines_context(core: Core, **extra: Any) -> dict[str, Any]:
         # Keyed by text, which is how a routine stores what it follows or listens to.
         "routine_names": {str(r.id): r.name for r in routines},
         "sources": {"": "Qualquer outra rotina do agente"}
-        | {str(r.id): f"{r.name} · {names.get(r.agent_id, r.agent_id)}" for r in routines},
+        | {
+            str(r.id): f"{r.name} · {names.get(r.agent_id, r.agent_id)}"
+            for r in routines
+            if r.origin is None
+        },
         "channels": {str(c.id): c.name for c in core.messaging.channels()},
         "hook": None,  # the address and token of a webhook routine, right after it is created
         "form": {

@@ -1,0 +1,28 @@
+{% import "_macros.html" as ui %}
+{% set base = "/agents/" ~ agent.id %}
+<section id="proatividade" class="card" aria-labelledby="titulo-proatividade" {{ ui.refreshed(base, "routine.followup_created routine.followup_cancelled routine.fired routine.skipped routine.missed", agent.id) }}>
+  <div class="head">
+    <h2 id="titulo-proatividade">Proatividade</h2>
+    <span class="tag{% if agent.proactive %} live{% else %} warn{% endif %}">{{ "Ligada" if agent.proactive else "Desligada" }}</span>
+    <form {{ ui.posts(base ~ "/proactivity", "proatividade") }}>
+      <input type="hidden" name="proactive" value="{{ "off" if agent.proactive else "on" }}">
+      <button class="sm">{{ "Desligar" if agent.proactive else "Ligar" }}</button>
+    </form>
+  </div>
+  <p class="hint">O agente pode agendar o próprio retorno. Desligada, ele não agenda e os retornos pendentes não disparam.</p>
+  {% if followups %}
+  <ul class="rows compact">
+  {% for followup in followups %}
+    <li>
+      <span class="row-main text">{{ followup.prompt }}</span>
+      <span class="row-foot muted">criada pelo agente · {{ ui.when(followup.next_run_at) }}</span>
+      <form class="row-side" {{ ui.posts(base ~ "/followups/" ~ followup.id ~ "/cancel", "proatividade") }}>
+        <button class="sm" aria-label="Cancelar o retorno {{ followup.id }}">Cancelar</button>
+      </form>
+    </li>
+  {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty">Nenhum retorno pendente.</p>
+  {% endif %}
+</section>

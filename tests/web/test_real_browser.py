@@ -7,6 +7,7 @@ import os
 import threading
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -14,6 +15,7 @@ import pytest
 
 from fakes.fake_provider import FakeProvider
 from santobot.browser.channels import detect_channel
+from santobot.timeutil import local_tz
 from web import CSRF, LAUNCH, SESSION, Site, eventually
 
 pytestmark = [
@@ -251,3 +253,215 @@ async def test_the_routine_form_follows_its_trigger(site: Site, context: Any) ->
     await page.wait_for_selector("#lista-routines td >> text=Na fila")
     assert await page.inner_text("#hook-token") == token
     assert errors == []
+
+
+async def test_the_proactivity_card(site: Site, context: Any) -> None:
+    async def schedule(provider: FakeProvider, prompt: str) -> None:
+        when = datetime.now(local_tz({})) + timedelta(hours=1)
+        arguments = {"when": when.strftime("%Y-%m-%dT%H:%M"), "request": "ver o deploy"}
+        await site.core.tools.call("ana", "santo_followup_create", arguments)
+
+    site.core.create_agent("Ana", permission_mode="full")
+    site.devin.script = schedule
+    page, errors = await launch(site, context)
+    await page.goto(f"{site.origin}/agents/ana")
+    await page.wait_for_selector("#proatividade >> text=Nenhum retorno pendente.")
+
+    # The agent schedules while the page is open: the card catches up by itself.
+    await page.fill("#mensagem", "agende")
+    await page.press("#mensagem", "Enter")
+    await page.wait_for_selector("#proatividade li >> text=ver o deploy")
+    assert await page.is_visible("#proatividade >> text=criada pelo agente")
+
+    await page.click("#proatividade button:text('Cancelar')")
+    await page.wait_for_selector("#proatividade >> text=Nenhum retorno pendente.")
+    assert site.core.routines.list() == []
+
+    await page.click("#proatividade button:text('Desligar')")
+    await page.wait_for_selector("#proatividade .tag:text('Desligada')")
+    assert not site.core.agents.get("ana").proactive
+    await page.click("#proatividade button:text('Ligar')")
+    await page.wait_for_selector("#proatividade .tag:text('Ligada')")
+    assert site.core.agents.get("ana").proactive
+    assert errors == []
+
+
+async def test_an_unbroken_routine_name_stays_in_its_column(site: Site, context: Any) -> None:
+    site.core.create_agent("Ana")
+    site.core.routines.create(
+        "ana", name="x" * 60, prompt="p", schedule_kind="interval", schedule_expr="1h"
+    )
+    page, _ = await launch(site, context)
+    await page.set_viewport_size({"width": 390, "height": 800})
+    await page.goto(f"{site.origin}/routines")
+    name = page.locator("#lista-routines .row-main")
+    assert await name.evaluate("e => e.scrollWidth <= e.clientWidth")
+
+
+# --- notices ---------------------------------------------------------------------------------
+
+# Headless Chrome has no real notifications, and every page of it has the focus. This stands in
+# for both: `shown` is what this tab showed; the storage keeps one notice per tag, as a system
+# does; `santobot.away` in the tab's session says the person is not looking at it.
+STUB = """
+window.shown = [];
+window.asked = 0;
+document.hasFocus = () => !sessionStorage.getItem("santobot.away");
+window.Notification = class {
+  static get permission() { return localStorage.getItem("test.permission") ?? "default"; }
+  static async requestPermission() {
+    window.asked += 1;
+    localStorage.setItem("test.permission", localStorage.getItem("test.answer") ?? "granted");
+    return this.permission;
+  }
+  constructor(title, options = {}) {
+    Object.assign(this, { title }, options);
+    window.shown.push(this);
+    const kept = JSON.parse(localStorage.getItem("test.kept") ?? "{}");
+    kept[options.tag ?? Math.random()] = title;
+    localStorage.setItem("test.kept", JSON.stringify(kept));
+  }
+  close() {}
+};
+"""
+SETTLE_MS = 900  # longer than a page waits before showing a notice
+SECRETS = ("título secreto", "comando secreto", "/caminho/secreto", "regra", "motivo secreto")
+
+
+async def open_at(site: Site, context: Any, path: str, *, away: bool = False) -> Any:
+    page = await context.new_page()
+    await page.goto(f"{site.origin}{path}")
+    await page.wait_for_selector("h1")
+    if away:
+        await page.evaluate("sessionStorage.setItem('santobot.away', '1')")
+    await eventually(lambda: bool(site.core.bus._subscribers))
+    return page
+
+
+@pytest.fixture
+async def watched(site: Site, context: Any) -> Any:
+    """A launched panel, with notifications stubbed and allowed, and an agent."""
+    await context.add_init_script(STUB)
+    site.core.create_agent("Ana")
+    page, errors = await launch(site, context)
+    await page.evaluate("localStorage.setItem('test.permission', 'granted')")
+    await page.close()
+    yield site
+    assert errors == []
+
+
+def ask(site: Site) -> asyncio.Task[bool]:
+    return asyncio.create_task(
+        site.core.approvals.request(
+            "ana",
+            origin="tool",
+            rule="Exec(regra)",
+            title="título secreto",
+            detail={"command": "comando secreto", "path": "/caminho/secreto"},
+            reason="motivo secreto",
+        )
+    )
+
+
+async def until(page: Any, expression: str) -> None:
+    """Like `wait_for_function`, which our own CSP refuses: it evaluates a string in the page."""
+    async with asyncio.timeout(5):
+        while not await page.evaluate(expression):  # noqa: ASYNC110 - the state is in the page
+            await asyncio.sleep(0.02)
+
+
+async def titles(page: Any) -> list[str]:
+    return await page.evaluate("window.shown.map((notice) => notice.title)")
+
+
+async def test_the_tab_title_counts_what_waits_for_the_person(watched: Site, context: Any) -> None:
+    page = await open_at(watched, context, "/routines")
+    assert await page.title() == "Rotinas · SantoBot"
+    assert await page.inner_text("#anuncio") == ""
+    asking = ask(watched)
+    await until(page, "document.title === '(1) Rotinas · SantoBot'")
+    assert await page.inner_text("#anuncio") == "Aprovações pendentes: 1"
+    watched.core.approvals.decide([watched.core.approvals.pending()[0].id], approve=False)
+    await until(page, "document.title === 'Rotinas · SantoBot'")
+    assert await page.inner_text("#anuncio") == "Nenhuma aprovação pendente"
+    await asking
+
+
+async def test_permission_is_only_asked_by_the_button(watched: Site, context: Any) -> None:
+    page = await open_at(watched, context, "/approvals")
+    await page.evaluate("localStorage.removeItem('test.permission')")
+    await page.reload()
+    await page.wait_for_selector("#estado-avisos >> text=ainda não ativados")
+    assert await page.evaluate("window.asked") == 0
+    await page.click("button:text('Ativar avisos')")
+    await page.wait_for_selector("#estado-avisos >> text=Avisos ativados neste navegador.")
+    assert await page.evaluate("window.asked") == 1
+    assert not await page.is_visible("#ativar-avisos")
+
+
+async def test_a_refused_permission_is_explained(watched: Site, context: Any) -> None:
+    page = await open_at(watched, context, "/approvals")
+    await page.evaluate("localStorage.setItem('test.permission', 'denied')")
+    await page.reload()
+    await page.wait_for_selector("#estado-avisos >> text=bloqueados")
+    await page.click("button:text('Ativar avisos')")
+    await page.wait_for_selector("#estado-avisos >> text=libere as notificações")
+    assert await page.evaluate("window.asked") == 0  # the browser would not ask again
+    asking = ask(watched)
+    await until(page, "document.title.startsWith('(1) ')")
+    await page.wait_for_timeout(SETTLE_MS)
+    assert await titles(page) == []
+    asking.cancel()
+
+
+async def test_an_approval_gives_one_notice_with_nothing_of_the_request(
+    watched: Site, context: Any
+) -> None:
+    page = await open_at(watched, context, "/routines")
+    asking = ask(watched)
+    await until(page, "window.shown.length > 0")
+    await page.wait_for_timeout(SETTLE_MS)
+    assert await titles(page) == ["Ana pede aprovação"]
+    said = await page.evaluate("JSON.stringify(window.shown)")
+    assert not [secret for secret in SECRETS if secret in said]
+    await page.evaluate("window.shown[0].onclick()")
+    await page.wait_for_url("**/approvals")
+    asking.cancel()
+
+
+async def test_a_kind_turned_off_gives_no_notice(watched: Site, context: Any) -> None:
+    page = await open_at(watched, context, "/approvals", away=True)
+    await page.uncheck("input[value=approvals]")
+    await page.click("button:text('Salvar preferências')")
+    await page.wait_for_selector("text=Preferências salvas.")
+    asking = ask(watched)
+    await until(page, "document.title.startsWith('(1) ')")
+    watched.core.audit.record("routine.failed", agent_id="ana")  # still on
+    await until(page, "window.shown.length > 0")
+    await page.wait_for_timeout(SETTLE_MS)
+    assert await titles(page) == ["Rotina de Ana falhou"]
+    asking.cancel()
+
+
+async def test_no_notice_for_what_the_person_is_looking_at(watched: Site, context: Any) -> None:
+    looking = await open_at(watched, context, "/approvals")
+    elsewhere = await open_at(watched, context, "/routines", away=True)
+    asking = ask(watched)
+    for page in (looking, elsewhere):
+        await until(page, "document.title.startsWith('(1) ')")
+    await elsewhere.wait_for_timeout(SETTLE_MS)
+    assert await titles(looking) == await titles(elsewhere) == []
+    asking.cancel()
+
+
+async def test_several_tabs_show_one_notice(watched: Site, context: Any) -> None:
+    pages = [await open_at(watched, context, path, away=True) for path in ("/", "/approvals")]
+    asking = ask(watched)
+    for page in pages:
+        await until(page, "window.shown.length === 1")
+    tags = [await page.evaluate("window.shown[0].tag") for page in pages]
+    assert tags[0] and tags[0] == tags[1]
+    assert await pages[0].evaluate("Object.keys(JSON.parse(localStorage['test.kept']))") == [
+        tags[0]
+    ]
+    asking.cancel()

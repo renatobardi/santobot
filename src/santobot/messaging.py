@@ -51,6 +51,7 @@ _UNCONFIRMED = "não foi possível confirmar quem fez este pedido"
 _TOO_DEEP = "limite de encadeamento entre agentes atingido"
 _TOO_MANY = "limite de mensagens/tarefas por turn atingido"
 _TOO_MANY_PER_ROOT = "limite total de turns entre agentes para este pedido atingido"
+_PROACTIVITY_OFF = "a proatividade do agente está desligada"
 # Audit events that record the turn an agent message or work item created.
 _WAKE_KINDS = "('message.sent', 'work_item.created', 'work_item.delegated', 'routine.fired')"
 
@@ -242,10 +243,37 @@ class Messaging:
         )
         return Message(row_id, from_agent, to_agent, body, depth, task_id, reply_to, created_at)
 
+    def turn_origin(self, agent_id: str) -> dict[str, Any] | None:
+        """What something scheduled now must carry from the running turn; None without one.
+
+        The sender and whoever started the chain keep the wake rule on it, depth, root and
+        follow-up count keep the limits, and the work item keeps it from outliving the agent's
+        ownership.
+        """
+        row = self._db.query_opt(
+            "SELECT id, source, work_item_id FROM tasks WHERE agent_id = ? AND status = 'running'",
+            (agent_id,),
+        )
+        if row is None:
+            return None
+        wake = self._wake_event(row["id"]) or {}
+        origin: dict[str, Any] = {key: wake[key] for key in ("depth", "followup") if key in wake}
+        origin["root"] = wake.get("root", row["id"])
+        # Carried, not looked up: the root turn goes with its agent when that one is deleted.
+        origin["root_by"] = wake.get("root_by", agent_id)
+        kind, _, name = row["source"].partition(":")
+        sender = name if kind == "agent" else wake.get("by")
+        if sender and sender != _HUMAN:
+            origin["by"] = sender
+        if row["work_item_id"] is not None:
+            origin["work_item_id"] = row["work_item_id"]
+        return origin
+
     def may_run(self, task: Task) -> str | None:
         """Why a queued turn must not start any more, or None. Checked when it is claimed."""
         blocked = "message.blocked"
         sender: str | None = None
+        starter: str | None = None  # of the chain a follow-up came from
         reason: str | None = None
         if task.work_item_id is not None:
             blocked = "work_item.blocked"
@@ -258,8 +286,12 @@ class Messaging:
                 wake = self._wake_event(task.id)
                 if wake is None:
                     reason = _UNCONFIRMED
+                elif wake.get("origin") == "followup" and self._proactivity_off(task.agent_id):
+                    reason = _PROACTIVITY_OFF
                 else:
                     sender = wake.get("by")
+                    if wake.get("origin") == "followup":
+                        starter = wake.get("root_by")
             elif task.source.startswith("channel:"):
                 wake = self._wake_event(task.id)
                 if wake is None:
@@ -268,6 +300,9 @@ class Messaging:
                     sender = wake["by"]
         if sender is not None:
             reason = self._escalation(sender, task.agent_id)
+        # Up to a month may have passed: who is further back than the sender is checked too.
+        if reason is None and starter and (reason := self._escalation(starter, task.agent_id)):
+            sender = starter
         if reason is not None:
             self._audit.record(
                 blocked,
@@ -276,6 +311,10 @@ class Messaging:
                 payload={"to": task.agent_id, "reason": reason},
             )
         return reason
+
+    def _proactivity_off(self, agent_id: str) -> bool:
+        agent = self._agents.find(agent_id)
+        return agent is not None and not agent.proactive
 
     # --- channels ------------------------------------------------------------------------
 
@@ -294,7 +333,7 @@ class Messaging:
             )
         return reason
 
-    def authorize_routine_wake(self, author: str, agent_id: str) -> dict[str, int]:
+    def authorize_routine_wake(self, author: str, agent_id: str) -> dict[str, Any]:
         """May ``author`` fire a routine of ``agent_id``? The rule and limits of a message."""
         return self._authorize_wake(author, agent_id, "routine.blocked")
 
@@ -449,7 +488,7 @@ class Messaging:
         )
         return [Delegation(**dict(row)) for row in rows]
 
-    def _authorize_wake(self, actor: str, target: str, blocked: str) -> dict[str, int]:
+    def _authorize_wake(self, actor: str, target: str, blocked: str) -> dict[str, Any]:
         """May the agent wake ``target`` now? Returns what its wake event must record."""
 
         def refuse(reason: str) -> MessagingError:
@@ -475,7 +514,9 @@ class Messaging:
             raise refuse(_TOO_DEEP)
         if self._wakes("root", root) >= MAX_TURNS_PER_ROOT:
             raise refuse(_TOO_MANY_PER_ROOT)
-        return {"trigger_task": turn, "depth": depth, "root": root}
+        carried = {"followup": origin["followup"]} if "followup" in origin else {}
+        root_by = origin.get("root_by", actor)
+        return {"trigger_task": turn, "depth": depth, "root": root, "root_by": root_by, **carried}
 
     def _escalation(self, sender_id: str, target_id: str) -> str | None:
         """Why waking ``target`` would give ``sender`` more power than it has, or None."""
@@ -638,7 +679,7 @@ class Messaging:
         if agent_id not in self.members(channel_id):
             raise MessagingError(f"{agent_id} não é membro do canal")
 
-    def _authorize_item_wake(self, actor: str, target: str) -> dict[str, int] | None:
+    def _authorize_item_wake(self, actor: str, target: str) -> dict[str, Any] | None:
         """None for the human, who is not limited."""
         if actor == _HUMAN:
             return None
@@ -661,7 +702,7 @@ class Messaging:
         item: WorkItem,
         by: str,
         task: Task | None = None,
-        wake: dict[str, int] | None = None,
+        wake: dict[str, Any] | None = None,
     ) -> None:
         payload: dict[str, Any] = {
             "work_item_id": item.id,
