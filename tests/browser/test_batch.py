@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -364,3 +364,167 @@ async def test_the_answer_has_a_size_limit_that_spares_outcomes_and_snapshot(
     assert "cut: the answer is at its size limit" in text
     assert text.count("santo_browser_read: ok") == 6
     assert text.endswith("- tree None")
+
+
+# --- what happens meanwhile -------------------------------------------------------------------
+
+
+Meanwhile = Callable[[], Awaitable[object]]
+
+
+def during_reload(monkeypatch: pytest.MonkeyPatch, something: Meanwhile) -> None:
+    """``something`` happens while a ``reload`` step is running."""
+    reload = FakeSession.reload
+
+    async def reloading(self: FakeSession) -> PageSnapshot:
+        await something()
+        return await reload(self)
+
+    monkeypatch.setattr(FakeSession, "reload", reloading)
+
+
+async def _stopped(app: App, monkeypatch: pytest.MonkeyPatch, something: Meanwhile) -> str:
+    during_reload(monkeypatch, something)
+    result, _ = await (await app.start(OPEN, step("reload"), step("key", key="Enter")))
+    text = str(result)
+    assert "step 2 santo_browser_reload: ok" in text and "1 step(s) not run" in text
+    assert "snapshot of the selected tab" not in text  # it would have been one more step
+    assert "key Enter" not in app.world.log
+    assert [tool for _, tool, _ in app.trail()].count("snapshot") == 0
+    return text
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda core, agent: core.set_mode(agent, "accept_edits"),
+        lambda core, agent: core.add_rule(agent, "deny", "Browser(domain:c.example)"),
+        lambda core, agent: core.set_categories(agent, []),
+    ],
+    ids=["mode", "rule", "categories"],
+)
+async def test_a_change_of_permissions_stops_the_batch(
+    app: App, monkeypatch: pytest.MonkeyPatch, change: Callable[[Core, str], object]
+) -> None:
+    async def meanwhile() -> None:
+        change(app.core, app.agent)
+
+    text = await _stopped(app, monkeypatch, meanwhile)
+    assert text.startswith("Stopped before step 3: your permissions changed or your browser")
+
+
+async def test_removing_a_rule_stops_the_batch(app: App, monkeypatch: pytest.MonkeyPatch) -> None:
+    rule = app.core.add_rule(app.agent, "deny", "Browser(domain:c.example)")
+
+    async def meanwhile() -> None:
+        app.core.remove_rule(app.agent, rule.id)
+
+    assert "your permissions changed" in await _stopped(app, monkeypatch, meanwhile)
+
+
+async def test_pausing_the_agent_stops_the_batch(app: App, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def meanwhile() -> None:
+        app.core.supervisor.pause(app.agent)
+
+    assert "the agent was paused" in await _stopped(app, monkeypatch, meanwhile)
+
+
+async def test_pausing_while_a_step_waits_stops_the_batch_after_it(app: App) -> None:
+    call = await app.start(OPEN, step("open", url=B), step("reload"))
+    row = await app.pending()
+    app.core.supervisor.pause(app.agent)
+    app.answer(row)
+    result, _ = await call
+    assert str(result).startswith("Stopped before step 3: the agent was paused.")
+
+
+async def test_cancelling_the_turn_stops_the_batch(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def meanwhile() -> None:
+        task = app.core.supervisor.turn(app.agent)
+        assert task is not None
+        cancel = asyncio.create_task(app.core.supervisor.cancel(task))
+        app.world.cancel = cancel  # type: ignore[attr-defined]  # kept until it is over
+        await asyncio.sleep(0.01)
+
+    assert "the request was cancelled or is over" in await _stopped(app, monkeypatch, meanwhile)
+
+
+async def test_closing_the_agents_browser_stops_the_batch(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def meanwhile() -> None:
+        await app.core.browser.close_agent(app.agent)
+
+    assert "your browser" in await _stopped(app, monkeypatch, meanwhile)
+    assert len(app.world.sessions) == 1  # none was opened again
+
+
+async def test_a_window_the_person_closed_stops_the_batch(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def meanwhile() -> None:
+        app.world.sessions[0].closed = True
+
+    assert "your browser was closed" in await _stopped(app, monkeypatch, meanwhile)
+
+
+async def test_approving_for_good_is_an_answer_and_the_batch_goes_on(app: App) -> None:
+    call = await app.start(OPEN, step("open", url=B), step("reload"))
+    row = await app.pending()
+    app.core.approve_always(row.id, "Browser(domain:b.example)")
+    result, _ = await call
+    assert str(result).startswith("All 3 steps ran.")
+    assert app.world.log[-1] == "reload"  # the address opens twice, as in a call made alone
+
+
+async def test_other_browser_calls_are_refused_while_a_batch_runs(app: App) -> None:
+    refused: list[str] = []
+    call = await app.start(OPEN, step("open", url=B), step("reload"))
+    row = await app.pending()
+    for tool, arguments in (
+        ("santo_browser_tab_open", {"url": A}),
+        ("santo_browser_reload", {}),
+        (BATCH, {"steps": [OPEN]}),
+    ):
+        result, is_error = await app.core.tools.invoke(app.agent, tool, arguments)
+        assert is_error
+        refused.append(str(result))
+    assert all("a batch of yours is running" in r or "another" in r for r in refused)
+    assert app.world.log == [f"goto {A}"]
+    app.answer(row)
+    await call
+    await app.core.supervisor.wait_idle(app.agent)
+    assert (await app.run(OPEN)).startswith("All 1 steps ran.")  # over: nothing is held
+
+
+async def test_a_batch_waits_for_no_other_call_it_is_refused(app: App) -> None:
+    outcome: list[tuple[str | ToolResult, bool]] = []
+
+    async def script(provider: FakeProvider, prompt: str) -> None:
+        opening = app.core.tools.invoke(app.agent, "santo_browser_open", {"url": B})
+        single = asyncio.create_task(opening)
+        row = await app.pending()  # still in flight: it would move the page under the batch
+        outcome.append(await app.core.tools.invoke(app.agent, BATCH, {"steps": [OPEN]}))
+        app.answer(row)
+        await single
+        outcome.append(await app.core.tools.invoke(app.agent, BATCH, {"steps": [OPEN]}))
+
+    app.devin.script = script
+    app.core.send(app.agent, "vai")
+    await app.core.supervisor.wait_idle(app.agent)
+    (first, refused), (second, failed) = outcome
+    assert refused and "another call" in str(first)
+    assert not failed and str(second).startswith("All 1 steps ran.")
+
+
+async def test_another_agent_is_not_held_by_a_batch(app: App) -> None:
+    other = app.core.create_agent("Bia").id
+    app.core.add_rule(other, "allow", "Browser(domain:a.example)")
+    call = await app.start(OPEN, step("open", url=B))
+    row = await app.pending()
+    beside = App(app.core, app.devin, app.world, other)
+    assert (await beside.run(OPEN)).startswith("All 1 steps ran.")
+    app.answer(row)
+    await call

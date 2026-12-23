@@ -357,6 +357,11 @@ class BrowserSession:
         return References(self._frame_allowed, self._ref_numbers)
 
     @property
+    def alive(self) -> bool:
+        """Whether a window of the browser is still there: the person may close it."""
+        return any(not tab.page.is_closed() for tab in self._tabs.values())
+
+    @property
     def full(self) -> bool:
         return len(self._live()) + self._reserved >= _MAX_TABS
 

@@ -78,6 +78,10 @@ class FakeSession:
         self.url = "about:blank"
         self.closed = False
 
+    @property
+    def alive(self) -> bool:
+        return not self.closed
+
     def _load(self, url: str) -> PageSnapshot:
         while True:
             if not self.is_allowed(url):

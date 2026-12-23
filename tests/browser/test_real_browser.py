@@ -2675,3 +2675,14 @@ async def test_a_reference_gone_stale_in_the_middle_stops_the_batch(
     )
     assert text.startswith("Stopped at step 3. 1 step(s) not run.")
     assert f"stale or unknown reference {send}" in text
+
+
+async def test_the_session_says_whether_its_window_is_still_there(
+    site: Site, session: BrowserSession
+) -> None:
+    assert not session.alive
+    await session.goto(site.ok("/"))
+    assert session.alive
+    for page in _pages(session):
+        await page.close()  # as the person does
+    assert not session.alive

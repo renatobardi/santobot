@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import os
 import socket
 import time
-from collections.abc import Awaitable, Callable, Collection
+from collections import Counter
+from collections.abc import Awaitable, Callable, Collection, Iterator
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -41,6 +44,9 @@ _MAX_TYPED = 2000
 _MAX_FIELDS = 20
 _KEEP_SHOTS = 20
 _MAX_SCROLL_PX = 5000
+_BATCH_RUNNING = "a batch of yours is running: call again once it has answered"
+# The agent whose batch this task is running: its steps are not other calls.
+_in_batch: ContextVar[str] = ContextVar("santobot_in_batch", default="")
 
 
 def _is_loopback(host: str) -> bool:
@@ -87,7 +93,9 @@ class BrowserManager:
         session_factory: Callable[..., BrowserSession] = BrowserSession,
         forbidden_ports: Collection[int] = (),
         audit: Audit | None = None,
+        turn: Callable[[str], object] = lambda agent_id: 0,
     ) -> None:
+        """``turn(agent_id)`` changes when the agent's turn does, ``None`` once it is over."""
         self._agents = agents
         self._gate = gate
         self._channel = channel
@@ -99,6 +107,63 @@ class BrowserManager:
         # Scopes (see ``_scope``) that passed the gate; redirects and clicks may go there
         # without asking.
         self._hosts: dict[str, set[str]] = {}
+        self._turn = turn
+        self._changes: Counter[str] = Counter()  # of permissions, and browsers closed
+        # A batch has the agent's browser to itself: no other call may move it under a step.
+        self._calls: Counter[str] = Counter()
+        self._batching: set[str] = set()
+
+    @contextlib.contextmanager
+    def using(self, agent_id: str) -> Iterator[None]:
+        """Around every call that reaches the agent's browser."""
+        if _in_batch.get() == agent_id:
+            yield
+            return
+        if agent_id in self._batching:
+            raise ToolError(_BATCH_RUNNING)
+        self._calls[agent_id] += 1
+        try:
+            yield
+        finally:
+            self._calls[agent_id] -= 1
+
+    @contextlib.contextmanager
+    def batching(self, agent_id: str) -> Iterator[None]:
+        """Around a batch. Refused, never queued: waiting here could last for hours."""
+        if agent_id in self._batching:
+            raise ToolError(_BATCH_RUNNING)
+        if self._calls[agent_id]:
+            raise ToolError("another call to your browser is still running: wait for its answer")
+        self._batching.add(agent_id)
+        token = _in_batch.set(agent_id)
+        try:
+            yield
+        finally:
+            _in_batch.reset(token)
+            self._batching.discard(agent_id)
+
+    def watch(self, agent_id: str) -> Callable[[], str | None]:
+        """Why a batch that starts now may not take its next step, asked before each one."""
+        changes, turn = self._changes[agent_id], self._turn(agent_id)
+        paused = self._agents.get(agent_id).queue_paused
+        opened = False
+
+        def interrupted() -> str | None:
+            nonlocal opened
+            if self._changes[agent_id] != changes:
+                return "your permissions changed or your browser was closed"
+            if turn is None or self._turn(agent_id) != turn:
+                return "the request was cancelled or is over"
+            if not paused and self._agents.get(agent_id).queue_paused:
+                return "the agent was paused"
+            session = self._sessions.get(agent_id)
+            alive = session is not None and session.alive
+            if opened and not alive:
+                return "your browser was closed"
+            opened = alive
+            return None
+
+        return interrupted
 
     async def open(self, agent_id: str, url: str) -> PageSnapshot:
         await self._approve(agent_id, url)
@@ -130,9 +195,14 @@ class BrowserManager:
         )
         return ToolResult(text, (Image(page.png, str(path)),))
 
-    def forget_agent(self, agent_id: str) -> None:
-        """Ask again from now on; call when an agent's permissions change."""
+    def forget_agent(self, agent_id: str, *, interrupts: bool = True) -> None:
+        """Ask again from now on; call when an agent's permissions change.
+
+        ``interrupts`` a batch under way, unless the change is a person's answer to it.
+        """
         self._hosts.pop(agent_id, None)
+        if interrupts:
+            self._changes[agent_id] += 1
 
     async def close_agent(self, agent_id: str) -> None:
         self.forget_agent(agent_id)
@@ -324,7 +394,8 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
     ) -> None:
         async def handler(agent_id: str, arguments: JsonDict) -> str | ToolResult:
             try:
-                page = await run(agent_id, arguments)
+                with manager.using(agent_id):
+                    page = await run(agent_id, arguments)
             except BrowserUnavailable as error:
                 raise ToolError(str(error)) from error
             except ValueError as error:
@@ -579,4 +650,4 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
             _history(manager, move),
         )
 
-    register_batch(registry, checks)
+    register_batch(registry, manager, checks)

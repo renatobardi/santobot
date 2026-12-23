@@ -341,7 +341,9 @@ async def test_permission_changes_forget_approved_sites_and_apps(
     forgotten: list[tuple[str, str]] = []
     for name in ("browser", "computer"):
         monkeypatch.setattr(
-            getattr(core, name), "forget_agent", lambda a, name=name: forgotten.append((name, a))
+            getattr(core, name),
+            "forget_agent",
+            lambda a, name=name, **kwargs: forgotten.append((name, a)),
         )
     core.add_rule(agent.id, "deny", "Browser(domain:a.com)")
     assert sorted(forgotten) == [("browser", agent.id), ("computer", agent.id)]
