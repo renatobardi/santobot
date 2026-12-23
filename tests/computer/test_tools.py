@@ -16,6 +16,7 @@ from santobot.computer import tools
 from santobot.computer.backend import (
     AppInfo,
     ComputerUnavailable,
+    LaunchRefused,
     Resolved,
     ScreenWindow,
     WindowInfo,
@@ -73,6 +74,7 @@ class FakeBackend:
         self.installed = {app.bundle_id: app for app in apps if app.bundle_id}
         self.running = dict(self.installed)
         self.lookups: list[str] = []
+        self.checked: list[str] = []
         self.on_screen: list[ScreenWindow] | None = None  # front to back
         self.launched: list[Resolved] = []
         self.resolved: dict[str, Any] = {}  # extra fields of what is resolved
@@ -109,6 +111,9 @@ class FakeBackend:
 
     def type_text(self, text: str) -> None:
         self._post("type", text)
+
+    def check_text(self, text: str) -> None:
+        self.checked.append(text)
 
     def press_key(self, key: str, modifiers: Sequence[str] = ()) -> None:
         validate_key(key, modifiers)
@@ -1459,8 +1464,13 @@ async def test_typing_reports_how_far_it_got_when_the_backend_fails(rig: Rig) ->
         post(*event)
 
     rig.backend._post = fail_later  # type: ignore[method-assign]
-    with pytest.raises(ToolError, match="após 32 de 40 caracteres: teclado sumiu"):
+    with pytest.raises(ToolError) as error:
         await rig.call("santo_screen_type", {"text": "b" * 40})
+    assert str(error.value) == (
+        "digitação interrompida após 32 de 40 caracteres: teclado sumiu; até 8 caracteres "
+        "deste trecho podem ter sido enviados"
+    )
+    assert "até 8 caracteres" in rig.audit.events[-1][2]["reason"]
 
 
 async def test_a_cancelled_text_stops_after_the_piece_in_flight(rig: Rig) -> None:
@@ -1585,3 +1595,148 @@ async def test_a_denied_app_in_front_is_not_announced(rig: Rig, name: str) -> No
     with pytest.raises(ToolError, match=NOT_HERE):
         await rig.call(name, arguments)
     assert rig.audit.events[-1][2]["reason"] == "Bloqueado por regra do agente."
+
+
+async def test_what_the_backend_refuses_outright_is_not_asked_about(rig: Rig) -> None:
+    def refuse(identifier: str) -> Resolved:
+        raise LaunchRefused("o SantoBot só abre apps instalados no sistema")
+
+    rig.backend.resolve_app = refuse  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match=r"^não foi possível abrir este app$"):
+        await rig.call("santo_app_open", {"app": "com.apple.Notes"})
+    assert rig.gate.calls == []
+    assert rig.audit.events[-1][2]["reason"] == "o SantoBot só abre apps instalados no sistema"
+
+
+@pytest.mark.parametrize(
+    ("name", "listed"),
+    [
+        ("bash-5.2", True),
+        ("kwalletmanager6", True),  # the list has the 5
+        ("pwsh-preview.exe", True),
+        ("code-tool-insiders", False),
+        ("pwsh-7.5-beta.exe", True),
+        ("BASH-5.2", True),
+        ("bashful", False),
+        ("1password", True),
+        ("preview", False),
+    ],
+)
+async def test_versions_and_channels_do_not_leave_the_list(
+    rig: Rig, name: str, listed: bool
+) -> None:
+    rig.backend.always_ask = frozenset({"bash", "kwalletmanager5", "pwsh.exe", "1password"})
+    rig.backend.app = AppInfo(name, None)
+    rig.backend.owner = name
+    await rig.call("santo_screen_type", {"text": "oi"})
+    assert rig.gate.asked_always == [listed]
+
+
+async def test_a_first_piece_that_fails_midway_is_not_said_to_be_untyped(rig: Rig) -> None:
+    def fail(*event: Any) -> None:
+        raise ComputerUnavailable("teclado sumiu")
+
+    rig.backend._post = fail  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match=r"após 0 de 2 caracteres.*até 2 caracteres deste trecho"):
+        await rig.call("santo_screen_type", {"text": "oi"})
+
+
+# --- a text is refused as a whole -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("char", ["\x03", "\x1b", "\x7f", "\x00", "\ud800"])
+async def test_a_control_character_anywhere_stops_the_text_before_it_starts(
+    rig: Rig, char: str
+) -> None:
+    with pytest.raises(ToolError, match="caracteres de controle"):
+        await rig.call("santo_screen_type", {"text": "rm -rf x\n" + "a" * 100 + char})
+    assert rig.backend.events == []
+    assert rig.gate.calls == []
+
+
+async def test_the_backend_is_asked_about_the_whole_text_first(rig: Rig) -> None:
+    def refuse(text: str) -> None:
+        assert text == "a\n" + "b" * 80
+        raise ValueError("sem tecla livre")
+
+    rig.backend.check_text = refuse  # type: ignore[method-assign]
+    with pytest.raises(ToolError, match=r"^sem tecla livre$"):
+        await rig.call("santo_screen_type", {"text": "a\r\n" + "b" * 80})
+    assert rig.backend.events == []
+
+
+async def test_tabs_and_line_ends_are_text(rig: Rig) -> None:
+    await rig.call("santo_screen_type", {"text": "a\tb\r\n"})
+    assert rig.backend.checked == ["a\tb\n"]
+
+
+# --- opening the display may hang too -------------------------------------------------------------
+
+
+def controller_over(
+    rig: Rig, factory: Callable[[], FakeBackend], *, threaded: bool
+) -> ToolRegistry:
+    controller = ComputerController(
+        gate=rig.gate,
+        audit=rig.audit,  # type: ignore[arg-type]
+        shots_dir=rig.shots,
+        backend_factory=factory,
+        threaded_load=threaded,
+    )
+    registry = ToolRegistry()
+    register_computer_tools(registry, controller)
+    return registry
+
+
+async def test_a_display_that_does_not_open_fails_without_freezing(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tools, "_LOOKUP_TIMEOUT_S", 0.1)
+    release = threading.Event()
+    opened: list[str] = []
+
+    def factory() -> FakeBackend:
+        opened.append(threading.current_thread().name)
+        release.wait(3)
+        return rig.backend
+
+    registry = controller_over(rig, factory, threaded=True)
+    try:
+        for _ in range(3):
+            with pytest.raises(ToolError, match="não respondeu a tempo"):
+                async with asyncio.timeout(1):
+                    await registry.call("bot", "santo_screen_type", {"text": "oi"})
+        assert len(opened) == 1 and opened[0].startswith("screen-lookup")
+    finally:
+        release.set()
+    await asyncio.sleep(0.05)
+    await registry.call("bot", "santo_screen_type", {"text": "oi"})  # it did open in the end
+    assert len(opened) == 1
+
+
+async def test_a_backend_that_failed_to_load_is_tried_again(rig: Rig) -> None:
+    answers: list[Any] = [rig.backend, ComputerUnavailable("sem sessão")]
+
+    def factory() -> FakeBackend:
+        answer = answers.pop()
+        if isinstance(answer, Exception):
+            raise answer
+        return answer  # type: ignore[no-any-return]
+
+    registry = controller_over(rig, factory, threaded=True)
+    with pytest.raises(ToolError, match="sem sessão"):
+        await registry.call("bot", "santo_screen_type", {"text": "oi"})
+    await registry.call("bot", "santo_screen_type", {"text": "oi"})
+    assert rig.backend.events == [("type", "oi")]
+
+
+async def test_elsewhere_the_backend_is_loaded_on_the_loop(rig: Rig) -> None:
+    threads: list[int] = []
+
+    def factory() -> FakeBackend:
+        threads.append(threading.get_ident())
+        return rig.backend
+
+    registry = controller_over(rig, factory, threaded=False)
+    await registry.call("bot", "santo_screen_type", {"text": "oi"})
+    assert threads == [threading.get_ident()]

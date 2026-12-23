@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -37,6 +38,7 @@ class FakeNative:
         self.links: dict[str, str] = {}  # symbolic links
         self.inodes: dict[str, int] = {}
         self.writable_paths: set[str] = set()
+        self.owned_paths: set[str] = set()
         self.without_executable: set[str] = set()
         self.gone: set[str] = set()
         self.info: dict[str, tuple[str, ...]] = {}  # names inside each bundle
@@ -69,6 +71,9 @@ class FakeNative:
         if path in self.gone:
             raise FileNotFoundError(path)
         return (1, self.inodes.get(path, len(path)))
+
+    def owned(self, path: str) -> bool:
+        return path in self.owned_paths
 
     def writable(self, path: str) -> bool:
         return path in self.writable_paths
@@ -891,3 +896,38 @@ def test_the_tools_that_drive_or_reach_other_machines_are_always_asked_about() -
         "com.stairways.keyboardmaestro.engine",
         "org.python.idle",
     } <= macos.MacBackend.always_ask
+
+
+@pytest.mark.parametrize(
+    "path",
+    [BUNDLE, BINARY, f"{BUNDLE}/Contents/MacOS", f"{BUNDLE}/Contents"],
+)
+def test_owning_the_app_or_a_folder_above_it_is_enough(path: str) -> None:
+    """Read only modes say nothing: the owner turns them back."""
+    backend, native = installed_at(BUNDLE)
+    native.owned_paths = {path}
+    for find in (backend.resolve_app, backend.running_app):
+        assert "alterar" in (find("com.example.tool").ask_reason or "")
+
+
+@pytest.mark.parametrize("folder", ["/", "/Applications", "/Applications/Utilities"])
+def test_the_standard_folders_do_not_count(folder: str) -> None:
+    backend, native = installed_at("/Applications/Utilities/Tool.app")
+    native.owned_paths = {folder}
+    assert backend.resolve_app("com.example.tool").ask_reason is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX owners")
+def test_native_ownership(tmp_path: Path) -> None:
+    mine = tmp_path / "x"
+    mine.write_text("")
+    mine.chmod(0o555)
+    native = object.__new__(macos.PyObjCNative)
+    assert native.owned(str(mine))
+    assert native.owned(str(tmp_path / "gone"))  # what cannot be read is not vouched for
+    if os.geteuid() != 0:
+        assert not native.owned("/bin/ls")
+
+
+def test_any_text_without_control_characters_can_be_typed() -> None:
+    make()[0].check_text("ação 😀")

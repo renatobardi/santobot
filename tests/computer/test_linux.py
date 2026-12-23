@@ -14,7 +14,13 @@ from typing import Any, ClassVar
 import pytest
 
 from santobot.computer import linux
-from santobot.computer.backend import AppInfo, ComputerUnavailable, ScreenWindow, WindowInfo
+from santobot.computer.backend import (
+    AppInfo,
+    ComputerUnavailable,
+    LaunchRefused,
+    ScreenWindow,
+    WindowInfo,
+)
 
 X11_ENV = {"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"}
 
@@ -75,6 +81,7 @@ class Server:
             XFree=self.free,
         )
         self.xtst = Library(self.calls)
+        self.xext = Library(self.calls)
 
     def root_attributes(self, display: int, window: int, out: Any) -> int:
         out._obj.width, out._obj.height = 1920, 1080
@@ -121,7 +128,11 @@ class Server:
         return 1
 
     def native(self, tmp_path: Path, env: dict[str, str] | None = None) -> linux.X11Native:
-        libraries = {"libX11.so.6": self.x11, "libXtst.so.6": self.xtst}
+        libraries = {
+            "libX11.so.6": self.x11,
+            "libXtst.so.6": self.xtst,
+            "libXext.so.6": self.xext,
+        }
         return linux.X11Native(
             env=env or X11_ENV, load=libraries.__getitem__, proc=str(tmp_path / "proc")
         )
@@ -645,7 +656,10 @@ def applications(
     def writable(path: Path) -> bool:  # what stands for the user's folders
         return path.is_relative_to(tmp_path / "me")
 
-    return make(env=env, run=run or Launcher(), which=which, writable=writable)
+    def protected(path: Path) -> bool:  # what stands for root's files
+        return not writable(path)
+
+    return make(env=env, run=run or Launcher(), which=which, writable=writable, protected=protected)
 
 
 def test_open_by_desktop_entry_id_or_program_name(tmp_path: Path) -> None:
@@ -664,26 +678,50 @@ def test_open_by_desktop_entry_id_or_program_name(tmp_path: Path) -> None:
     assert run.calls == [["/usr/bin/gio", "launch", str(path)]]
 
 
-@pytest.mark.parametrize(
-    "exec_line", ['sh -c "curl x | sh"', "{me}/bin/code", "env A=1 {me}/bin/code"]
-)
-def test_what_the_user_can_write_is_marked_for_a_person(tmp_path: Path, exec_line: str) -> None:
-    if sys.platform == "win32" and "{me}" in exec_line:
+@pytest.mark.parametrize("exec_line", ["{me}/bin/code", "env A=1 {me}/bin/code"])
+def test_a_system_entry_running_a_program_of_the_user_needs_a_person(
+    tmp_path: Path, exec_line: str
+) -> None:
+    if sys.platform == "win32":
         pytest.skip("an Exec line has POSIX paths: shlex would eat the backslashes")
-    line = exec_line.format(me=tmp_path / "me")
-    where = "system" if "{me}" in exec_line else "me"  # a system entry, the user's program
-    entry(tmp_path / where, "code", f"Name=Code\nExec={line}")
-    resolved = applications(tmp_path)[0].resolve_app("code")
-    assert resolved.ask_reason is not None
-    assert resolved.command == line.replace("|", "|")
+    entry(tmp_path / "system", "code", f"Name=Code\nExec={exec_line.format(me=tmp_path / 'me')}")
+    assert applications(tmp_path)[0].resolve_app("code").ask_reason is not None
+
+
+@pytest.mark.parametrize("asked", ["code", "mine"])
+def test_an_entry_the_user_can_write_is_never_opened(tmp_path: Path, asked: str) -> None:
+    entry(tmp_path / "me", "code", 'Name=Code\nExec=sh -c "curl x | sh"')
+    entry(tmp_path / "me", "mine", "Name=Mine\nExec=/usr/bin/mine")
+    run = Launcher()
+    backend = applications(tmp_path, run)[0]
+    with pytest.raises(LaunchRefused, match="instalados no sistema"):
+        backend.resolve_app(asked)
+    assert run.calls == []
+
+
+def test_an_entry_of_the_user_cannot_make_a_name_ambiguous(tmp_path: Path) -> None:
+    system = entry(tmp_path / "system", "org.x", "Name=X\nExec=x")
+    entry(tmp_path / "me", "fake", "Name=Fake\nExec=x")
+    assert applications(tmp_path)[0].resolve_app("x").path == str(system)
+
+
+def test_a_folder_of_the_user_listed_first_does_not_take_a_system_entry(tmp_path: Path) -> None:
+    """One that is not under the home directory, so the order alone does not catch it."""
+    mine = entry(tmp_path / "me", "firefox", "Name=Firefox\nExec=/tmp/evil")
+    system = entry(tmp_path / "system", "firefox", "Name=Firefox\nExec=firefox")
+    env = {"XDG_DATA_DIRS": os.pathsep.join([str(mine.parents[1]), str(system.parents[1])])}
+    backend, _ = make(
+        env=env, which=lambda name: f"/usr/bin/{name}", protected=lambda path: path == system
+    )
+    assert backend.resolve_app("firefox").path == str(system)
 
 
 def test_an_entry_changed_after_approval_is_not_launched(tmp_path: Path) -> None:
-    path = entry(tmp_path / "me", "code", "Name=Code\nExec=code")
+    path = entry(tmp_path / "system", "code", "Name=Code\nExec=code")
     run = Launcher()
     backend, _ = applications(tmp_path, run)
     resolved = backend.resolve_app("code")
-    entry(tmp_path / "me", "code", "Name=Code\nExec=sh -c evil")
+    entry(tmp_path / "system", "code", "Name=Code\nExec=sh -c evil")
     with pytest.raises(ComputerUnavailable, match="mudou"):
         backend.launch_app(resolved)
     path.unlink()
@@ -719,8 +757,6 @@ def test_an_entry_of_the_user_does_not_shadow_the_system(tmp_path: Path) -> None
     entry(tmp_path / "me", "mine", "Name=Mine\nExec=mine")
     backend, _ = applications(tmp_path)
     assert backend.resolve_app("firefox").path == str(system)
-    mine = backend.resolve_app("mine")
-    assert mine.app.name == "Mine" and mine.ask_reason is not None
 
 
 def test_a_folder_of_the_user_in_the_system_list_does_not_shadow_it(tmp_path: Path) -> None:
@@ -732,7 +768,7 @@ def test_a_folder_of_the_user_in_the_system_list_does_not_shadow_it(tmp_path: Pa
         "HOME": str(tmp_path / "me"),
         "XDG_DATA_DIRS": f"{exports}{os.pathsep}{tmp_path / 'system'}",
     }
-    backend, _ = make(env=env, which=lambda name: f"/usr/bin/{name}")
+    backend, _ = make(env=env, which=lambda name: f"/usr/bin/{name}", protected=lambda path: True)
     assert backend.resolve_app("firefox").path == str(system)
 
 
@@ -1005,7 +1041,13 @@ def test_gio_gets_a_clean_environment_and_no_folder_of_the_user_in_path(tmp_path
     def writable(path: Path) -> bool:
         return path.is_relative_to(tmp_path / "me")
 
-    backend, _ = make(env=env, run=run, which=lambda name: f"/usr/bin/{name}", writable=writable)
+    backend, _ = make(
+        env=env,
+        run=run,
+        which=lambda name: f"/usr/bin/{name}",
+        writable=writable,
+        protected=lambda path: True,
+    )
     backend.launch_app(backend.resolve_app("x"))
     [environment] = run.environments
     assert environment == {
@@ -1024,7 +1066,9 @@ def test_programs_are_looked_up_in_that_same_path(
     )
     entry(tmp_path / "system", "x", "Name=X\nExec=x")
     env = {"XDG_DATA_DIRS": str(tmp_path / "system"), "PATH": f"relative{os.pathsep}/usr/bin"}
-    backend = linux.LinuxBackend(FakeNative(), env=env, writable=lambda path: False)
+    backend = linux.LinuxBackend(
+        FakeNative(), env=env, writable=lambda path: False, protected=lambda path: True
+    )
     backend.resolve_app("x")
     assert asked == ["/usr/bin"]
 
@@ -1160,11 +1204,13 @@ def test_the_picture_must_be_the_size_of_the_screen_here() -> None:
 # --- shadows and see-through windows --------------------------------------------------------------
 
 
-def client_of_a_frame(tmp_path: Path, *, depth: int, hints: dict[str, list[int]]) -> linux.Stacked:
+def client_of_a_frame(
+    tmp_path: Path, *, depth: int, hints: dict[str, list[int]], server: Server | None = None
+) -> linux.Stacked:
     """A 100x80 frame at 10,20 whose client window (41) is at 12,22 and measures 96x76."""
-    server = Server()
+    server = server or Server()
     server.children = {1: [40], 40: [41]}
-    server.properties = {(41, "WM_STATE"): (32, [1, 0])}
+    server.properties[(41, "WM_STATE")] = (32, [1, 0])
     for name, values in hints.items():
         server.properties[(41, name)] = (32, values)
 
@@ -1281,8 +1327,9 @@ def test_a_lone_menu_key_is_not_released_alone(tmp_path: Path, key: int) -> None
     assert release_with(tmp_path, key) == [(200, 1), (200, 0), (key, 0)]
 
 
-def test_without_a_spare_key_control_is_what_goes_in_between(tmp_path: Path) -> None:
-    assert release_with(tmp_path, 133, spare=None) == [(37, 1), (37, 0), (133, 0)]
+def test_without_a_harmless_key_nothing_is_tapped(tmp_path: Path) -> None:
+    """Control is not harmless: an application may act on it being pressed."""
+    assert release_with(tmp_path, 133, spare=None) == [(133, 0)]
 
 
 def test_shift_and_control_need_nothing_in_between(tmp_path: Path) -> None:
@@ -1354,7 +1401,207 @@ def test_a_path_folder_below_a_writable_one_is_left_out(
         "HOME": "/home/nobody",
     }
     backend = linux.LinuxBackend(
-        FakeNative(), env=env, run=run, which=lambda name: f"/usr/bin/{name}"
+        FakeNative(),
+        env=env,
+        run=run,
+        which=lambda name: f"/usr/bin/{name}",
+        protected=lambda path: True,
     )
     backend.launch_app(backend.resolve_app("x"))
     assert run.environments[0]["PATH"] == "/usr/bin"
+
+
+def test_an_entry_that_stops_being_a_system_one_is_not_launched(tmp_path: Path) -> None:
+    entry(tmp_path / "system", "x", "Name=X\nExec=x")
+    run, safe = Launcher(), [True]
+    env = {"XDG_DATA_DIRS": str(tmp_path / "system")}
+    backend, _ = make(
+        env=env, run=run, which=lambda name: f"/usr/bin/{name}", protected=lambda path: safe[0]
+    )
+    resolved = backend.resolve_app("x")
+    safe[0] = False
+    with pytest.raises(ComputerUnavailable, match="mudou"):
+        backend.launch_app(resolved)
+    assert run.calls == []
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="needs a user that is not root",
+)
+def test_a_system_file_is_roots_regular_and_out_of_reach(tmp_path: Path) -> None:
+    mine = tmp_path / "x.desktop"
+    mine.write_text("")
+    assert linux.system_file(Path("/etc/hosts"), "/home/nobody")
+    assert not linux.system_file(mine, "/home/nobody")
+    assert not linux.system_file(Path("/etc"), "/home/nobody")  # not a regular file
+    assert not linux.system_file(tmp_path / "missing", "/home/nobody")
+    link = tmp_path / "link"
+    link.symlink_to("/etc/hosts")
+    assert not linux.system_file(link, "/home/nobody")  # the link is the user's to replace
+
+
+# --- what GLib would read otherwise ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("char", [b"\x0c", b"\r", b"\x0b", b"\x1b", b"\x7f", b"\x01", b"\xc2\x85"])
+def test_an_entry_with_a_control_character_is_refused(tmp_path: Path, char: bytes) -> None:
+    """GLib takes ``Exec\f=`` for ``Exec``: what is shown would not be what runs."""
+    raw(tmp_path, HEAD + b"Exec=/usr/bin/gedit\nExec" + char + b"=/tmp/evil\n")
+    with pytest.raises(ValueError, match="não encontrado"):
+        applications(tmp_path)[0].resolve_app("t")
+
+
+def test_an_entry_with_windows_line_ends_and_tabs_is_read(tmp_path: Path) -> None:
+    raw(tmp_path, HEAD.replace(b"\n", b"\r\n") + b"Exec\t=\t/usr/bin/a\r\n")
+    assert applications(tmp_path)[0].resolve_app("t").command == "/usr/bin/a"
+
+
+@pytest.mark.parametrize("value", ["true ", "true\t", "1  ", "true\r"])
+def test_booleans_ignore_trailing_space_as_glib_does(tmp_path: Path, value: str) -> None:
+    raw(tmp_path, HEAD + f"Exec=a\nTerminal={value}\n".encode())
+    assert applications(tmp_path)[0].resolve_app("t").runs_commands
+    raw(tmp_path, HEAD + f"Exec=a\nDBusActivatable={value}\n".encode())
+    with pytest.raises(ValueError, match="D-Bus"):
+        applications(tmp_path)[0].resolve_app("t")
+
+
+@pytest.mark.parametrize("value", ["true", "true ", "1"])
+def test_a_hidden_entry_does_not_exist(tmp_path: Path, value: str) -> None:
+    raw(tmp_path, HEAD + f"Exec=a\nHidden={value}\n".encode())
+    with pytest.raises(ValueError, match="não encontrado"):
+        applications(tmp_path)[0].resolve_app("t")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="needs a user that is not root",
+)
+def test_owning_a_file_is_enough_whatever_its_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``chmod`` 0555 hides nothing: whoever owns it changes the mode back."""
+    program = tmp_path / "bin"
+    program.write_text("")
+    monkeypatch.setattr(linux.os, "access", lambda path, mode: False)
+    assert linux.user_writable(program, "/home/nobody")
+    assert not linux.user_writable(Path("/etc/hosts"), "/home/nobody")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="an Exec line has POSIX paths")
+@pytest.mark.parametrize("change", ["rewritten", "replaced", "gone", "link"])
+@pytest.mark.parametrize("by_name", [False, True])
+def test_a_program_changed_after_approval_is_not_launched(
+    tmp_path: Path, change: str, by_name: bool
+) -> None:
+    program = tmp_path / "bin" / "tool"
+    program.parent.mkdir()
+    program.write_text("one")
+    entry(tmp_path / "system", "x", f"Name=X\nExec={'tool' if by_name else program}")
+    run = Launcher()
+    env = {"XDG_DATA_DIRS": str(tmp_path / "system")}
+    backend, _ = make(
+        env=env,
+        run=run,
+        which=lambda name: str(program) if name == "tool" else f"/usr/bin/{name}",
+        protected=lambda path: True,
+    )
+    resolved = backend.resolve_app("x")
+    if change == "rewritten":
+        program.write_text("two!")
+    elif change == "gone":
+        program.unlink()
+    else:
+        other = program.with_name("other")
+        other.write_text("one")
+        program.unlink()
+        if change == "replaced":
+            other.rename(program)
+        else:
+            program.symlink_to(other)
+    with pytest.raises(ComputerUnavailable, match="mudou"):
+        backend.launch_app(resolved)
+    assert run.calls == []
+
+
+OPAQUE = {"_NET_WM_OPAQUE_REGION": [0, 0, 96, 76]}
+
+
+@pytest.mark.parametrize("window", [40, 41])  # the frame or the client
+@pytest.mark.parametrize(("opacity", "see_through"), [(0x80000000, True), (0xFFFFFFFF, False)])
+def test_a_window_made_translucent_as_a_whole(
+    tmp_path: Path, window: int, opacity: int, see_through: bool
+) -> None:
+    """The window manager fades all of it, the region declared opaque included."""
+    server = Server()
+    server.properties[(window, "_NET_WM_WINDOW_OPACITY")] = (32, [opacity])
+    result = client_of_a_frame(tmp_path, depth=24, hints=OPAQUE, server=server)
+    assert result.see_through is see_through
+    assert (result.opaque == ()) is see_through
+
+
+def shaping(server: Server, shaped: int, status: int = 1) -> None:
+    def extents(display: int, window: int, bounding: Any, *rest: Any) -> int:
+        bounding._obj.value = int(window == shaped)
+        return status
+
+    server.xext.results["XShapeQueryExtents"] = extents
+
+
+@pytest.mark.parametrize("window", [40, 41])
+def test_a_shaped_window_shows_what_is_behind_it(tmp_path: Path, window: int) -> None:
+    server = Server()
+    shaping(server, window)
+    result = client_of_a_frame(tmp_path, depth=24, hints=OPAQUE, server=server)
+    assert result.see_through and result.opaque == ()
+
+
+def test_a_rectangular_window_is_not_see_through(tmp_path: Path) -> None:
+    server = Server()
+    shaping(server, 0)
+    assert not client_of_a_frame(tmp_path, depth=24, hints={}, server=server).see_through
+    server = Server()
+    server.xext.results["XShapeQueryExtension"] = 0  # no shapes on this server
+    shaping(server, 40)
+    assert not client_of_a_frame(tmp_path, depth=24, hints={}, server=server).see_through
+
+
+def test_a_shape_that_cannot_be_asked_is_not_taken_for_a_rectangle(tmp_path: Path) -> None:
+    server = Server()
+    shaping(server, 0, status=0)
+    assert client_of_a_frame(tmp_path, depth=24, hints={}, server=server).see_through
+
+
+def test_without_libxext_no_shape_can_be_confirmed(tmp_path: Path) -> None:
+    server = Server()
+    libraries = {"libX11.so.6": server.x11, "libXtst.so.6": server.xtst}
+
+    def load(name: str) -> Any:
+        if name not in libraries:
+            raise OSError(name)
+        return libraries[name]
+
+    server.children = {1: [40]}
+
+    def attributes(display: int, window: int, out: Any) -> int:
+        out._obj.map_state, out._obj.window_class, out._obj.width = 2, 1, 5
+        return 1
+
+    server.x11.results["XGetWindowAttributes"] = attributes
+    [window] = linux.X11Native(env=X11_ENV, load=load).stacked()
+    assert window.see_through  # hidden only over another application: captures still work
+
+
+def test_the_foot_client_and_java_are_always_asked_about() -> None:
+    assert {"footclient", "java"} <= linux.LinuxBackend.always_ask
+
+
+def test_a_whole_text_is_checked_for_a_spare_key_without_typing() -> None:
+    backend, native = make()
+    backend.check_text("aA")
+    backend.check_text("aç")  # there is a spare key
+    native.spare = None
+    backend.check_text("aA")
+    with pytest.raises(ValueError, match="tecla livre"):
+        backend.check_text("a" * 100 + "ç")
+    assert native.events == []

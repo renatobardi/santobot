@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import ntpath
 import os
 import re
@@ -32,6 +33,8 @@ from santobot.computer.backend import (
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _GA_ROOT = 2
 _SW_RESTORE = 9
+_SE_FILE_OBJECT, _OWNER_INFORMATION = 1, 1
+_TOKEN_QUERY, _TOKEN_USER = 0x8, 1
 _GWL_EXSTYLE, _WS_EX_LAYERED = -20, 0x80000
 _FRAME_HOST = "applicationframehost.exe"
 _CORE_WINDOW = "Windows.UI.Core.CoreWindow"
@@ -192,6 +195,8 @@ _ALWAYS_ASK = frozenset(
         "python.exe",
         "pythonw.exe",
         "node.exe",
+        "java.exe",
+        "javaw.exe",
         "ftp.exe",
         "mstsc.exe",
         "putty.exe",
@@ -264,7 +269,10 @@ def hosted_process(
     """
     if process is None or process.casefold() != _FRAME_HOST:
         return process
-    inside = {name for kind, name in children() if kind == _CORE_WINDOW and name}
+    found = list(children())
+    if any(name is None for _, name in found):
+        return None  # it may be a second application: nobody is named
+    inside = {name for kind, name in found if kind == _CORE_WINDOW and name}
     hosted = [name for name in inside if name.casefold() != _FRAME_HOST]
     return hosted[0] if len(hosted) == 1 else None
 
@@ -272,6 +280,51 @@ def hosted_process(
 def owner_of(window: int, process: str | None) -> str | None:
     """Who is under the pointer: a window of an unknown owner is somebody, never ``None``."""
     return None if not window else process or UNIDENTIFIED
+
+
+def owned_by_user(path: str, advapi32: Any, kernel32: Any) -> bool:
+    """Whether the user of this process owns ``path``, and so may rewrite its permissions.
+
+    ``True`` whenever it cannot be told.
+    """
+    from ctypes import wintypes
+
+    pointer, handle, dword = ctypes.c_void_p, wintypes.HANDLE, wintypes.DWORD
+    reference = ctypes.c_void_p  # anything passed by reference
+    for function, arguments in (
+        (advapi32.GetNamedSecurityInfoW, [wintypes.LPCWSTR, ctypes.c_int, dword, *[reference] * 5]),
+        (advapi32.OpenProcessToken, [handle, dword, reference]),
+        (advapi32.GetTokenInformation, [handle, ctypes.c_int, pointer, dword, reference]),
+        (advapi32.EqualSid, [pointer, pointer]),
+        (kernel32.CloseHandle, [handle]),
+        (kernel32.LocalFree, [pointer]),
+    ):
+        function.argtypes = arguments
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = handle
+
+    owner, descriptor = pointer(), pointer()
+    references = (ctypes.byref(owner), None, None, None, ctypes.byref(descriptor))
+    if advapi32.GetNamedSecurityInfoW(path, _SE_FILE_OBJECT, _OWNER_INFORMATION, *references):
+        return True
+    try:
+        token = handle()
+        process = kernel32.GetCurrentProcess()
+        if not advapi32.OpenProcessToken(process, _TOKEN_QUERY, ctypes.byref(token)):
+            return True
+        try:
+            needed = dword()
+            information = advapi32.GetTokenInformation
+            information(token, _TOKEN_USER, None, 0, ctypes.byref(needed))
+            buffer = ctypes.create_string_buffer(max(needed.value, ctypes.sizeof(pointer)))
+            if not information(token, _TOKEN_USER, buffer, needed, ctypes.byref(needed)):
+                return True
+            user = ctypes.cast(buffer, ctypes.POINTER(pointer))[0]  # TOKEN_USER starts with it
+            return bool(advapi32.EqualSid(owner, user))
+        finally:
+            kernel32.CloseHandle(token)
+    finally:
+        kernel32.LocalFree(descriptor)
 
 
 def modifier_releases(held: Callable[[int], bool]) -> list[tuple[int, bool]]:
@@ -405,11 +458,19 @@ class WindowsNative:
             realpath=self.real_path,
         )
 
+    def owned(self, path: str) -> bool:
+        if sys.platform != "win32":
+            return True
+        return owned_by_user(path, ctypes.WinDLL("advapi32"), ctypes.WinDLL("kernel32"))
+
     def real_path(self, path: str) -> str:
         return os.path.realpath(path)
 
-    def identity(self, path: str) -> tuple[int, ...]:
-        return file_identity(path)
+    def identity(self, path: str) -> tuple[object, ...]:
+        """Times are no proof here (``st_ctime`` is the creation), so the contents are hashed."""
+        with open(path, "rb") as file:
+            digest = hashlib.file_digest(file, "sha256").hexdigest()
+        return (*file_identity(path), digest)
 
     def start(self, path: str, environment: dict[str, str]) -> None:
         if sys.platform != "win32":
@@ -581,9 +642,25 @@ class WindowsBackend:
         except OSError as error:
             raise ValueError(f"não foi possível ler o programa: {identifier}") from error
         files = tuple(dict.fromkeys((path, identity[0])))
+        if reason is None and self._user_owns(identity[0]):
+            reason = "Sua conta é dona deste programa ou de uma pasta acima dele: confira."
         return Resolved(app, path=path, handle=identity, ask_reason=reason, files=files)
 
-    def _identity(self, path: str) -> tuple[str, tuple[int, ...]]:
+    def _user_owns(self, path: str) -> bool:
+        """The program or a folder above it that is not one of Windows' own."""
+        root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+        programs = ("PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432")
+        folders = [root, ntpath.join(root, "System32")]
+        folders += [os.environ[key] for key in programs if os.environ.get(key)]
+        standard = {ntpath.normcase(folder) for folder in folders}
+        place = path
+        while ntpath.dirname(place) != place:  # up to the drive
+            if ntpath.normcase(place) not in standard and self._native.owned(place):
+                return True
+            place = ntpath.dirname(place)
+        return False
+
+    def _identity(self, path: str) -> tuple[str, tuple[object, ...]]:
         real = self._native.real_path(path)
         return str(real), self._native.identity(real)
 
@@ -645,6 +722,9 @@ class WindowsBackend:
             move=clean(self._native.move),
             release=self._native.release,
         )
+
+    def check_text(self, text: str) -> None:
+        """Every character can be typed here."""
 
     def type_text(self, text: str) -> None:
         self._native.release_modifiers()

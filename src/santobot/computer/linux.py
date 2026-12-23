@@ -29,9 +29,11 @@ from santobot.computer.backend import (
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    LaunchRefused,
     Resolved,
     ScreenWindow,
     WindowInfo,
+    file_identity,
     launch_environment,
     matches_shortcut,
     perform_drag,
@@ -39,6 +41,7 @@ from santobot.computer.backend import (
     validate_button,
     validate_direction,
     validate_key,
+    validate_text,
 )
 
 WAYLAND_UNSUPPORTED = (
@@ -84,6 +87,10 @@ _X11: dict[str, tuple[Any, list[Any]]] = {
     "XGetKeyboardMapping": (ctypes.c_void_p, [_Display, _keycode, _int, _ref]),
     "XChangeKeyboardMapping": (_int, [_Display, _int, _int, ctypes.POINTER(_KeySym), _int]),
 }
+_XEXT: dict[str, tuple[Any, list[Any]]] = {
+    "XShapeQueryExtension": (_bool, [_Display, _ref, _ref]),
+    "XShapeQueryExtents": (_int, [_Display, _Window, *[_ref] * 10]),
+}
 _XTST: dict[str, tuple[Any, list[Any]]] = {
     "XTestQueryExtension": (_bool, [_Display, *[_ref] * 4]),
     "XTestFakeMotionEvent": (_int, [_Display, _int, _int, _int, ctypes.c_ulong]),
@@ -97,6 +104,7 @@ _FROM_PAGER = 2  # window managers honour activation requests that say so
 _XKB_CORE_KEYBOARD = 0x100
 _LOCK_MASK = 2
 _MAX_DESCENDANTS = 64
+_OPAQUE = 0xFFFFFFFF  # _NET_WM_WINDOW_OPACITY of a window that is not faded
 _LOCK_TIMEOUT_S = 3.0
 _MENU_KEYSYMS = ("Alt_L", "Alt_R", "Meta_L", "Meta_R", "Super_L", "Super_R", "Hyper_L", "Hyper_R")
 _MAX_TOPLEVEL = 2048
@@ -212,6 +220,10 @@ class X11Native:
             self._xtst = _declare(load("libXtst.so.6"), _XTST)
         except OSError as error:
             raise ComputerUnavailable(_NO_LIBRARIES) from error
+        # libXext comes with libXtst; without it every window counts as possibly shaped.
+        self._xext = None
+        with contextlib.suppress(OSError, AttributeError):
+            self._xext = _declare(load("libXext.so.6"), _XEXT)
         self._proc = proc
         self._lock = threading.RLock()
         self._x11.XSetErrorHandler(_on_error)
@@ -261,7 +273,8 @@ class X11Native:
         """Let go of every modifier the person holds: ours are pressed one by one.
 
         Super or Alt released with nothing in between opens the overview or a menu, so a key
-        that does nothing is tapped first, while it is still down.
+        that does nothing is tapped first, while it is still down. With no such key on the
+        keyboard the modifiers are simply released.
         """
         with self._locked() as display:
             keys = (ctypes.c_ubyte * 32)()  # one bit per keycode
@@ -273,11 +286,10 @@ class X11Native:
             held = sorted(
                 {code for code in codes.values() if code and keys[code // 8] & (1 << code % 8)}
             )
-            if any(codes[name] in held for name in _MENU_KEYSYMS):
-                mask = self.spare_keycode() or codes["Control_L"]
-                if mask:
-                    self._xtst.XTestFakeKeyEvent(display, mask, True, 0)
-                    self._xtst.XTestFakeKeyEvent(display, mask, False, 0)
+            menu = any(codes[name] in held for name in _MENU_KEYSYMS)
+            if menu and (mask := self.spare_keycode()):
+                self._xtst.XTestFakeKeyEvent(display, mask, True, 0)
+                self._xtst.XTestFakeKeyEvent(display, mask, False, 0)
             for code in held:
                 self._xtst.XTestFakeKeyEvent(display, code, False, 0)
             self._x11.XSync(display, False)
@@ -312,9 +324,12 @@ class X11Native:
         attributes = frame if client == window else self._attributes(display, client)
         if attributes is None:
             return Stacked(window, None)
-        see_through = 32 in (frame.depth, attributes.depth)
+        both = dict.fromkeys((window, client))  # the frame and what it frames
+        # Faded as a whole, or cut to a shape: no part of it is surely opaque.
+        uncertain = any(self._faded(w) or self._shaped(display, w) for w in both)
+        see_through = uncertain or 32 in (frame.depth, attributes.depth)
         extents = self._numbers(client, "_GTK_FRAME_EXTENTS")
-        region = self._numbers(client, "_NET_WM_OPAQUE_REGION")
+        region = [] if uncertain else self._numbers(client, "_NET_WM_OPAQUE_REGION")
         if not extents and not region:
             return Stacked(window, bounds, see_through=see_through)
         x, y, child = _int(), _int(), _Window()  # where the client is on the screen
@@ -330,6 +345,23 @@ class X11Native:
             for dx, dy, width, height in zip(*[iter(region)] * 4, strict=False)
         )
         return Stacked(window, bounds, inner, see_through, opaque)
+
+    def _faded(self, window: int) -> bool:
+        opacity = self._numbers(window, "_NET_WM_WINDOW_OPACITY")
+        return bool(opacity) and opacity[0] & _OPAQUE != _OPAQUE
+
+    def _shaped(self, display: Any, window: int) -> bool:
+        """Whether the window may be other than a rectangle: ``True`` if that cannot be told."""
+        if self._xext is None:
+            return True
+        unused = [_int(), _int()]
+        if not self._xext.XShapeQueryExtension(display, *map(ctypes.byref, unused)):
+            return False  # no shapes on this server
+        bounding, clip = _int(), _int()
+        places = [_int(), _int(), _uint(), _uint(), _int(), _int(), _uint(), _uint()]
+        references = (bounding, *places[:4], clip, *places[4:])
+        read = self._xext.XShapeQueryExtents(display, window, *map(ctypes.byref, references))
+        return not read or bool(bounding.value)
 
     def screen_size(self) -> tuple[int, int]:
         """Asked of the server each time: Xlib's own figures are those of the start."""
@@ -606,6 +638,8 @@ _ALWAYS_ASK = frozenset(
         "lxterminal",
         "mate-terminal",
         "foot",
+        "footclient",
+        "java",
         "guake",
         "yakuake",
         "ksh",
@@ -656,6 +690,15 @@ def _run(argv: list[str], environment: dict[str, str]) -> int:
     ).returncode
 
 
+def _identity_of(program: str) -> tuple[str, tuple[int, ...]] | None:
+    """The real file a program name stands for, and what tells whether it is still that one."""
+    try:
+        real = os.path.realpath(program, strict=True)
+        return real, file_identity(real)
+    except OSError:
+        return None
+
+
 def _files_of(entry: _Entry, program: str) -> tuple[str, ...]:
     """The entry, its program and every path its command line names."""
     words = shlex.split(entry.exec_line)
@@ -664,19 +707,49 @@ def _files_of(entry: _Entry, program: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(filter(None, paths)))
 
 
+def _controls(folder: Path) -> bool:
+    """Whether the user owns it (and so may change its mode) or may write it as it is."""
+    user = getattr(os, "getuid", None)
+    try:
+        owned = user is not None and os.lstat(folder).st_uid == user()
+    except OSError:
+        owned = False
+    return owned or os.access(folder, os.W_OK)
+
+
 def user_writable(path: Path, home: str) -> bool:
     """Whether the user, and so an agent with a shell, can put something else at ``path``."""
     mine = Path(home).resolve()
     return any(
         place.is_relative_to(mine)
         # Every folder above counts: renaming one puts another tree at the same path.
-        or any(os.access(folder, os.W_OK) for folder in (place, *place.parents))
+        or any(_controls(folder) for folder in (place, *place.parents))
         for place in (path, path.resolve())
     )
 
 
-_TRUE = ("true", "1")
+def system_file(path: Path, home: str) -> bool:
+    """A regular file of root's that the user cannot put something else in place of."""
+    try:
+        file, link = os.stat(path), os.lstat(path)
+    except OSError:
+        return False
+    owned = file.st_uid == 0 and link.st_uid == 0  # Flatpak and Snap export links
+    return stat.S_ISREG(file.st_mode) and owned and not user_writable(path, home)
+
+
+_NOT_A_SYSTEM_ENTRY = (
+    "a entrada .desktop está num local que o usuário pode alterar: o SantoBot só abre apps "
+    "instalados no sistema"
+)
+
+
 _ESCAPES = {"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
+
+
+def _true(section: Mapping[str, str], key: str) -> bool:
+    """A boolean as GLib reads it: space after the word does not count."""
+    return section.get(key, "").rstrip(" \t") in ("true", "1")
 
 
 def _unescape(value: str) -> str:
@@ -692,14 +765,17 @@ def _desktop_entry(text: str) -> dict[str, str]:
     """The ``[Desktop Entry]`` group, read the way GLib's key files are: that is what launches.
 
     Keys are case sensitive, an indented line is a line like any other, and only a newline ends
-    one. Anything that two readers could take differently raises ``ValueError``.
+    one. Anything that two readers could take differently raises ``ValueError``: GLib also
+    takes a form feed or a carriage return for space, so no control character but tab and the
+    line ends is accepted.
     """
     groups: dict[str, dict[str, str]] = {}
     group: dict[str, str] | None = None
-    if "\x00" in text:
-        raise ValueError("NUL in entry")
+    text = text.replace("\r\n", "\n")
+    if any(unicodedata.category(c) == "Cc" and c not in "\t\n" for c in text):
+        raise ValueError("control character in entry")
     for line in text.split("\n"):
-        line = line.removesuffix("\r").lstrip(" \t")
+        line = line.lstrip(" \t")
         if not line or line.startswith("#"):
             continue
         if line.startswith("["):
@@ -736,7 +812,7 @@ def _read_entry(path: Path) -> _Entry | None:
         words = shlex.split(exec_line)
     except (OSError, ValueError):
         return None
-    hidden = section.get("Hidden") == "true"
+    hidden = _true(section, "Hidden")
     if section.get("Type") != "Application" or hidden or not words:
         return None
     command = next((w.partition("=")[2] for w in words if w.startswith("--command=")), "")
@@ -751,8 +827,8 @@ def _read_entry(path: Path) -> _Entry | None:
         words[0],
         exec_line,
         text,
-        section.get("Terminal") in _TRUE,
-        section.get("DBusActivatable") in _TRUE,
+        _true(section, "Terminal"),
+        _true(section, "DBusActivatable"),
     )
 
 
@@ -769,12 +845,14 @@ class LinuxBackend:
         run: Callable[[list[str], dict[str, str]], int] = _run,
         which: Callable[[str], str | None] | None = None,
         writable: Callable[[Path], bool] | None = None,
+        protected: Callable[[Path], bool] | None = None,
     ) -> None:
         self._native: Any = native if native is not None else X11Native()
         self._env = env
         self._run = run
         home = env.get("HOME") or os.path.expanduser("~")
         self._writable = writable or functools.partial(user_writable, home=home)
+        self._protected = protected or functools.partial(system_file, home=home)
         # What the user can write stays out: a file there would answer for a system program.
         folders = [
             folder
@@ -897,10 +975,16 @@ class LinuxBackend:
             raise ValueError(f"o teclado não tem a tecla {name}")
         return int(keycode)
 
+    def check_text(self, text: str) -> None:
+        """A character the layout lacks takes a spare key: without one nothing is typed."""
+        keysyms = (_keysym(c) for c in set(text) if c not in "\n\t")
+        lacking = any(not self._locate(keysym)[0] for keysym in keysyms)
+        if lacking and self._native.spare_keycode() is None:
+            raise ValueError("sem tecla livre para digitar caracteres fora do layout")
+
     def type_text(self, text: str) -> None:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
-        if any(unicodedata.category(c) in ("Cc", "Cs") and c not in "\n\t" for c in text):
-            raise ValueError("o texto tem caracteres de controle que não podem ser digitados")
+        validate_text(text)
         self._native.release_modifiers()
         named = {"\n": "Return", "\t": "Tab"}
         keys = []
@@ -953,8 +1037,7 @@ class LinuxBackend:
     # --- applications ------------------------------------------------------------------------
 
     def _entries(self) -> dict[str, _Entry]:
-        """Installed applications by desktop entry id. The system's come first, so that a file
-        written in the user's folders cannot take the place of one."""
+        """Desktop entries by id. A system one is never displaced by a file of the user's."""
         home = self._env.get("HOME") or os.path.expanduser("~")
         roots = (self._env.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(os.pathsep)
         roots.append(self._env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"))
@@ -963,17 +1046,31 @@ class LinuxBackend:
         entries: dict[str, _Entry] = {}
         for root in filter(os.path.isabs, roots):
             for path in sorted(Path(root, "applications").glob("*.desktop")):
-                if path.stem not in entries and (entry := _read_entry(path)):
+                held = entries.get(path.stem)
+                if held and (self._system(held.path) or not self._system(path)):
+                    continue
+                if entry := _read_entry(path):
                     entries[path.stem] = entry
         return entries
+
+    def _system(self, path: Path) -> bool:
+        """Whether an entry is one of the system's, the only kind that is opened."""
+        home = self._env.get("HOME") or os.path.expanduser("~")
+        data = self._env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+        return not path.is_relative_to(data) and self._protected(path)
 
     def _entry(self, identifier: str) -> _Entry:
         entries = self._entries()
         if identifier in _WRAPPERS:
             raise ValueError(f"app não encontrado: {identifier}")
         if found := entries.get(identifier):
+            if not self._system(found.path):
+                raise LaunchRefused(_NOT_A_SYSTEM_ENTRY)
             return found
-        named = [e for e in entries.values() if e.program == identifier]
+        every = [e for e in entries.values() if e.program == identifier]
+        named = [e for e in every if self._system(e.path)]
+        if every and not named:
+            raise LaunchRefused(_NOT_A_SYSTEM_ENTRY)
         if len(named) > 1:
             raise ValueError(f"nome ambíguo: {identifier}; use o id da entrada .desktop")
         if not named:
@@ -989,29 +1086,38 @@ class LinuxBackend:
                 "a entrada é ativada por D-Bus (DBusActivatable): o que abriria pode não ser o "
                 "Exec mostrado, por isso o SantoBot não a abre"
             )
-        program = entry.executable
-        if not posixpath.isabs(program):
-            program = self._which(program) or ""
+        program = self._program(entry)
         reason = None
-        if self._writable(entry.path) or (program and self._writable(Path(program))):
-            reason = "A entrada ou o programa estão numa pasta que você pode alterar: confira."
+        if program and self._writable(Path(program)):
+            reason = "O programa está num local que você pode alterar: confira."
         app = AppInfo(entry.name, entry_id, aliases=(*entry.names(entry_id), identifier))
         return Resolved(
             app,
             path=str(entry.path),
-            handle=(entry.path, entry.text),
+            handle=(entry.path, entry.text, _identity_of(program)),
             ask_reason=reason,
             command=entry.exec_line,
             files=_files_of(entry, program),
             runs_commands=entry.in_terminal,
         )
 
+    def _program(self, entry: _Entry) -> str:
+        """Full path of what ``Exec`` starts; empty if it cannot be found."""
+        if posixpath.isabs(entry.executable):
+            return entry.executable
+        return self._which(entry.executable) or ""
+
     def launch_app(self, resolved: Resolved) -> None:
-        path, approved = cast("tuple[Path, str]", resolved.handle)
+        path, approved, program = cast("tuple[Path, str, object]", resolved.handle)
         name = resolved.app.name
         current = _read_entry(path)
-        if current is None or current.text != approved:
-            raise ComputerUnavailable(f"A entrada de {name} mudou depois da aprovação.")
+        if (
+            current is None
+            or current.text != approved
+            or not self._system(path)
+            or _identity_of(self._program(current)) != program
+        ):
+            raise ComputerUnavailable(f"{name} mudou depois da aprovação.")
         gio = self._which("gio")
         if gio is None:
             raise ComputerUnavailable("Programa `gio` não encontrado (pacote libglib2.0-bin).")

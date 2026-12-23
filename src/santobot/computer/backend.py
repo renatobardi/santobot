@@ -30,6 +30,10 @@ class ComputerUnavailable(Exception):
     """Computer use cannot work here; the PT-BR message says how to fix it."""
 
 
+class LaunchRefused(ValueError):
+    """The application is there and is never launched: nobody is asked. The message says why."""
+
+
 def clean_name(text: str) -> str:
     """A name the system reports, with whatever could forge a line or hide text escaped."""
     return "".join(
@@ -168,6 +172,10 @@ class InputBackend(Protocol):
         """
         ...
 
+    def check_text(self, text: str) -> None:
+        """Raise ``ValueError`` if some of ``text`` cannot be typed, before any of it is."""
+        ...
+
     def type_text(self, text: str) -> None: ...
     def press_key(self, key: str, modifiers: Sequence[str] = ()) -> None: ...
     def resolve_app(self, identifier: str) -> Resolved:
@@ -223,6 +231,12 @@ def validate_key(key: str, modifiers: Sequence[str] = ()) -> tuple[str, tuple[st
     if unknown:
         raise ValueError(f"unknown modifier: {unknown[0]!r}")
     return key, tuple(dict.fromkeys(modifiers))
+
+
+def validate_text(text: str) -> None:
+    """Text is typed piece by piece: what would be refused is refused before the first one."""
+    if any(unicodedata.category(c) in ("Cc", "Cs") and c not in "\n\r\t" for c in text):
+        raise ValueError("o texto tem caracteres de controle que não podem ser digitados")
 
 
 def validate_button(button: str) -> None:
