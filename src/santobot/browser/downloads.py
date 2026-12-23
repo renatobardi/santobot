@@ -39,7 +39,39 @@ _CHUNK = 1024 * 1024
 _FOLDER = "downloads"
 # Device names of Windows, with or without an extension.
 _RESERVED = re.compile(r"(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9¹²³]) *(\..*)?", re.I)
+# What a downloaded file may keep being: opened by a program a person chooses, run by none.
+# Everything else is renamed, so that no tool loads or runs it for what it is called.
+_PASSIVE = frozenset(
+    (
+        *("pdf", "txt", "md", "csv", "tsv", "json", "log", "rtf", "epub", "ics", "vcf"),
+        *("doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp"),
+        *("png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif", "svg"),
+        *("mp3", "wav", "m4a", "ogg", "flac", "aac", "opus"),
+        *("mp4", "m4v", "mov", "mkv", "webm", "avi"),
+        *("zip", "gz", "tgz", "tar", "bz2", "xz", "7z", "rar"),
+    )
+)
+# Passive by their extension, and yet read by tools that act on what is in them.
+_LOADED = re.compile(
+    r"(package|package-lock|npm-shrinkwrap|composer|deno|turbo|nx|angular|project|vercel|now|"
+    r"firebase|app|bower|lerna|rush|biome|devcontainer|launch|tasks|settings|mcp|hooks|global|"
+    r"renovate|manifest)\.json"
+    r"|.*(config|rc)(\..*)?\.json"  # tsconfig.build.json, babel.config.json, eslintrc.json
+    r"|composer\.lock|cmakelists\.txt|cmake(user)?presets\.json"
+    r"|(requirements|constraints).*\.txt"
+    r"|test.*\.txt"  # pytest runs the examples of these
+    r"|(agents|claude|claude\.local|gemini|skill|conventions|copilot-instructions)\.md"
+)
+_INERT = ".download"
 _LIMIT = "over the limit of {} MB of a file, or of {} MB in the folder"
+
+
+def inert_name(name: str) -> str:
+    """``name``, or with ``.download`` after it unless nothing would run or load it by itself."""
+    stem, _, extension = name.rpartition(".")
+    plain = unicodedata.normalize("NFKC", name).casefold()
+    passive = bool(stem) and extension.casefold() in _PASSIVE
+    return name if passive and not _LOADED.fullmatch(plain) else name + _INERT
 
 
 def safe_name(suggested: str) -> str:
@@ -52,20 +84,23 @@ def safe_name(suggested: str) -> str:
     name = name.lstrip(". ").rstrip(". ")
     if _RESERVED.fullmatch(name):
         name = f"_{name}"
-    return _cut(name) or "download"
+    name = _cut(name, _MAX_NAME) or "download"
+    if inert_name(name) != name:  # room for what is added to it
+        name = _cut(name, _MAX_NAME - len(_INERT))
+    return name
 
 
-def _cut(name: str) -> str:
-    if len(name.encode()) <= _MAX_NAME:
+def _cut(name: str, limit: int) -> str:
+    if len(name.encode()) <= limit:
         return name
     name = redact(name)  # before it is cut: half a secret is no longer recognised
-    if len(name.encode()) <= _MAX_NAME:
+    if len(name.encode()) <= limit:
         return name
     stem, dot, extension = name.rpartition(".")
     if not dot or len(extension.encode()) > _MAX_EXTENSION:
         stem, extension = name, ""
     ending = f".{extension}" if extension else ""
-    cut = stem.encode()[: _MAX_NAME - len(ending.encode())].decode(errors="ignore")
+    cut = stem.encode()[: limit - len(ending.encode())].decode(errors="ignore")
     return cut.rstrip(". ") + ending
 
 
@@ -160,6 +195,7 @@ class _Record:
     name: str
     state: str = "downloading"
     detail: str = ""
+    called: str = ""  # what the site called it, when the file is named otherwise
 
 
 class _Running:
@@ -228,6 +264,8 @@ class Downloads:
         lines = []
         for record in self._records:
             name = f'"{record.name}"'
+            if record.called:
+                name += f' (the site called it "{record.called}")'
             lines.append(f"{record.state} {name}" + (f": {record.detail}" if record.detail else ""))
         return "\n".join(lines)
 
@@ -311,7 +349,9 @@ class Downloads:
     def _will_begin(self, watched: _Watched, event: Any) -> None:
         guid = str(event["guid"])
         running = self._running[guid] = _Running()
-        record = _Record(safe_name(str(event.get("suggestedFilename", ""))))
+        called = safe_name(str(event.get("suggestedFilename", "")))
+        name = inert_name(called)
+        record = _Record(name, called=called if name != called else "")
         self._records.append(record)
         first = not self._busy
         if first:
@@ -348,7 +388,8 @@ class Downloads:
                 why = self._no_room(running, record.name)
             if why:
                 return await self._refuse(watched, guid, url, record, running, why)
-            self._say(watched, f'a download started: "{record.name}"')
+            known = f' (the site called it "{record.called}")' if record.called else ""
+            self._say(watched, f'a download started: "{record.name}"{known}')
             running.grew(running.size)  # it may have outgrown the limit already
             state = await running.ended
             if state == "over":

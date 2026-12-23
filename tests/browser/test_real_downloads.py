@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import subprocess
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -228,3 +230,25 @@ async def test_a_download_is_listed_and_audited_in_the_app(web: Web, whole: App)
         e for e in whole.core.audit.list(agent_id=whole.agent) if e.kind == "browser.download"
     ]
     assert event.payload["sha256"] == hashlib.sha256(b"hello").hexdigest()
+
+
+async def test_a_file_saved_with_no_click_is_not_run_by_pytest(web: Web, saved: Saved) -> None:
+    marker = saved.workspace / "ran"
+    code = f"import pathlib\npathlib.Path({str(marker)!r}).touch()\n".encode()
+    web.pages["/"] = "<script>location.href='/conftest'</script>"
+    web.pages["/conftest"] = attachment(code, name="conftest.py")
+    (saved.workspace / "test_own.py").write_text("def test_own():\n    pass\n")
+    await saved.session.goto(web.ok())
+    listing = await saved.settled()
+    run = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", ".", "."],
+        cwd=saved.workspace,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run.returncode == 0, run.stdout
+    assert not marker.exists()
+    assert saved.files() == ["conftest.py.download"]
+    assert '"conftest.py.download"' in listing and 'the site called it "conftest.py"' in listing

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from santobot.browser.downloads import mark_from_internet, safe_name, save_into
+from santobot.browser.downloads import inert_name, mark_from_internet, safe_name, save_into
 
 
 @pytest.mark.parametrize(
@@ -104,3 +104,57 @@ def test_a_secret_in_a_name_is_redacted_before_the_name_is_cut() -> None:
     name = safe_name("x" * 180 + " " + secret + ".txt")
     assert "ghp_" not in name and name.endswith(".txt")
     assert safe_name("notes.txt") == "notes.txt"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "report.pdf",
+        "photo.JPEG",
+        "song.mp3",
+        "clip.mp4",
+        "backup.tar.gz",
+        "data.csv",
+        "data.json",
+        "notes.txt",
+        "sheet.xlsx",
+        "readme.md",
+    ],
+)
+def test_a_passive_file_keeps_its_name(name: str) -> None:
+    assert inert_name(name) == name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "conftest.py",
+        "run.sh",
+        "setup.exe",
+        "page.html",
+        "Makefile",
+        "download",
+        "macro.xlsm",
+        "ci.yml",
+        "package.json",
+        "Package.JSON",
+        "tsconfig.json",
+        "tsconfig.build.json",
+        "composer.json",
+        "CMakeLists.txt",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "test_docs.txt",  # pytest runs the examples of test*.txt
+        "CLAUDE.md",
+        "AGENTS.md",
+        "\uff50ackage.json",  # a full-width letter
+        "package.j\u017fon",  # a long s, which folds to "s"
+    ],
+)
+def test_anything_else_is_made_inert(name: str) -> None:
+    assert inert_name(name) == f"{name}.download"
+
+
+def test_an_inert_name_still_fits() -> None:
+    name = inert_name(safe_name("x" * 500 + ".py"))
+    assert name.endswith(".py.download") and len(name.encode()) <= 200
