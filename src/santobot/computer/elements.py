@@ -70,6 +70,7 @@ def walk(
             if not (element.secure or other):  # what is inside one may mirror what was typed
                 children = list(source.children(handle, MAX_NODES - len(found), deadline))
         except ElementGone:
+            cut["um elemento sumiu durante a leitura"] = None
             continue
         except ComputerUnavailable:
             if not found:
@@ -86,21 +87,32 @@ def walk(
     return found, list(cut)
 
 
-def quoted(text: str, limit: int = MAX_TEXT) -> str:
-    """As JSON, so that it cannot pass for another line or field.
+def quoted(text: str, name: str | None = None) -> str:
+    """As JSON, so that it cannot pass for another line or field. ``name`` is that of the field
+    ``text`` is the value of, which may be what says that it is a secret.
 
     Cut after escaping: one invisible character is written as six.
     """
-    escaped = clean_name(json.dumps(redact(text[:_SCANNED]), ensure_ascii=False)[1:-1])
-    return f'"{_cut(escaped, limit)}"'
+    head = _scanned(text)
+    safe = redact(head) if name is None else redact_obj({"name": name, "value": head})["value"]
+    escaped = clean_name(json.dumps(safe, ensure_ascii=False)[1:-1])
+    cut = len(head) < len(text) or len(escaped) > MAX_TEXT
+    return f'"{escaped[:MAX_TEXT]}{"…" if cut else ""}"'
+
+
+def _scanned(text: str) -> str:
+    """What the redaction looks at. Never half a word: half a secret is not recognised."""
+    if len(text) <= _SCANNED:
+        return text
+    head = text[:_SCANNED]
+    if head[-1].isspace() or text[_SCANNED].isspace():
+        return head
+    words = head.rsplit(None, 1)
+    return words[0] if len(words) == 2 else ""
 
 
 def role_of(element: Element) -> str:
     return element.role if _ROLE.fullmatch(element.role) else "elemento"
-
-
-def _cut(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[:limit] + "…"
 
 
 def describe(element: Element, place: Place) -> str:
@@ -110,9 +122,7 @@ def describe(element: Element, place: Place) -> str:
         parts.append("campo seguro")
     else:
         if element.value:
-            # With its name, which may be what says that it is a secret.
-            pair = {"name": element.name, "value": element.value[:_SCANNED]}
-            parts.append(f"value={quoted(redact_obj(pair)['value'])}")
+            parts.append(f"value={quoted(element.value, element.name)}")
         if element.states:
             parts.append(f"({', '.join(element.states)})")
     if element.bounds is not None:

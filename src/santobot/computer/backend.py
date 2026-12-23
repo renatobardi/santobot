@@ -174,8 +174,15 @@ class ElementSource(Protocol):
 
     def root(self, target: object) -> object: ...
     def read(self, handle: object) -> Element: ...
-    def foreign(self, app: AppInfo) -> Callable[[int | None], bool]:
-        """Tells whether a process is another application than ``app``, not one of its helpers."""
+    def foreign(
+        self, app: AppInfo, denied: Callable[[AppInfo], bool]
+    ) -> Callable[[int | None], bool]:
+        """Tells whether what a process owns must be left out: it is another application than
+        ``app``, not one of its helpers, or ``denied`` says that a rule covers it."""
+        ...
+
+    def owner(self, handle: object) -> int | None:
+        """The process it belongs to, asking nothing else."""
         ...
 
     def secure(self, handle: object) -> bool:

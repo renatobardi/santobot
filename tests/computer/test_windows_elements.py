@@ -256,8 +256,23 @@ def test_telling_a_password_field_asks_for_nothing_else() -> None:
 
 def test_another_application_is_one_with_windows_of_its_own() -> None:
     source, _ = reader()  # Code.exe and notepad.exe have windows
-    other = source.foreign(AppInfo("notepad.exe", None))
+    other = source.foreign(AppInfo("notepad.exe", None), lambda owner: False)
     assert other(6) is True
     assert other(5) is False
     assert other(8) is False  # a helper: no window of its own
     assert other(99) is False and other(None) is False
+
+
+def test_a_denied_owner_is_another_application() -> None:
+    source, _ = reader()
+    denied = source.foreign(
+        AppInfo("notepad.exe", None), lambda owner: "msedgewebview2" in owner.names
+    )
+    assert denied(8) is True
+    assert denied(5) is False
+
+
+def test_the_owner_of_an_element_asks_for_nothing_else() -> None:
+    source, native = reader()
+    assert source.owner({"ProcessId": 6, "value": "x"}) == 6
+    assert native.asked == ["ProcessId"]

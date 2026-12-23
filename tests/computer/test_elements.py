@@ -58,8 +58,11 @@ class FakeElements:
     def root(self, target: object) -> object:
         return self.top
 
-    def foreign(self, app: AppInfo) -> Callable[[int | None], bool]:
-        return lambda owner: owner == 666
+    def foreign(
+        self, app: AppInfo, denied: Callable[[AppInfo], bool] = lambda owner: False
+    ) -> Callable[[int | None], bool]:
+        helper = AppInfo("Helper", "com.example.helper")
+        return lambda owner: owner == 666 or (owner == 777 and denied(helper))
 
     def read(self, handle: object) -> Element:
         assert isinstance(handle, Node)
@@ -84,6 +87,12 @@ class FakeElements:
         if handle.gone:
             raise ElementGone("gone")
         return handle.element.secure
+
+    def owner(self, handle: object) -> int | None:
+        assert isinstance(handle, Node)
+        if handle.gone:
+            raise ElementGone("gone")
+        return handle.element.owner
 
     def focused(self, root: object) -> object | None:
         self.focused_calls += 1
@@ -817,3 +826,58 @@ async def test_content_of_another_application_is_left_out(screen: Screen) -> Non
     assert "alheio" not in text and "segredo" not in text and "Enviar" not in text
     assert inside not in screen.ui.read_nodes
     assert '"Salvar"' in text
+
+
+async def test_what_a_deny_rule_covers_is_left_out(screen: Screen) -> None:
+    screen.ui.window.children.append(node("button", "Do auxiliar", actionable=True, owner=777))
+    assert '"Do auxiliar"' in await screen.tree()
+    screen.gate.denied.add("com.example.helper")
+    text = await screen.tree()
+    assert "Do auxiliar" not in text and "conteúdo de outro app omitido" in text
+
+
+async def test_the_policy_is_asked_on_the_event_loop(screen: Screen) -> None:
+    threads: list[threading.Thread] = []
+    real = screen.gate.denies
+
+    def denies(agent_id: str, action: Any) -> bool:
+        threads.append(threading.current_thread())
+        return real(agent_id, action)
+
+    screen.gate.denies = denies  # type: ignore[method-assign]
+    screen.ui.window.children.append(node("button", "x", actionable=True, owner=777))
+    await screen.tree()
+    assert threads and set(threads) == {threading.main_thread()}
+
+
+@pytest.mark.parametrize(
+    ("owner", "rule"), [(666, None), (777, "com.example.helper")], ids=["foreign", "denied"]
+)
+@pytest.mark.parametrize(("name", "arguments"), [BY_REF[1], ("santo_screen_key", {"key": "a"})])
+async def test_nothing_is_typed_into_another_applications_element(
+    screen: Screen, name: str, arguments: dict[str, Any], owner: int, rule: str | None
+) -> None:
+    screen.ui.focus_on = node("textfield", "de fora", owner=owner)
+    if rule:
+        screen.gate.denied.add(rule)
+    with pytest.raises(ToolError, match="o foco está em outro app"):
+        await screen.call(name, arguments)
+    assert screen.backend.events == []
+
+
+@pytest.mark.parametrize("where", ["name", "value"])
+async def test_a_secret_cut_by_the_scan_limit_does_not_show(screen: Screen, where: str) -> None:
+    # A long value redacted away pulls what comes after it into the shown part.
+    head = "token=" + "x" * (elements._SCANNED - len("token=") - 13) + " "
+    long = head + SECRET
+    assert long[: elements._SCANNED].endswith(SECRET[:12])
+    name, value = (long, "") if where == "name" else ("t", long)
+    screen.ui.field.element = Element("textfield", name, value=value, actionable=True)
+    text = await screen.tree()
+    assert SECRET[:4] not in text
+    assert "[REDACTED]" in text and "…" in text
+
+
+async def test_a_long_word_cut_by_the_scan_limit_is_dropped(screen: Screen) -> None:
+    screen.ui.field.element = Element("textfield", "t", value="y" * (elements._SCANNED + 1))
+    assert 'value="…"' in await screen.tree()

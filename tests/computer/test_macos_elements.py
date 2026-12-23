@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from santobot.computer import macos
+from santobot.computer import elements, macos
 from santobot.computer.backend import AppInfo, ComputerUnavailable, Element, ElementGone
 
 from .test_macos import FakeNative
@@ -25,6 +25,8 @@ class AXNative(FakeNative):
         self.errors: dict[str, int] = {}
         self.focused_on: list[object] = []
         self.pid: int | None = 42
+        self.processes: dict[int, tuple[str, str | None, str | None, bool]] = {}
+        self.bundles = {"com.apple.TextEdit": "/System/Applications/TextEdit.app"}
 
     def front_process(self) -> tuple[str | None, str | None, int] | None:
         return None if self.pid is None else (*self.app, self.pid)
@@ -56,8 +58,11 @@ class AXNative(FakeNative):
     def ax_focus(self, element: object) -> None:
         self.focused_on.append(element)
 
-    def application_of(self, pid: int) -> str | None:
-        return self.apps.get(pid)
+    def process_app(self, pid: int) -> tuple[str, str | None, str | None, bool] | None:
+        return self.processes.get(pid)
+
+    def bundle_path(self, bundle_id: str) -> str | None:
+        return self.bundles.get(bundle_id)
 
     def ax_same(self, one: object, other: object) -> bool:
         return one is other
@@ -317,40 +322,85 @@ def test_telling_a_password_field_asks_for_nothing_else() -> None:
         source.secure(field)
 
 
+TEXTEDIT = AppInfo("TextEdit", "com.apple.TextEdit")
+INSIDE = "/System/Applications/TextEdit.app/Contents/XPCServices/H.app"
+NOBODY = lambda owner: False  # noqa: E731
+
+
 @pytest.mark.parametrize(
-    ("identity", "foreign"),
+    ("identity", "path", "regular", "foreign"),
     [
-        ("com.apple.TextEdit", False),
-        ("com.apple.textedit.helper", False),
-        ("com.apple.appkit.xpc.openAndSavePanelService", False),
-        ("com.apple.WebKit.WebContent", False),
-        (None, False),  # not an application: a helper process
-        ("com.apple.Notes", True),
-        ("com.apple.TextEditor", True),
+        ("com.apple.TextEdit", "/elsewhere/TextEdit.app", True, False),
+        ("com.apple.textedit.helper", INSIDE, True, False),
+        ("com.apple.textedit.canary", "/Applications/Canary.app", True, True),
+        ("com.apple.textedit.helper", None, True, True),
+        ("com.apple.appkit.xpc.openAndSavePanelService", None, True, False),
+        ("com.apple.WebKit.WebContent", None, True, False),
+        ("com.apple.webkit.evil", None, True, True),
+        ("com.apple.appkit.xpc.evil", None, True, True),
+        ("com.apple.Notes", None, True, True),
+        ("com.apple.TextEditor", None, True, True),
+        ("com.apple.Notes", None, False, False),  # a background process
     ],
 )
-def test_which_processes_are_another_application(identity: str | None, foreign: bool) -> None:
-    source, native = reader()
-    if identity is not None:
-        native.apps[7] = identity
-    other = source.foreign(AppInfo("TextEdit", "com.apple.TextEdit"))
-    assert other(7) is foreign
-    assert other(None) is False
-
-
-@pytest.mark.parametrize(("policy", "found"), [(0, "com.x"), (1, "com.x"), (2, None)])
-def test_only_what_a_person_would_call_an_application_counts(
-    policy: int, found: str | None
+def test_which_processes_are_another_application(
+    identity: str, path: str | None, regular: bool, foreign: bool
 ) -> None:
+    source, native = reader()
+    native.processes[7] = ("X", identity, path, regular)
+    other = source.foreign(TEXTEDIT, NOBODY)
+    assert other(7) is foreign
+    assert other(8) is False and other(None) is False
+
+
+@pytest.mark.parametrize("rule", ["com.apple.WebKit.WebContent", "Web Content", "webcontent"])
+def test_a_denied_owner_is_another_application_however_it_is_named(rule: str) -> None:
+    source, native = reader()
+    native.processes[7] = ("Web Content", "com.apple.WebKit.WebContent", None, False)
+    native.files["com.apple.WebKit.WebContent"] = ("webcontent",)
+    other = source.foreign(TEXTEDIT, lambda owner: rule in owner.names)
+    assert other(7) is True
+
+
+@pytest.mark.parametrize(("policy", "regular"), [(0, True), (1, True), (2, False)])
+def test_what_is_known_of_a_process(policy: int, regular: bool) -> None:
+    url = SimpleNamespace(path=lambda: "/Applications/X.app")
     running = SimpleNamespace(
         activationPolicy=lambda: policy,
         bundleIdentifier=lambda: "com.x",
         localizedName=lambda: "X",
+        bundleURL=lambda: url,
     )
     native = object.__new__(macos.PyObjCNative)
     apps = SimpleNamespace(
-        runningApplicationWithProcessIdentifier_=lambda pid: running if pid == 7 else None
+        runningApplicationWithProcessIdentifier_=lambda pid: running if pid == 7 else None,
+        runningApplicationsWithBundleIdentifier_=lambda name: [running] if name == "com.x" else [],
     )
     native._appkit = SimpleNamespace(NSRunningApplication=apps)
-    assert native.application_of(7) == found
-    assert native.application_of(8) is None
+    assert native.process_app(7) == ("X", "com.x", "/Applications/X.app", regular)
+    assert native.process_app(8) is None
+    assert native.bundle_path("com.x") == "/Applications/X.app"
+    assert native.bundle_path("com.y") is None
+
+
+def test_the_owner_of_an_element_asks_for_nothing_else() -> None:
+    source, native = reader()
+    assert source.owner({"AXRole": "AXTextField", "AXValue": "x"}) == 42
+    assert native.asked == []
+
+
+def test_one_vanished_window_does_not_empty_the_tree() -> None:
+    source, native = reader()
+
+    class Gone(dict[str, Any]):
+        pass
+
+    gone, window = Gone(), {"AXRole": "AXWindow", "AXTitle": "fica"}
+    real = native.ax_get
+    native.ax_get = lambda element, name: (  # type: ignore[method-assign]
+        (INVALID, None) if element is gone else real(element, name)
+    )
+    native.app_element["AXChildren"] = [gone, window]
+    walked, cut = elements.walk(source, native.app_element, lambda owner: False)
+    assert [node.element.name for node in walked] == ["TextEdit", "fica"]
+    assert cut == ["um elemento sumiu durante a leitura"]

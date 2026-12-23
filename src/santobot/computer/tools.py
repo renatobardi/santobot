@@ -86,6 +86,7 @@ _STALE = "referência velha ou desconhecida: leia de novo com santo_screen_eleme
 _UNREADABLE = "não foi possível ler os elementos da tela: tente de novo"
 _NOT_FOCUSED = "o foco não está no elemento pedido"
 _UNTOLD = "não foi possível saber se o foco é um campo de senha"
+_FOREIGN_FOCUS = "o foco está em outro app, dentro da janela deste"
 _SECURE = "é um campo seguro (senha): quem digita nele é a pessoa"
 # The only keys that may be pressed with a password field in focus.
 _HARMLESS_KEYS = frozenset(
@@ -333,6 +334,7 @@ class ComputerController:
             raise ToolError(str(error)) from error
 
         place = self._placer(agent_id)
+        denied = self._denied(agent_id)
 
         def read() -> tuple[str, dict[str, _Seen]]:
             if seen is None:
@@ -340,7 +342,7 @@ class ComputerController:
             else:
                 _current(source, seen)
                 top = seen.handle
-            walked = elements.walk(source, top, source.foreign(app))
+            walked = elements.walk(source, top, source.foreign(app, denied))
             text, refs = elements.render(*walked, place, self._refs)
             found = {r: _Seen(n.handle, *_identity(n.element)) for r, n in refs.items()}
             return text, found
@@ -349,6 +351,19 @@ class ComputerController:
         await self._require_front(backend, app)
         self._trees[agent_id] = _Tree(app, refs)
         return text
+
+    def _denied(self, agent_id: str) -> Callable[[AppInfo], bool]:
+        """For a worker thread: the policy is read and audited on the event loop."""
+        loop = asyncio.get_running_loop()
+
+        async def ask(owner: AppInfo) -> bool:
+            return self._gate.denies(agent_id, _app_action(owner))
+
+        def denied(owner: AppInfo) -> bool:
+            asked = asyncio.run_coroutine_threadsafe(ask(owner), loop)
+            return asked.result(timeout=elements.CALL_TIMEOUT_S)
+
+        return denied
 
     def _placer(self, agent_id: str) -> elements.Place:
         """Positions in the pixels of the last screenshot, as the coordinates of other tools."""
@@ -728,14 +743,14 @@ class ComputerController:
                 raise ToolError(str(error)) from error
             field = None
             if ref is None:
-                await self._check_focus(backend, app, None)
+                await self._check_focus(backend, record[0], app, None)
             else:
                 field = await self._focus_element(backend, record[0], ref, app)
             self._record(*record)
             try:
                 for piece in pieces:
                     await self._require_front(backend, app)
-                    await self._check_focus(backend, app, field)
+                    await self._check_focus(backend, record[0], app, field)
                     # Last: the focus check waits for the application, and another may have come.
                     await self._require_front(backend, app)
                     sending = len(piece)
@@ -768,7 +783,7 @@ class ComputerController:
         await self._in_focus_thread(focus)
         for attempt in range(_FOCUS_TRIES):
             try:
-                await self._check_focus(backend, app, seen)
+                await self._check_focus(backend, agent_id, app, seen)
                 break
             except _Refused:
                 if attempt == _FOCUS_TRIES - 1:
@@ -776,7 +791,9 @@ class ComputerController:
                 await asyncio.sleep(_FOCUS_WAIT_S)
         return seen
 
-    async def _check_focus(self, backend: InputBackend, app: AppInfo, field: _Seen | None) -> None:
+    async def _check_focus(
+        self, backend: InputBackend, agent_id: str, app: AppInfo, field: _Seen | None
+    ) -> None:
         """Before writing: never into a password field, and only into ``field`` if one was asked.
 
         Two answers let typing through without ``field``: the system says that nothing has the
@@ -786,6 +803,7 @@ class ComputerController:
         source = backend.elements
         if source is None:
             return
+        denied = self._denied(agent_id)
 
         def check(target: object) -> None:
             try:
@@ -794,7 +812,11 @@ class ComputerController:
                     focused is None or not source.same(focused, field.handle)
                 ):
                     raise _Refused(_NOT_FOCUSED)
-                if focused is not None and source.secure(focused):
+                if focused is None:
+                    return
+                if source.foreign(app, denied)(source.owner(focused)):
+                    raise _Refused(_FOREIGN_FOCUS)
+                if source.secure(focused):
                     raise _Refused(_SECURE)
             except ElementGone as error:  # its text may be the application's
                 raise _Refused(f"{_UNTOLD}: o elemento com foco não pode ser lido") from error
@@ -828,7 +850,7 @@ class ComputerController:
             app,
             lambda: backend.press_key(key, modifiers),
             record=(agent_id, record),
-            writes=writes,
+            writer=agent_id if writes else None,
         )
         return f"Pressed {'+'.join([*modifiers, key])}."
 
@@ -978,12 +1000,12 @@ class ComputerController:
         *,
         strict: bool = False,
         record: tuple[str, JsonDict] | None = None,
-        writes: bool = False,
+        writer: str | None = None,  # the agent, when what is posted writes
     ) -> None:
         async with self._input_lock:
             await self._require_front(backend, app)  # again: waiting for the lock takes time
-            if writes:
-                await self._check_focus(backend, app, None)
+            if writer is not None:
+                await self._check_focus(backend, writer, app, None)
             try:
                 for point in points:
                     await self._require_owner(backend, app, point, strict=strict)

@@ -249,7 +249,8 @@ Ferramentas `santo_screen_capture`, `_elements`, `_click`, `_type`, `_key`, `_sc
     frente (inclusive menus e diálogos soltos) ficam de fora.
   - Conteúdo de outro app embutido na janela aparece só como "conteúdo de outro app omitido".
     Processos auxiliares (conteúdo web, painéis de abrir/salvar do sistema, *renderers*) contam
-    como parte do app; um auxiliar de outro app sem janela própria também passa.
+    como parte do app; um auxiliar de outro app sem janela própria também passa, a menos que uma
+    regra deny o cubra.
   - Apps que não expõem acessibilidade (desenho próprio, parte dos apps Electron) aparecem vazios
     ou pela metade.
   - **Senhas**: campo que o sistema marca como seguro aparece só como "campo seguro", sem valor, e
@@ -261,6 +262,7 @@ Ferramentas `santo_screen_capture`, `_elements`, `_click`, `_type`, `_key`, `_sc
     não há árvore de acessibilidade (Linux). Se o app não responde, dá erro ou o elemento com foco
     não pode ser lido, a digitação é recusada com o motivo; apps que expõem mal a acessibilidade
     podem não aceitar texto.
+  - Não se digita quando o elemento com foco é de outro app (mesmo critério da árvore).
   - O foco é conferido antes de cada pedaço digitado, não a cada tecla.
   - Clique por `ref` vai no centro da posição atual do elemento: algo do próprio app por cima dele
     recebe o clique. Uma lista que reaproveita linhas com o mesmo nome pode trocar o que há ali.
