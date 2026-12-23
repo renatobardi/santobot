@@ -18,6 +18,7 @@ from santobot.permissions.rules import (
     Action,
     Rule,
     RuleKind,
+    calls_santobot,
     is_under,
     real_target,
     resolve_in_workspace,
@@ -136,21 +137,25 @@ def _bypassed(
     return None
 
 
-def _needs_human(action: Action, agent: AgentPolicy, arguments: set[str]) -> bool:
-    """Files no mode releases: SantoBot's own data and paths that hide what they reach."""
+def _needs_human(action: Action, agent: AgentPolicy, arguments: set[str]) -> str | None:
+    """Why no mode releases it: SantoBot's own data and command line, and hidden paths."""
+    # Not even an allow rule: a request made that way counts as the person's own.
+    if action.kind is RuleKind.EXEC and calls_santobot(action.target):
+        return "O comando chama o próprio SantoBot: pode enviar pedidos em seu nome."
     workspace = agent.workspace
     if action.kind in (RuleKind.READ, RuleKind.WRITE):
         if any(rule_matches(rule, action, workspace=workspace) for rule in agent.allow):
-            return False
+            return None
         targets = {action.target}
     else:
         targets = arguments
-    return any(
+    hidden = any(
         real_target(target, workspace) is None
         or (agent.santobot_home is not None and is_under(target, agent.santobot_home, workspace))
         for target in targets
         if resolve_in_workspace(target, workspace) is None
     )
+    return "Dados do SantoBot ou caminho que não dá para verificar." if hidden else None
 
 
 def _reads_contents(command: str) -> bool:
@@ -270,8 +275,8 @@ def decide(
             "O Devin pediu aprovação mesmo em modo total: exigência da política da organização.",
             org=True,
         )
-    if _needs_human(action, agent, words):
-        return Decision(Effect.ASK, "Dados do SantoBot ou caminho que não dá para verificar.")
+    if why := _needs_human(action, agent, words):
+        return Decision(Effect.ASK, why)
     if org.allows_full and _mode_releases(action, agent):
         return Decision(Effect.ALLOW, "Modo total.")
     if allowed := _allowed(action, agent, org):

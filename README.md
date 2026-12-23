@@ -81,10 +81,11 @@ permissões e não cria nem exclui nada. O `serve --scripts` grava a credencial 
 `~/.santobot/cli.json` (só o dono lê; no Windows vale a proteção da pasta) e a apaga ao sair; quem tem outro `SANTOBOT_HOME` ou
 usou `--home` precisa definir `SANTOBOT_HOME` também nos scripts.
 
-**Atenção:** um agente que pode rodar comandos sem perguntar (modos totais, ou uma regra que libere
-`santobot`) pode usar esses comandos e falar em seu nome com outros agentes, sem a trava de quem
-pode acordar quem. Para impedir, crie nele a regra `deny` `Exec(santobot)` — ela não cobre todos os
-jeitos de chamar o programa.
+**Atenção:** um comando de agente que chama `santobot` (ou `python -m santobot`) sempre pede a sua
+aprovação, em qualquer modo, e nenhuma regra `allow` o libera. Isso não é uma barreira completa: um
+agente que roda comandos sem perguntar ainda pode falar em seu nome por um script que ele mesmo
+escreve e executa, ou lendo a credencial e chamando o servidor direto — sem a trava de quem pode
+acordar quem. É por isso que `--scripts` fica desligado.
 
 ## Rotinas
 
@@ -145,7 +146,8 @@ Regras usam a sintaxe do Devin (`Exec(git status)`, `Read(docs/**)`, `Write(**)`
 
 Em `smart`, `full` e `full_sandbox` o SantoBot manda o Devin consultar o app a cada comando de
 shell, para que os deny e a proteção de `~/.santobot` valham de verdade; quem decide é o motor de
-permissões, sem interromper você quando nada proíbe. Apertar permissões (novo deny/ask, tirar
+permissões, sem interromper você quando nada proíbe. Comando que chama o próprio SantoBot
+(`santobot …`, `python -m santobot`) pergunta sempre, mesmo com regra `allow`. Apertar permissões (novo deny/ask, tirar
 allow, baixar o modo) cancela o turno em andamento.
 
 **Aprovar sempre**: num pedido pendente, além de aprovar, dá para criar na hora a regra `allow`

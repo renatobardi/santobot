@@ -354,6 +354,39 @@ def _exec_blocks(pattern: str, line: str) -> bool:
     return _names_program(wanted[: assignment_count(wanted) + 1], line)
 
 
+# SantoBot's own command line, for lines that cannot be split: its name as a program, or as the
+# module Python runs. A path or a file that merely holds the name does not count.
+_NAMES_SANTOBOT = re.compile(
+    r"(?<![\w.-])santobot(\.exe)?(?![\w./\\-])|(?<![\w-])-[a-z]*m\s*santobot(?![\w-])"
+)
+_PYTHON = re.compile(r"(python[0-9.]*w?|py)(\.exe)?")
+_RUNS_SANTOBOT = re.compile(r"(?:^| )-[a-z]*m ?santobot(\.[\w.]+)?(?= |$)")
+
+
+def calls_santobot(line: str) -> bool:
+    """Whether the command line runs SantoBot, which would speak to it as the person."""
+    parts = split_commands(line)
+    wrapped = False
+    for part in parts or []:
+        for text in (part, part.replace("\\", "/")):  # as a POSIX shell and as Windows read it
+            words = [word.casefold() for word in _tokens(text)]
+            words = words[assignment_count(words) :]
+            if not words:
+                continue
+            program = words[0].rsplit("/", 1)[-1]
+            if program in ("santobot", "santobot.exe"):
+                return True
+            if _PYTHON.fullmatch(program) and _RUNS_SANTOBOT.search(" ".join(words[1:])):
+                return True
+            wrapped = wrapped or program in _WRAPPERS
+    if parts is not None and not wrapped:
+        return False
+    return any(
+        _NAMES_SANTOBOT.search(re.sub(quoting, "", line).casefold())
+        for quoting in (r"['\"]", r"['\"\\]")
+    )
+
+
 # --- hosts, apps -------------------------------------------------------------------------
 
 
