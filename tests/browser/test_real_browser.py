@@ -165,6 +165,14 @@ def site() -> Iterator[Site]:
             )
             pages["/stalled?again"] = "<title>Again</title><p>Second</p><img src=/never>"
             pages["/blank-head"] = "<title>Head</title><script src=/never></script><p>late</p>"
+            pages["/clobbered"] = (
+                "<title>Clobbered</title><body style=margin:0>"
+                "<div id=wrap role=button tabindex=0 aria-label=Wrap style=width:300px"
+                " onclick=out.textContent='pressed'>"
+                "<form style=height:100px>"
+                "<input name=parentNode style=position:absolute;left:-900px></form></div>"
+                "<p id=out></p>"
+            )
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
@@ -1475,3 +1483,19 @@ async def test_a_page_whose_body_never_comes_is_returned_too(
     session.load_ms = 1000
     page = await session.goto(site.ok("/blank-head"))
     assert (page.title, page.text) == ("Head", _LOADING)
+
+
+# --- the page cannot send the hit test round in circles --------------------------------------
+
+
+@pytest.mark.parametrize("by", ["selector", "ref"])
+async def test_a_form_that_hides_its_parent_is_still_clickable(
+    site: Site, session: BrowserSession, by: str
+) -> None:
+    await session.goto(site.ok("/clobbered"))
+    tree = (await session.accessibility_tree()).text
+    if by == "selector":
+        page = await session.click("#wrap")
+    else:
+        page = await session.click_ref(_ref(tree, "button", "Wrap"))
+    assert "pressed" in page.text

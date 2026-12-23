@@ -80,8 +80,15 @@ _FIELD_OF = """const fieldOf = element => {
   return field;
 };"""
 _FIELD = "function () {" + _FIELD_OF + " return fieldOf(this); }"
+# Native methods taken from the prototype: a <form> hands out its inputs under their names, so
+# ``form.parentNode`` can be made to point back inside and walking it would never end.
 _CONTAINS = """function (node) {
-  for (; node; node = node.parentNode || node.host) if (node === this) return true;
+  const { contains, getRootNode } = Node.prototype;
+  while (node) {
+    if (contains.call(this, node)) return true;
+    const root = getRootNode.call(node);
+    node = root instanceof ShadowRoot ? root.host : null;  // one step out of each shadow tree
+  }
   return false;
 }"""
 _VISIBLE = """function () {
