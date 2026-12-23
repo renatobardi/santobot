@@ -652,15 +652,61 @@ def org(**lists: list[str]) -> OrgPolicy:
     return OrgPolicy(**{name: tuple(map(parse_rule, texts)) for name, texts in lists.items()})
 
 
+# What a read-only run is denied whatever the rules say: checked against the real Devin CLI, where
+# reading any file, searching the web and sub-agents all ran without anybody being asked.
+READ_ONLY = ["Write(**)", "Exec(*)", "mcp__*", "web_search", "webfetch"]
+
+
 def test_print_config() -> None:
     assert print_config(True, org=OrgPolicy(), agent_rules=()) == {
         "version": 1,
-        "permissions": {"allow": [], "ask": [], "deny": ["Write(**)", "Exec(*)"]},
+        "subagents_enabled": False,
+        "permissions": {"allow": [], "ask": [], "deny": READ_ONLY},
     }
     assert print_config(False, org=OrgPolicy(), agent_rules=()) == {
         "version": 1,
         "permissions": {"allow": [], "ask": [], "deny": []},
     }
+
+
+def test_a_read_only_run_reads_nothing_outside_the_workspace(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    workspace = home / "agents" / "ana" / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "notes.md").write_text("x")
+    (home / "santobot.db").write_text("x")
+    (home / "agents" / "bia").mkdir()
+    (home / "agents" / "ana" / "routine-1.json").write_text("x")
+    (home / "odd [name]*").mkdir()
+    (tmp_path / ".ssh").mkdir()
+
+    config = print_config(True, org=OrgPolicy(), agent_rules=(), workspace=workspace)
+    deny = config["permissions"]["deny"]
+    real = workspace.resolve()
+
+    def denied(path: Path) -> bool:
+        return f"Read({path.as_posix()})" in deny and f"Read({path.as_posix()}/**)" in deny
+
+    # Every sibling of the workspace and of each folder above it, files and folders alike.
+    for outside in (
+        real.parent / "routine-1.json",
+        real.parents[1] / "bia",
+        real.parents[2] / "santobot.db",
+        real.parents[3] / ".ssh",
+    ):
+        assert denied(outside), outside
+    # A name that would be a pattern is denied by one that matches it and never less.
+    assert denied(real.parents[2] / "odd ?name??")
+    # Nothing denies the workspace itself or any folder on the way to it.
+    for inside in (real, *real.parents):
+        assert not any(
+            rule in deny for rule in (f"Read({inside.as_posix()})", f"Read({inside.as_posix()}/**)")
+        ), inside
+    assert not any("notes.md" in rule for rule in deny)
+
+    # A run that may edit is not confined here: the person chose to let it work.
+    free = print_config(False, org=OrgPolicy(), agent_rules=(), workspace=workspace)
+    assert free["permissions"]["deny"] == [] and "subagents_enabled" not in free
 
 
 def test_print_config_denies_what_org_and_agent_would_ask_or_deny(rig: Rig) -> None:
@@ -683,8 +729,7 @@ def test_print_config_denies_what_org_and_agent_would_ask_or_deny(rig: Rig) -> N
         "allow": [],
         "ask": [],
         "deny": [
-            "Write(**)",
-            "Exec(*)",
+            *READ_ONLY,
             "Write(/etc/**)",
             "Exec(curl)",
             "Fetch(domain:ask.com)",
@@ -748,9 +793,17 @@ async def test_print_runner_invocation(
     assert seen["prompt"] == "look around"
     assert Path(seen["cwd"]) == agent.workspace
     given = json.loads((tmp_path / "config.json").read_text())
-    assert given["config"] == print_config(
-        read_only, org=policy, agent_rules=rig.agents.rules("ana")
+    expected = print_config(
+        read_only, org=policy, agent_rules=rig.agents.rules("ana"), workspace=agent.workspace
     )
+    # What the fake wrote while running was not there when the run was confined.
+    written = ("/record.json", "/config.json")
+    expected["permissions"]["deny"] = [
+        rule for rule in expected["permissions"]["deny"] if not any(w in rule for w in written)
+    ]
+    assert given["config"] == expected
+    confined = [r for r in given["config"]["permissions"]["deny"] if r.endswith("/**)")]
+    assert bool(confined) is read_only  # the folders around the workspace
     assert given["mode"] == PRIVATE
     assert Path(given["path"]).parent == rig.agents.agent_dir("ana")
     assert removed(given["path"])
