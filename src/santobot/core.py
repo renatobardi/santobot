@@ -147,6 +147,7 @@ class Core:
         await self.supervisor.remove_agent(agent_id)
         await self.browser.close_agent(agent_id)
         self.computer.forget_agent(agent_id)
+        self.screen.forget_agent(agent_id)
         self.bridge_tokens.revoke(agent_id)
         # Last, with no other await before the row goes: a due routine could start a new run.
         await self.scheduler.cancel_agent(agent_id)

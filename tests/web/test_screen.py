@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import os
@@ -379,3 +380,24 @@ async def test_cancelling_never_waits_for_the_input_to_settle(
     monkeypatch.setattr(site.core.computer, "last_input_at", lambda: 999.0)
     assert (await site.post(f"{shot}/cancel", hx=True)).status == 200
     assert not site.core.screen.pending
+
+
+async def test_deleting_an_agent_drops_the_capture_being_marked(site: Site, fake: Screen) -> None:
+    await take(site)
+    await site.core.delete_agent("ana")
+    assert not site.core.screen.pending
+
+
+async def test_an_agent_deleted_while_the_screen_was_being_captured_keeps_nothing(
+    site: Site, fake: Screen, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = asyncio.get_running_loop()
+
+    def grab() -> tuple[bytes, int, int]:  # in a thread of its own
+        asyncio.run_coroutine_threadsafe(site.core.delete_agent("ana"), loop).result(5)
+        return screens.grab()
+
+    monkeypatch.setattr(site.core.screen, "grab", grab)
+    assert (await site.post(BASE, hx=True)).status == 404
+    assert not site.core.screen.pending
+    assert site.core.audit.list(kind="screen.captured") == []

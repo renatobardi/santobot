@@ -143,6 +143,10 @@ class ScreenAsks:
             raise ScreenError("A área marcada é grande demais para enviar: marque uma menor.")
         return png
 
+    def forget_agent(self, agent_id: str) -> None:
+        if self._capture is not None and self._capture.agent_id == agent_id:
+            self.drop()
+
     def drop(self, capture_id: str | None = None) -> None:
         """Forget the capture; with ``capture_id``, only if it is still that one."""
         if capture_id is not None and (self._capture is None or self._capture.id != capture_id):

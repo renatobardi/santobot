@@ -474,6 +474,9 @@ async def capture_screen(request: Request, core: CoreDep, agent_id: str) -> Resp
         capture = await core.screen.capture(agent_id)
     except ScreenError as exc:
         raise Refused(str(exc)) from exc
+    if core.agents.find(agent_id) is None:  # deleted while the screen was being grabbed
+        core.screen.drop(capture.id)
+        raise NotFound("Este agente não existe.")
     core.audit.record("screen.captured", agent_id=agent_id)
     return _screen_view(request, core, agent_id, stage="mark", capture_id=capture.id, seconds=TTL_S)
 
