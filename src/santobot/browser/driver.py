@@ -71,6 +71,7 @@ _GONE = (
 _ERROR_PAGE = re.compile("chrome-error:")  # where Chrome goes when a request fails
 _HOST = re.compile(r"[a-z0-9._-]+|[0-9a-f]*:[0-9a-f:.]+")
 _T = TypeVar("_T")
+_Error = type[Exception]  # ``BrowserSession.type`` hides the builtin inside the class
 _POLL_MS = 100
 _DIRECTIONS = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
 # No key here inserts text, so typing only happens where the field has been checked.
@@ -1220,7 +1221,7 @@ class BrowserSession:
             self._awaited |= fresh
             await asyncio.wait(fresh, timeout=self.popup_s)
 
-    async def _guard_browser(self, context: Any, error: type[Exception]) -> None:
+    async def _guard_browser(self, context: Any, error: _Error) -> None:
         """What holds for the browser as a whole, told over a session of its own."""
         cdp = await _bounded(context.browser.new_browser_cdp_session())
         await _bounded(refuse_site_permissions(cdp, error))
