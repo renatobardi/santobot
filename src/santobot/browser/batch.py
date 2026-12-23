@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from santobot.approvals import waited
 from santobot.browser.driver import held_site, site_of
 from santobot.browser.refs import WAITS
+from santobot.gate import BatchStep, batch_step
 from santobot.redact import redact
 from santobot.tools import Image, JsonDict, Tool, ToolError, ToolRegistry, ToolResult
 
@@ -94,6 +95,10 @@ def register_batch(
     schema cannot make.
     """
 
+    def precheck(agent_id: str, arguments: JsonDict) -> None:
+        _checked(registry, checks, arguments["steps"])
+        manager.check_free(agent_id)
+
     async def handler(agent_id: str, arguments: JsonDict) -> str | ToolResult:
         steps = _checked(registry, checks, arguments["steps"])
         with manager.batching(agent_id):
@@ -121,7 +126,7 @@ def register_batch(
         "required": ["steps"],
         "additionalProperties": False,
     }
-    registry.register(Tool(_NAME, _DESCRIPTION, schema, handler))
+    registry.register(Tool(_NAME, _DESCRIPTION, schema, handler, precheck=precheck))
 
 
 def _checked(
@@ -174,10 +179,12 @@ async def _run(
         seen = StepSeen()
         seeing = step_seen.set(seen)
         holding = held_site.set(None if tool in _NAMING else site)
+        asking = batch_step.set(BatchStep(f"Passo {number} de {total}", tool, arguments))
         try:
             place = {"step": number, "of": total}
             result, failed = await registry.invoke(agent_id, tool, arguments, batch=place)
         finally:
+            batch_step.reset(asking)
             held_site.reset(holding)
             step_seen.reset(seeing)
         text = result.text if isinstance(result, ToolResult) else result
@@ -206,7 +213,11 @@ async def _run(
         closing = "no snapshot of the selected tab: the page is leading to another site"
     elif wanted:
         last = {"step": "snapshot", "of": total}
-        result, failed = await registry.invoke(agent_id, _SNAPSHOT, {}, batch=last)
+        asking = batch_step.set(BatchStep("Retrato final do lote", _SNAPSHOT, {}))
+        try:
+            result, failed = await registry.invoke(agent_id, _SNAPSHOT, {}, batch=last)
+        finally:
+            batch_step.reset(asking)
         text = result.text if isinstance(result, ToolResult) else result
         if failed:
             closing = f"no snapshot of the selected tab: {_cut(text, _MAX_REASON)}"

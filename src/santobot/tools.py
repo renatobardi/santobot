@@ -60,6 +60,8 @@ class Tool:
     input_schema: JsonDict
     handler: Callable[[str, JsonDict], Awaitable[str | ToolResult]]  # (agent_id, arguments)
     read_only: bool = False
+    # Raises ``ToolError`` for a call that would be refused whatever a person answered.
+    precheck: Callable[[str, JsonDict], None] | None = None
 
 
 class ToolRegistry:
@@ -99,6 +101,9 @@ class ToolRegistry:
         tool = self._tools.get(name)
         if tool is None:
             raise ToolError(f"unknown tool: {name}")
+        if tool.precheck is not None:  # before the guard, which may ask a person
+            _validate(tool.input_schema, arguments)
+            tool.precheck(agent_id, arguments)
         if self._guard is not None:
             await self._guard(agent_id, name, arguments)
         _validate(tool.input_schema, arguments)

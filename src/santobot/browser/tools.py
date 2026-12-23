@@ -130,13 +130,17 @@ class BrowserManager:
         finally:
             self._calls[agent_id] -= 1
 
-    @contextlib.contextmanager
-    def batching(self, agent_id: str) -> Iterator[None]:
-        """Around a batch. Refused, never queued: waiting here could last for hours."""
+    def check_free(self, agent_id: str) -> None:
+        """Whether a batch could start now."""
         if agent_id in self._batching:
             raise ToolError(_BATCH_RUNNING)
         if self._calls[agent_id]:
             raise ToolError("another call to your browser is still running: wait for its answer")
+
+    @contextlib.contextmanager
+    def batching(self, agent_id: str) -> Iterator[None]:
+        """Around a batch. Refused, never queued: waiting here could last for hours."""
+        self.check_free(agent_id)
         self._batching.add(agent_id)
         token = _in_batch.set(agent_id)
         try:

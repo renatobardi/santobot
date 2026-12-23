@@ -5,7 +5,8 @@ from __future__ import annotations
 import contextlib
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import replace
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -22,6 +23,18 @@ from santobot.tools import ToolError
 _SELF_GATED = tuple(f"mcp__santobot__santo_{kind}_" for kind in ("browser", "screen", "app"))
 # What the "Proatividade" switch of an agent turns off.
 _PROACTIVE_TOOLS = frozenset({"mcp__santobot__santo_followup_create"})
+
+
+@dataclass(frozen=True)
+class BatchStep:
+    """The step of a batch this task is running: what a person is asked says so."""
+
+    label: str
+    tool: str
+    arguments: Mapping[str, Any]
+
+
+batch_step: ContextVar[BatchStep | None] = ContextVar("santobot_batch_step", default=None)
 
 
 def asks_by_itself(tool: str, decision: Decision) -> bool:
@@ -151,6 +164,10 @@ class PolicyGate:
         detail: Mapping[str, Any] | None = None,
         ask_always: bool = False,
     ) -> None:
+        if step := batch_step.get():
+            title = f"{step.label}: {title}"
+            does = {"tool": step.tool, "arguments": step.arguments}
+            detail = {**(detail or {}), "passo": does}
         decision = self._decide(agent_id, action)
         if ask_always and decision.effect is Effect.ALLOW:
             decision = Decision(Effect.ASK, "Este pedido sempre precisa da sua aprovação.")

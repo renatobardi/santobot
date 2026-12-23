@@ -300,7 +300,8 @@ async def test_an_ask_rule_for_one_tool_holds_for_it_as_a_step(app: App, approve
     app.core.add_rule(app.agent, "ask", "Mcp(mcp__santobot__santo_browser_click)")
     call = await app.start(OPEN, step("click", selector="#one"))
     row = await app.pending()
-    assert row.title == "santo_browser_click" and row.detail["arguments"] == {"selector": "#one"}
+    assert row.title == "Passo 2 de 2: santo_browser_click"
+    assert row.detail["arguments"] == {"selector": "#one"}
     app.answer(row, approve)
     result, _ = await call
     assert ("click #one" in app.world.log) is approve
@@ -652,3 +653,53 @@ async def test_a_secret_is_redacted_before_anything_is_cut(
     assert "ghp_" not in str(result).replace(TOKEN, "")  # whole, as a call alone would give it
     for event in app.core.audit.list(agent_id=app.agent, kind="tool.returned"):
         assert "ghp_" not in event.payload["text"]
+
+
+async def _asked_or_answered(app: App, call: asyncio.Task[Any]) -> list[str]:
+    """The approvals pending once the call is over, or once it asks for one."""
+    async with asyncio.timeout(10):
+        while not call.done() and not app.core.approvals.pending():  # noqa: ASYNC110
+            await asyncio.sleep(0.005)
+    return [row.title for row in app.core.approvals.pending()]
+
+
+@pytest.mark.parametrize("steps", [[OPEN] * 300, [OPEN, step("click")]], ids=["300", "malformed"])
+async def test_nobody_is_asked_about_a_batch_that_would_be_refused(app: App, steps: Any) -> None:
+    app.core.add_rule(app.agent, "ask", f"Mcp(mcp__santobot__{BATCH})")
+    call = await app.start(*steps)
+    assert await _asked_or_answered(app, call) == []
+    _, is_error = await call
+    assert is_error
+
+
+async def test_nobody_is_asked_about_a_batch_while_another_call_runs(app: App) -> None:
+    app.core.add_rule(app.agent, "ask", f"Mcp(mcp__santobot__{BATCH})")
+    seen: list[object] = []
+
+    async def script(provider: FakeProvider, prompt: str) -> None:
+        opening = app.core.tools.invoke(app.agent, "santo_browser_open", {"url": B})
+        single = asyncio.create_task(opening)
+        await app.pending()
+        arguments = {"steps": [OPEN]}
+        batch = asyncio.create_task(app.core.tools.invoke(app.agent, BATCH, arguments))
+        async with asyncio.timeout(10):
+            while not batch.done() and len(app.core.approvals.pending()) < 2:  # noqa: ASYNC110
+                await asyncio.sleep(0.005)
+        seen.append(len(app.core.approvals.pending()))
+        app.core.approvals.decide([r.id for r in app.core.approvals.pending()], approve=True)
+        seen.append((await batch)[1])
+        await single
+
+    app.devin.script = script
+    app.core.send(app.agent, "vai")
+    await app.core.supervisor.wait_idle(app.agent)
+    assert seen == [1, True]
+
+
+async def test_the_approval_a_step_needs_says_which_step_and_what_it_does(app: App) -> None:
+    call = await app.start(OPEN, step("open", url=B), step("reload"))
+    row = await app.pending()
+    assert row.title == "Passo 2 de 3: Navegar para b.example"
+    assert row.detail["passo"] == {"tool": "santo_browser_open", "arguments": {"url": B}}
+    app.answer(row)
+    await call
