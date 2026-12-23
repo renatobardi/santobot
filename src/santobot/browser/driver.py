@@ -64,19 +64,6 @@ _NO_FRAMES = (
     "element's reference"
 )
 _WRITTEN = "written"  # all that typing says: what a field holds is not read back
-# Where a password seen earlier is on the page, a selector that matches by text or by attribute
-# tells what it is, guess by guess. Only CSS that names elements by tag, class, id and position
-# is taken then: no quotes, no ``[``, no ``=``, no engine and no other pseudo-class.
-_PLAIN_CSS = re.compile(
-    r"(?:[\w\s#.*,>+~()-]"
-    r"|:(?:first-child|last-child|only-child|first-of-type|last-of-type|checked|disabled|enabled"
-    r"|focus|not|is|has|where)(?![-\w])"
-    r"|:nth-(?:child|of-type)\([0-9n+\s-]+\))+"
-)
-_PLAIN_ONLY = (
-    "while a password seen earlier is on this page, only a plain CSS selector is taken (tags, "
-    "#ids, .classes): use a reference from santo_browser_snapshot"
-)
 # A selector testing a value answers, by matching or not, what a password field holds. Looked for
 # once escapes and comments are undone: CSS ``[value…]``, XPath ``@value`` or any attribute, and
 # the engines that match a component's own properties.
@@ -202,12 +189,6 @@ def _refuse_value_test(selector: str) -> None:
         )
 
 
-def _require_plain(selector: str) -> None:
-    plain = _PLAIN_CSS.fullmatch(selector) and ">>" not in selector
-    if not plain or selector.lstrip().startswith(".."):  # ``..`` is XPath to Playwright
-        raise BrowserError(_PLAIN_ONLY)
-
-
 def _locate(page: Any, selector: str) -> Any:
     """A locator for ``selector``, refused unresolved if it could leave the top document."""
     if any(step in selector for step in _ENTERS_FRAMES):
@@ -272,8 +253,6 @@ class BrowserSession:
             _refuse_value_test(selector)
 
         async def read(page: Any) -> str:
-            if selector is not None:
-                self._check_selector(selector)
             context = self._browser_context()
             return await _bounded(self._refs.snapshot(context, page, self._cdp, selector))
 
@@ -311,7 +290,7 @@ class BrowserSession:
                 await asyncio.wait_for(waiting, timeout_s)
             except TimeoutError:
                 await self._check_scope()
-                # Not quoted back: masked, a right guess of a password would show as such.
+                # Nothing the agent wrote is quoted back.
                 wanted = "the text" if text else "the element"
                 what = wanted if text or ref or selector else "the page to load"
                 raise BrowserError(f"timed out after {timeout_s:g} s waiting for {what}") from None
@@ -427,7 +406,6 @@ class BrowserSession:
         """PNG of the visible area, or of the visible part of one element, in CSS pixels.
 
         It shows whatever is on screen there, frames of sites that were not approved included.
-        Refused while the page displays a password.
         """
         png = b""
 
@@ -444,17 +422,12 @@ class BrowserSession:
             area = _overlap(box, {"x": 0, "y": 0, **view})
             if area is None:
                 raise BrowserError("the element is not visible on the page")
-            context = self._browser_context()
-            png = await self._refs.capture(context, page, self._cdp, area)
+            png = await self._refs.capture(self._cdp, area)
             return ""
 
         snapshot = await self._locked(read=read)
         # A sealed page has no title and gets no picture, whenever the sealing happened.
         return snapshot if snapshot.text == WAITS else replace(snapshot, png=png)
-
-    def redact(self, text: str) -> str:
-        """``text`` without the passwords seen on the page, for whatever goes to the agent."""
-        return self._refs.redact(text)
 
     async def close(self) -> None:
         """Shut the browser down, giving up on whatever action is using it."""
@@ -527,30 +500,27 @@ class BrowserSession:
                 )
             if task.cancelled():
                 raise BrowserError(_CLOSED)
-            try:
-                return task.result()
-            except BrowserError as error:
-                raise BrowserError(self.redact(str(error))) from error
+            return task.result()
 
     async def _appears(self, page: Any, text: str, ref: str, selector: str) -> None:
         """Return once what is awaited is there, or a blocked navigation ends the wait."""
         assert self._browser is not None
         wanted = " ".join(text.split())
         if selector:
-            await self._locate(page, selector).count()  # a malformed selector fails at once
+            await _locate(page, selector).count()  # a malformed selector fails at once
         while self._blocked is None:
             try:
                 if ref:
                     found = await self._refs.visible(ref)
                 elif selector:
-                    found = bool(await self._locate(page, selector).count()) and bool(
+                    found = bool(await _locate(page, selector).count()) and bool(
                         await self._on_element(page, selector, "is_visible")
                     )
                 elif text:
                     # Not the whole survey each time: the one before the wait has looked.
                     if await self._refs.filled_now(self._cdp):
                         raise BrowserError(WAITS)
-                    shown = self.redact(await self._on_element(page, "body", "inner_text"))
+                    shown = await self._on_element(page, "body", "inner_text")
                     found = wanted in " ".join(shown.split())
                 else:
                     await page.wait_for_load_state("load")
@@ -609,7 +579,7 @@ class BrowserSession:
             raise BrowserError(str(error)) from error
         except TimeoutError as error:
             raise BrowserError("the page did not answer in time") from error
-        return PageSnapshot(self.redact(page.url), self.redact(title), self.redact(text))
+        return PageSnapshot(page.url, title, text)
 
     async def _loaded(self, page: Any) -> bool:
         """Wait for the load event, but not for ever."""
@@ -655,8 +625,7 @@ class BrowserSession:
     async def _visible_text(self, page: Any) -> str:
         if not await page.locator("body").count():  # not there yet, or a document without one
             return ""
-        # Masked before anything is cut, so that no part of a password survives the cut.
-        return clean_text(self.redact(await self._on_element(page, "body", "inner_text")))
+        return clean_text(await self._on_element(page, "body", "inner_text"))
 
     async def _survey(self) -> bool:
         """Note the password fields; whether one is filled in."""
@@ -666,10 +635,7 @@ class BrowserSession:
         return await self._refs.survey(context, self._page, self._cdp)
 
     async def _read_element(self, page: Any, selector: str) -> str:
-        element = await self._element(page, selector)
-        if await _bounded(self._refs.is_secret(self._cdp, element)):
-            return "[hidden: password field]"
-        return clean_text(self.redact(await element.inner_text()))
+        return clean_text(await self._on_element(page, selector, "inner_text"))
 
     async def _on_element(self, page: Any, selector: str, method: str, *arguments: str) -> Any:
         """Call ``method`` on the first match of ``selector``."""
@@ -680,18 +646,10 @@ class BrowserSession:
 
         The element is found once, checked, and then that same element is used.
         """
-        element = await self._locate(page, selector).first.element_handle()
+        element = await _locate(page, selector).first.element_handle()
         if await element.owner_frame() is not page.main_frame:  # a way in we do not know of
             raise BrowserError(_NO_FRAMES)
         return element
-
-    def _check_selector(self, selector: str) -> None:
-        if self._refs.shows:
-            _require_plain(selector)
-
-    def _locate(self, page: Any, selector: str) -> Any:
-        self._check_selector(selector)
-        return _locate(page, selector)
 
     def _browser_context(self) -> Any:
         assert self._browser is not None

@@ -277,7 +277,6 @@ class FakeSession(BrowserSession):
         self.stopped = 0
         self._refs.type_element = self._type_element  # type: ignore[method-assign]
         self._refs.survey = self._nothing_to_note  # type: ignore[method-assign]
-        self._refs.is_secret = self._is_secret  # type: ignore[method-assign]
         self._refs.click_element = self._click_element  # type: ignore[method-assign]
 
     async def _click_element(self, cdp: object, element: Element) -> None:
@@ -285,9 +284,6 @@ class FakeSession(BrowserSession):
 
     async def _nothing_to_note(self, *args: object, **kwargs: object) -> bool:
         return False
-
-    async def _is_secret(self, cdp: object, element: Element) -> bool:
-        return element.page.password
 
     async def _type_element(self, cdp: object, element: Element, text: str) -> None:
         if element.page.password:
@@ -689,12 +685,3 @@ async def test_other_selectors_that_mention_value_are_taken(
 ) -> None:
     await session.goto(OK)
     assert (await session.snapshot(selector)).text == f"inside {selector}"
-
-
-async def test_a_remembered_password_is_taken_out_of_error_messages(session: FakeSession) -> None:
-    await session.goto(OK)
-    session._refs._remember("hunter2")
-    session.page.fail = 'Element <input value="HUNTER2"> is not visible'
-    with pytest.raises(BrowserError) as error:
-        await session.click("#nope")
-    assert str(error.value) == 'Element <input value="[password]"> is not visible'

@@ -60,12 +60,12 @@ def _port(url: str) -> int:
     return 443 if parts.scheme == "https" else 80
 
 
-def _without_secrets(session: BrowserSession, url: str) -> str:
+def _without_secrets(url: str) -> str:
     """``url`` as it may be stored or shown: a page chose it, and may have put a password in it."""
     parts = urlsplit(url)
     rest = urlunsplit(("", "", parts.path, parts.query, parts.fragment))
     host = parts.netloc.rpartition("@")[2]  # never a user name or password before the host
-    return f"{parts.scheme}://{host}{redact(session.redact(rest))}"
+    return f"{parts.scheme}://{host}{redact(rest)}"
 
 
 def _scope(url: str) -> str:
@@ -198,11 +198,11 @@ class BrowserManager:
         try:
             return await operation(session)
         except NavigationBlocked as blocked:
-            await self._approve(agent_id, blocked.url, _without_secrets(session, blocked.url))
+            await self._approve(agent_id, blocked.url, _without_secrets(blocked.url))
             try:
                 return await session.goto(blocked.url)
             except NavigationBlocked as again:
-                shown = _without_secrets(session, again.url)
+                shown = _without_secrets(again.url)
                 raise ToolError(
                     f"navigation blocked again, on the way to {shown}; "
                     "open that URL with santo_browser_open if you need it"

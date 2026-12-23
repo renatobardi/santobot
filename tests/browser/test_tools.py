@@ -155,9 +155,6 @@ class FakeSession:
         self._load(self.world.links.get("screenshot", self.url))
         return PageSnapshot(self.url, "Title", "", png=PNG)
 
-    def redact(self, text: str) -> str:
-        return text.replace("hunter2", "[password]")
-
     async def close(self) -> None:
         self.closed = True
 
@@ -295,11 +292,11 @@ async def test_rejected_redirect_is_not_followed(registry: ToolRegistry, world: 
 async def test_a_blocked_address_is_stored_and_shown_without_secrets(
     registry: ToolRegistry, world: World
 ) -> None:
-    led = "https://ann:letmein@b.example/landing?pw=hunter2#hunter2"
+    led = "https://ann:letmein@b.example/landing?password=hunter2"
     world.redirects[A] = led
     await _open(registry, A)
     _, action, title, detail = world.gate.calls[1]
-    shown = "https://b.example/landing?pw=[password]#[password]"
+    shown = "https://b.example/landing?password=[REDACTED]"
     assert (action.target, detail, title) == (shown, {"url": shown}, "Navegar para b.example")
     assert world.log[-1] == f"goto {led}"  # the address itself is only used to go there
     assert "letmein" not in str(world.gate.calls)
