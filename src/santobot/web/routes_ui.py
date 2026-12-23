@@ -340,6 +340,7 @@ def _agent_context(core: Core, agent_id: str, *, q: str = "", **extra: Any) -> d
         "q": q,
         "memory_form": {"content": "", "tags": ""},
         "memory_error": "",
+        "followups": core.routines.pending_followups(agent_id),
         **extra,
     }
 
@@ -425,6 +426,32 @@ async def delete_agent(request: Request, core: CoreDep, agent_id: str) -> Respon
     if "hx-request" in request.headers:
         return Response(status_code=204, headers={"HX-Redirect": "/"})
     return RedirectResponse("/", 303)
+
+
+# --- proactivity ---------------------------------------------------------------------------------
+
+
+@router.post("/agents/{agent_id}/proactivity")
+async def set_proactivity(
+    request: Request,
+    core: CoreDep,
+    agent_id: str,
+    proactive: Annotated[Literal["on", "off"], Form()],
+) -> Response:
+    _agent(core, agent_id)
+    core.set_proactive(agent_id, proactive == "on")
+    return _agent_changed(request, core, agent_id, "_followups.html")
+
+
+@router.post("/agents/{agent_id}/followups/{routine_id}/cancel")
+async def cancel_followup(
+    request: Request, core: CoreDep, agent_id: str, routine_id: int
+) -> Response:
+    _agent(core, agent_id)
+    if routine_id not in [r.id for r in core.routines.pending_followups(agent_id)]:
+        raise NotFound("Este retorno não está mais pendente.")
+    core.routines.delete(routine_id)
+    return _agent_changed(request, core, agent_id, "_followups.html")
 
 
 # --- permissions ---------------------------------------------------------------------------------
