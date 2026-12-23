@@ -315,6 +315,13 @@ def site() -> Iterator[Site]:
                 "<button onclick=\"this.textContent='pressed'\">Press</button>"
             )
             pages["/private"] = pages["/private?box"] = "<button>TOPSECRET</button>"
+            pages["/getform"] = (
+                "<form action=/got><input id=pw name=pw type=password>"
+                "<button id=send>Send</button></form>"
+            )
+            if self.path.startswith("/got?"):  # a page that echoes what was sent to it
+                sent = self.path.partition("pw=")[2]
+                pages[self.path] = f"<title>Got</title><p>Your password is {sent}</p>"
             body = pages.get(self.path, "<title>Other</title>other page").encode()
             self.send_response(200)
             kind = "application/xhtml+xml" if self.path.endswith(".xhtml") else "text/html"
@@ -1471,18 +1478,20 @@ async def test_a_field_replaced_by_a_show_button(
             await session.type("[aria-label=Swapped]", "guess")
 
 
-async def test_passwords_are_forgotten_with_the_page_and_the_browser(
+async def test_passwords_are_remembered_until_the_browser_closes(
     site: Site, session: BrowserSession
 ) -> None:
-    await session.goto(site.ok("/eye"))
+    await session.goto(site.ok("/getform"))
     await _person_types(session)
     await session.accessibility_tree()
+    assert session._page is not None
+    await session._page.click("#send")  # the person sends it, in the address
+    for _ in range(3):  # not only in the first answer
+        for page in (await session.snapshot(), await session.accessibility_tree()):
+            assert "hunter2" not in f"{page.title} {page.url} {page.text}"
+            assert _MARK in page.url and _MARK in page.text
     await session.goto(site.ok("/says"))
-    await session.snapshot()
-    assert (await session.snapshot()).text == "hunter2"
-    await session.goto(site.ok("/eye"))
-    await _person_types(session)
-    await session.accessibility_tree()
+    assert (await session.snapshot()).text == _MARK
     await session.close()
     assert session._refs.redact("hunter2") == "hunter2"
 

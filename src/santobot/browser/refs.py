@@ -323,7 +323,6 @@ class References:
         self._last: dict[tuple[str, int], str] = {}  # field -> what it was last seen holding
         self._mask: re.Pattern[str] | None = None  # all of ``_values``, in every spelling
         self._flooded: set[str] = set()  # loaders of top documents with more than fit
-        self._document = ""  # the top page's loader when those were last dropped
         self._sessions: list[Any] = []  # one per out-of-process frame
 
     def redact(self, text: str) -> str:
@@ -373,7 +372,6 @@ class References:
         self._last.clear()
         self._flooded.clear()
         self._mask = None
-        self._document = ""
 
     def clear(self) -> None:
         self._targets = {}
@@ -598,24 +596,18 @@ class References:
             left, top, cdp = left + content[0], top + content[1], parent
         return left, top
 
-    async def survey(self, context: Any, page: Any, cdp: Any, *, starting: bool = False) -> bool:
+    async def survey(self, context: Any, page: Any, cdp: Any) -> bool:
         """Look through the documents in scope, closed shadow roots included.
 
         Remembers their password fields, and what they hold: a "show password" button cannot
-        change what they are, and the value is masked wherever the page puts it. ``starting``
-        marks the look before an action: on a new top document the values are dropped then, so
-        the action that led there is still masked.
+        change what they are, and the value is masked wherever the page puts it, for as long as
+        the browser runs: a later page may well repeat it.
         Returns whether one of them is filled in.
         """
         sessions: list[Any] = []
         try:
             frames = await self._every_frame(context, page, cdp, sessions)
             main = next(iter(frames))
-            if starting and frames[main][1]["loaderId"] != self._document:
-                self._values.clear()
-                self._last.clear()
-                self._mask = None
-                self._document = frames[main][1]["loaderId"]
             roots: dict[Any, str] = {}  # one process each, and the frame at its root
             for frame, (session, _) in frames.items():
                 roots.setdefault(session, frame)

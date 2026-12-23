@@ -559,7 +559,7 @@ class BrowserSession:
             else:
                 await self._check_scope()  # something may have navigated since the last call
                 # Before the agent can change the fields, and before it does anything else.
-                if await self._survey(starting=True) and not looking:
+                if await self._survey() and not looking:
                     raise BrowserError(WAITS)
             loading = False
             if act is not None:
@@ -638,12 +638,12 @@ class BrowserSession:
         # Masked before anything is cut, so that no part of a password survives the cut.
         return clean_text(self.redact(await self._on_element(page, "body", "inner_text")))
 
-    async def _survey(self, *, starting: bool = False) -> bool:
+    async def _survey(self) -> bool:
         """Note the password fields; whether one is filled in."""
         # No timeout of its own: only the deadline closes the browser, and a shorter one here
         # would fail every action on a hung page for ever, never reaching it.
         context = self._browser_context()
-        return await self._refs.survey(context, self._page, self._cdp, starting=starting)
+        return await self._refs.survey(context, self._page, self._cdp)
 
     async def _read_element(self, page: Any, selector: str) -> str:
         element = await self._element(page, selector)
