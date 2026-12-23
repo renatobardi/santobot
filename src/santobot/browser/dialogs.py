@@ -143,8 +143,8 @@ class Dialogs:
         said = f"tab {self.tab} opened {article} {kind} dialog {current.id}"
         if current.withheld:
             return (
-                f"{said}; its text is withheld, as a password may be filled in on the page: it "
-                "can only be dismissed (accept=false)"
+                f"{said}; its text is withheld, as the page has a password field or was not "
+                "looked at yet: it can only be dismissed (accept=false)"
             )
         if current.kind == "beforeunload":
             return f"{said}; accepting it leaves the page"

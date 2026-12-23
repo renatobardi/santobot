@@ -111,19 +111,21 @@ respondidos sozinhos: a ação que abriu um volta com o tipo e o texto, e o agen
 `santo_browser_dialog`, citando o id dele (resposta atrasada não cai no diálogo seguinte). Enquanto está aberto, nada mais age naquela aba (as outras seguem). Sem
 resposta em 30 s é recusado; depois de 5 seguidos em um minuto, os próximos também. O de quadro de
 site não aprovado é recusado sem ser lido. "Sair da página?" é aceito quando o próprio agente manda
-navegar, recarregar, voltar ou fechar a aba. Se há senha preenchida, ou pode ter sido preenchida desde a última
-olhada na página (algo foi digitado, ou o diálogo abriu sem o agente agindo numa página com campo de
-senha), o texto não é mostrado e `confirm`/`prompt` só podem ser recusados. Formulário de login vazio
-não bloqueia.
+navegar, recarregar, voltar ou fechar a aba. Numa página com campo de
+senha, ou ainda não examinada, o texto não é mostrado e `confirm`/`prompt` só podem ser recusados.
+A exceção é o diálogo que abre durante um clique, tecla, preenchimento ou seleção do próprio agente
+numa página examinada sem senha preenchida: um formulário de login vazio não bloqueia o `confirm`
+que o clique abriu.
 
 **Downloads.** Vão para `downloads/` na pasta de trabalho do agente, com nome saneado, sem
 sobrescrever e sem permissão de execução. Site aprovado salva sem perguntar, mesmo nos modos que
 pedem aprovação para escrever (é a exceção documentada): um deny de `Write` recusa, e uma regra ask
 de `Write`, sua ou da organização, pergunta antes de o arquivo entrar na pasta (se o pedido
-terminar sem resposta, ele é descartado). Além disso, o SantoBot nunca abre, executa nem descompacta. Só
-documentos, imagens, áudio, vídeo, compactados, `csv`, `json`, `txt` e afins mantêm o nome; o resto
-(sem extensão inclusive) e nomes que ferramentas carregam sozinhas (`package.json`,
-`requirements.txt`, `CLAUDE.md`…) ganham `.download` no fim. Só de
+terminar sem resposta, ele é descartado; sem pedido em execução nem pergunta, e são no máximo 3
+perguntas por pedido). Além disso, o SantoBot nunca abre, executa nem descompacta. Só
+documentos, imagens, áudio, vídeo, compactados, `csv`, `txt` e afins mantêm o nome; o resto
+(`json`, `md` e sem extensão inclusive) e `.txt` que ferramentas carregam sozinhas
+(`requirements.txt`, `CMakeLists.txt`, `test*.txt`) ganham `.download` no fim. Só de
 página aprovada e de endereço (redirecionamentos incluídos) em site aprovado; `blob:` e `data:` só
 de página aprovada. Um por vez, 100 MB por arquivo e 500 MB na pasta; cada um é auditado com
 endereço, tamanho e SHA-256 (`santo_browser_downloads` lista os últimos). O que ficar 60 s sem avançar é cancelado, e o agente
@@ -138,8 +140,9 @@ nunca dados do SantoBot. Enviar é saída de dados: pede sua aprovação em todo
 site. Se o arquivo ou a página mudar enquanto você decide, nada é enviado. Depois de entregue, os
 scripts da página podem lê-lo e mandá-lo para onde quiserem, não só para aquele site. O seletor de
 arquivos nativo não abre na janela enquanto ela é do agente (o que nenhuma ação dele pediu é
-cancelado); quando você assume o navegador, abre como em qualquer outro. As interfaces retiradas
-abaixo continuam fora também para você.
+cancelado); vale também para quadros de outro site, a partir do momento em que carregam. Quando
+você assume o navegador, abre como em qualquer outro. As interfaces retiradas abaixo continuam
+fora também para você.
 
 Pedidos de localização, câmera, microfone, notificações, área de transferência e afins são sempre
 recusados. WebUSB, WebHID, Web Serial, Web Bluetooth e os seletores de arquivo/pasta do File System

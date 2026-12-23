@@ -338,11 +338,16 @@ class Tab:
     refs: References
     dialogs: Dialogs
     blocked: str | None = None  # the address this page was stopped from going to
-    chooser: tuple[str, int] | None = None  # frame and node of the input it asked files for
-    acting: bool = False  # a tool is at work on it, so the person is not taken to be
+    # The input it asked files for: the session of its process, its frame and its node.
+    chooser: tuple[Any, str, int] | None = None
+    acting: bool = False  # a tool is at work on it
+    # A click, key, fill or selection of the agent's is under way, begun right after a look.
+    pressing: bool = False
     # Every session that guards it and so intercepts its file choosers, ``cdp`` first. Any that
     # is added must be listed here, and must not intercept while the person has the browser.
     intercepting: list[Any] = dataclass_field(default_factory=list)
+    # Guard anew the frames that live in processes of their own, as they are now.
+    guard_frames: Callable[[], Awaitable[None]] = dataclass_field(default=lambda: asyncio.sleep(0))
     # The addresses of the popups it opened with a gesture, whose windows are not here yet.
     clicked: deque[str] = dataclass_field(default_factory=lambda: deque(maxlen=_RECENT))
 
@@ -580,16 +585,20 @@ class BrowserSession:
         return await self._locked(read=read, looking=selector is None)
 
     async def click_ref(self, ref: str) -> PageSnapshot:
-        return await self._locked(lambda page: _bounded(self._refs.click(ref)))
+        return await self._locked(lambda page: _bounded(self._refs.click(ref)), pressing=True)
 
     async def type_ref(self, ref: str, text: str) -> PageSnapshot:
-        return await self._locked(lambda page: _bounded(self._refs.type(ref, text)), read=_written)
+        return await self._locked(
+            lambda page: _bounded(self._refs.type(ref, text)), read=_written, pressing=True
+        )
 
     async def click(self, selector: str) -> PageSnapshot:
-        return await self._locked(lambda page: self._click(page, selector))
+        return await self._locked(lambda page: self._click(page, selector), pressing=True)
 
     async def type(self, selector: str, text: str) -> PageSnapshot:
-        return await self._locked(lambda page: self._fill(page, selector, text), read=_written)
+        return await self._locked(
+            lambda page: self._fill(page, selector, text), read=_written, pressing=True
+        )
 
     async def upload_target(
         self, *, ref: str = "", selector: str = ""
@@ -609,7 +618,7 @@ class BrowserSession:
                 element = await self._element(page, selector)
                 file_input = await _bounded(self._refs.file_input_of(self._cdp, element))
             elif tab.chooser is not None:
-                file_input = await _bounded(self._refs.file_input_at(self._cdp, *tab.chooser))
+                file_input = await _bounded(self._refs.file_input_at(*tab.chooser))
             else:
                 raise BrowserError(_NO_CHOOSER)
             found = UploadTarget(tab.id, file_input)
@@ -712,7 +721,7 @@ class BrowserSession:
 
             await _bounded(self._refs.press_key(context, page, self._cdp, key, send, _LEAVING))
 
-        return await self._locked(act)
+        return await self._locked(act, pressing=True)
 
     async def select(
         self,
@@ -739,7 +748,7 @@ class BrowserSession:
                 option = {"label": label} if value is None else {"value": value}
                 await (await self._target(page, selector)).select_option(**option)
 
-        return await self._locked(act)
+        return await self._locked(act, pressing=True)
 
     async def fill(self, fields: Sequence[Mapping[str, str]]) -> PageSnapshot:
         """Type into several fields in order; the text returned says which were written.
@@ -776,7 +785,7 @@ class BrowserSession:
                 raise BrowserError(f"{failure}\n{earlier}")
             return "\n".join(lines)
 
-        return await self._locked(act, read=report)
+        return await self._locked(act, read=report, pressing=True)
 
     async def screenshot(self, *, ref: str = "", selector: str = "") -> PageSnapshot:
         """PNG of the visible area, or of the visible part of one element, in CSS pixels.
@@ -893,7 +902,6 @@ class BrowserSession:
         for tab in live:
             tab.dialogs.lend()
             tab.refs.clear()
-            tab.refs.typed = True  # whatever they type, until the page is looked through again
             tab.chooser = None
             tab.clicked.clear()
             self._leave_choosers(tab, False)
@@ -972,6 +980,8 @@ class BrowserSession:
         looks = await asyncio.gather(
             *(self._password_in(tab, self.tab_s, unreadable=True) for tab in self._live())
         )
+        for tab in self._live():
+            tab.refs.forget_look()  # for the agent nothing has been looked through yet
         return any(look is not False for look in looks)
 
     async def _reclaim(self, tab: Tab) -> bool:
@@ -986,6 +996,8 @@ class BrowserSession:
         if dialog is not None:  # the page waits for an answer and can be asked nothing
             if self._frame_allowed(str(tab.page.url)):
                 self._leave_choosers(tab, True)  # taken once the dialog is answered
+                with contextlib.suppress(TimeoutError):  # other processes are not held by it
+                    await _bounded(tab.guard_frames())
                 await _bounded(forget())
                 await tab.dialogs.found(dialog)
                 return True
@@ -995,9 +1007,8 @@ class BrowserSession:
         # What the person was still loading does not arrive under the agent.
         await _bounded(tab.cdp.send("Page.stopLoading"))
         # On again, and known to be, before the agent can act.
-        for session in tab.intercepting:
-            enabled = {"enabled": True}
-            await _bounded(session.send("Page.setInterceptFileChooserDialog", enabled))
+        enabled = {"enabled": True}
+        await _bounded(tab.cdp.send("Page.setInterceptFileChooserDialog", enabled))
         frame = (await _bounded(tab.cdp.send("Page.getFrameTree")))["frameTree"]["frame"]
         kept = str(frame["url"]).startswith(("http:", "https:")) and tab.refs.in_scope(frame)
         if not kept:
@@ -1007,6 +1018,11 @@ class BrowserSession:
             finally:
                 tab.dialogs.departing = False
         await _bounded(forget())
+        # The frames' own sessions last, on the document that stays.
+        await _bounded(tab.guard_frames())
+        for session in tab.intercepting[1:]:
+            with contextlib.suppress(errors):  # a frame that has gone since
+                await _bounded(session.send("Page.setInterceptFileChooserDialog", enabled))
         return kept
 
     async def _adopt_window(self, context: Any, page: Any) -> None:
@@ -1047,6 +1063,7 @@ class BrowserSession:
         read: Callable[[Any], Awaitable[str]] | None = None,
         leaving: bool = False,
         looking: bool = False,
+        pressing: bool = False,
     ) -> PageSnapshot:
         """``_run`` on the selected tab, as ``_exclusive``.
 
@@ -1056,7 +1073,14 @@ class BrowserSession:
 
         async def action() -> PageSnapshot:
             await self._ensure_page()
-            return await self._run(act, selector, read=read, leaving=leaving, looking=looking)
+            return await self._run(
+                act,
+                selector,
+                read=read,
+                leaving=leaving,
+                looking=looking,
+                pressing=pressing,
+            )
 
         return await self._exclusive(action)
 
@@ -1170,6 +1194,7 @@ class BrowserSession:
         read: Callable[[Any], Awaitable[str]] | None = None,
         leaving: bool = False,
         looking: bool = False,
+        pressing: bool = False,
     ) -> PageSnapshot:
         """``_act`` on the selected tab, but only until it opens a dialog that is held."""
         tab = self._selected
@@ -1178,13 +1203,20 @@ class BrowserSession:
             raise BrowserError(f"{_HELD}: {tab.dialogs.describe()}")
         tab.acting = True
         work = asyncio.ensure_future(
-            self._act(act, selector, read=read, leaving=leaving, looking=looking)
+            self._act(
+                act,
+                selector,
+                read=read,
+                leaving=leaving,
+                looking=looking,
+                pressing=pressing,
+            )
         )
         held = asyncio.ensure_future(tab.dialogs.held.wait())
         try:
             await asyncio.wait({work, held}, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            tab.acting = False
+            tab.acting = tab.pressing = False
             held.cancel()
             if not work.done():  # it waits on a page that waits for the answer
                 _give_up(work)
@@ -1202,6 +1234,7 @@ class BrowserSession:
         read: Callable[[Any], Awaitable[str]] | None,
         leaving: bool,
         looking: bool,
+        pressing: bool,
     ) -> PageSnapshot:
         """Act on the page, then read it, turning any scope violation into an exception."""
         assert self._browser is not None
@@ -1217,6 +1250,8 @@ class BrowserSession:
                     raise BrowserError(WAITS)
             loading = False
             if act is not None:
+                assert self._selected is not None
+                self._selected.pressing = pressing  # right after the look above
                 await act(page)
                 loading = not await self._loaded(page)
                 await page.wait_for_timeout(self.settle_ms)  # a script may navigate again
@@ -1829,7 +1864,7 @@ class BrowserSession:
             numbers=self._dialog_numbers,
             answer_s=self.dialog_s,
             in_scope=self._frame_allowed,
-            may_hold_password=lambda: refs.may_hold_password(tab.acting),
+            may_hold_password=lambda: refs.may_hold_password(tab.pressing),
             tell=self._tell,
         )
         tab = Tab(name, page, cdp, refs, dialogs, intercepting=[cdp])
@@ -1849,15 +1884,50 @@ class BrowserSession:
             with contextlib.suppress(errors):
                 await cdp.send(method, answer)
 
+        others: dict[Any, Any] = {}  # frame -> the session of its own process
+        guarding: set[asyncio.Task[None]] = set()
+
+        async def guard_frame(frame: Any) -> None:
+            """Intercept the file choosers of a frame that lives in a process of its own."""
+            with contextlib.suppress(errors):  # same process as its parent, or gone
+                session = await context.new_cdp_session(frame)
+                await forget_frame(frame)
+                others[frame] = session
+                tab.intercepting.append(session)
+                session.on("Page.fileChooserOpened", partial(on_chooser, session))
+                await session.send("Page.enable")
+                if not self._lent:  # nothing awaited from here to the send
+                    await session.send("Page.setInterceptFileChooserDialog", {"enabled": True})
+
+        async def forget_frame(frame: Any) -> None:
+            if old := others.pop(frame, None):
+                if old in tab.intercepting:
+                    tab.intercepting.remove(old)
+                with contextlib.suppress(errors):
+                    await old.detach()
+
+        async def guard_frames() -> None:
+            for frame in list(others):
+                await forget_frame(frame)
+            children = [frame for frame in page.frames if frame is not page.main_frame]
+            await asyncio.gather(*map(guard_frame, children))
+
         def on_navigated(frame: Any) -> None:
-            if frame is page.main_frame:
+            if frame is not page.main_frame:  # those of other processes are heard of only here
+                tab.refs.new_document()
+                if self._lent:  # guarded at the hand-back
+                    return
+                task = asyncio.ensure_future(guard_frame(frame))
+                guarding.add(task)
+                task.add_done_callback(guarding.discard)
+            else:
                 tab.refs.clear()  # also same-document navigations (history, hash)
                 tab.chooser = None
 
-        def on_chooser(event: Any) -> None:
+        def on_chooser(session: Any, event: Any) -> None:
             # One that no tool asked for is only cancelled: it is not shown while intercepted.
             if tab.acting and "backendNodeId" in event:
-                tab.chooser = event["frameId"], event["backendNodeId"]
+                tab.chooser = session, event["frameId"], event["backendNodeId"]
                 self._tell(f"tab {tab.id}: {_CHOOSER}")
 
         def on_window(event: Any) -> None:
@@ -1869,8 +1939,11 @@ class BrowserSession:
                 why = _UNCLICKED_POPUP if self._frame_allowed(event["url"]) else _AWAY_POPUP
                 self._popup_blocked(event["url"], why)
 
+        tab.guard_frames = guard_frames
         cdp.on("Page.windowOpen", on_window)
-        cdp.on("Page.fileChooserOpened", on_chooser)
+        # New documents only, unlike Playwright's word, and in order with the dialogs'.
+        cdp.on("Page.frameNavigated", lambda event: tab.refs.new_document())
+        cdp.on("Page.fileChooserOpened", partial(on_chooser, cdp))
         cdp.on("Page.javascriptDialogOpening", dialogs.opened)
         cdp.on("Page.javascriptDialogClosed", dialogs.closed)
         page.on("dialog", lambda dialog: None)  # or Playwright dismisses each one by itself

@@ -126,10 +126,8 @@ def test_a_secret_in_a_name_is_redacted_before_the_name_is_cut() -> None:
         "clip.mp4",
         "backup.tar.gz",
         "data.csv",
-        "data.json",
         "notes.txt",
         "sheet.xlsx",
-        "readme.md",
     ],
 )
 def test_a_passive_file_keeps_its_name(name: str) -> None:
@@ -278,3 +276,19 @@ async def test_what_a_sealed_page_is_told_of_a_refusal_has_no_name(tmp_path: Pat
     await _refused(_downloads(tmp_path, []), told, "hunter2.txt")
     ((what, bare),) = told
     assert "hunter2" in what and "hunter2" not in bare
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "data.json",
+        "readme.md",
+        "AGENTS.override.md",
+        "nodemon.json",
+        "wrangler.json",
+        "lefthook.json",
+        "plugin.json",
+    ],
+)
+def test_no_json_or_markdown_keeps_its_name(name: str) -> None:
+    assert inert_name(name) == f"{name}.download"

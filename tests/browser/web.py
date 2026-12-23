@@ -28,6 +28,8 @@ class Web:
     pages: dict[str, str | tuple[int, dict[str, str], bytes]] = field(default_factory=dict)
     hits: list[str] = field(default_factory=list)  # "<Host header><path>"
     stalled: set[str] = field(default_factory=set)  # paths whose body never ends
+    # path -> how many more pieces of 64 KiB follow its body, one every so many seconds
+    dripped: dict[str, tuple[int, float]] = field(default_factory=dict)
     released: threading.Event = field(default_factory=threading.Event)
     slow: set[str] = field(default_factory=set)  # paths not answered until ``released``
 
@@ -61,8 +63,15 @@ def serve() -> Iterator[Web]:
                 self.send_header(name, web.filled(value))
             if self.path in web.stalled:
                 self.send_header("Content-Length", str(len(body) + 1000))
+            pieces, apart = web.dripped.get(self.path, (0, 0.0))
+            if pieces:
+                self.send_header("Content-Length", str(len(body) + pieces * 65536))
             self.end_headers()
             self.wfile.write(body)
+            for _ in range(pieces):
+                if web.released.wait(apart):
+                    return
+                self.wfile.write(b"x" * 65536)
             if self.path in web.stalled:
                 self.wfile.flush()
                 web.released.wait(60)

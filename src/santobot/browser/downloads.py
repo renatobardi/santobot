@@ -44,10 +44,11 @@ _FOLDER = "downloads"
 # Device names of Windows, with or without an extension.
 _RESERVED = re.compile(r"(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9¹²³]) *(\..*)?", re.I)
 # What a downloaded file may keep being: opened by a program a person chooses, run by none.
-# Everything else is renamed, so that no tool loads or runs it for what it is called.
+# Everything else is renamed, so that no tool loads or runs it for what it is called; JSON and
+# Markdown too, as the names that configure tools and instruct agents are without end.
 _PASSIVE = frozenset(
     (
-        *("pdf", "txt", "md", "csv", "tsv", "json", "log", "rtf", "epub", "ics", "vcf"),
+        *("pdf", "txt", "csv", "tsv", "log", "rtf", "epub", "ics", "vcf"),
         *("doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp"),
         *("png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif", "svg"),
         *("mp3", "wav", "m4a", "ogg", "flac", "aac", "opus"),
@@ -57,14 +58,8 @@ _PASSIVE = frozenset(
 )
 # Passive by their extension, and yet read by tools that act on what is in them.
 _LOADED = re.compile(
-    r"(package|package-lock|npm-shrinkwrap|composer|deno|turbo|nx|angular|project|vercel|now|"
-    r"firebase|app|bower|lerna|rush|biome|devcontainer|launch|tasks|settings|mcp|hooks|global|"
-    r"renovate|manifest)\.json"
-    r"|.*(config|rc)(\..*)?\.json"  # tsconfig.build.json, babel.config.json, eslintrc.json
-    r"|composer\.lock|cmakelists\.txt|cmake(user)?presets\.json"
-    r"|(requirements|constraints).*\.txt"
+    r"cmakelists\.txt|(requirements|constraints).*\.txt"
     r"|test.*\.txt"  # pytest runs the examples of these
-    r"|(agents|claude|claude\.local|gemini|skill|conventions|copilot-instructions)\.md"
 )
 _INERT = ".download"
 _LIMIT = "over the limit of {} MB of a file, or of {} MB in the folder"
@@ -237,7 +232,8 @@ class _Record:
 
 class _Running:
     def __init__(self) -> None:
-        self.size = 0  # the most it is known to have
+        self.size = 0  # the most it is known to have, or to be going to have
+        self.received = 0  # what has arrived, which is what tells that it still comes
         self.limit = _MAX_FILE
         self.ended: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self.gone = asyncio.Event()  # the browser said it is over with it
@@ -259,9 +255,11 @@ class _Running:
                 await asyncio.wait({self.ended}, timeout=left)
         return self.ended.result()
 
-    def grew(self, size: int) -> None:
-        if size > self.size:
-            self.size, self.moved = size, asyncio.get_running_loop().time()
+    def grew(self, total: int, received: int) -> None:
+        """``total``: the length the server said, or 0."""
+        if received > self.received:
+            self.received, self.moved = received, asyncio.get_running_loop().time()
+        self.size = max(self.size, total, received)
         if self.size > self.limit:
             self.end("over")
 
@@ -313,6 +311,7 @@ class Downloads:
         self._running: dict[str, _Running] = {}
         self._asking = asyncio.Event()  # clear while a person is asked about one
         self._asking.set()
+        self._question: asyncio.Future[str] | None = None
         self._busy = ""  # the guid of the one being taken
         self._since = float("-inf")  # when the minute of the refusals being counted began
         self._refusals = 0  # in that minute
@@ -457,7 +456,7 @@ class Downloads:
         running = self._running.get(event["guid"])
         if running is None:
             return
-        running.grew(int(max(event.get("totalBytes", 0), event.get("receivedBytes", 0))))
+        running.grew(int(event.get("totalBytes", 0)), int(event.get("receivedBytes", 0)))
         if event["state"] != "inProgress":
             running.gone.set()
             running.end(str(event["state"]))
@@ -485,7 +484,7 @@ class Downloads:
             known = f' (the site called it "{record.called}")' if record.called else ""
             started = "a download started"
             self._say(watched, f'{started}: "{record.name}"{known}', started)
-            running.grew(running.size)  # it may have outgrown the limit already
+            running.grew(0, 0)  # it may have outgrown the limit already
             state = await running.outcome(self.stall_s)
             if state == "stalled":
                 why = f"no progress for {self.stall_s:g} s: it was cancelled"
@@ -532,12 +531,21 @@ class Downloads:
         host = urlsplit(url.removeprefix("blob:")).hostname or "data:"
         record.state = "waiting for the person"
         self._asking.clear()  # until what becomes of the file is known
-        why = await self._confirm(path, size, host)
+        question = self._question = asyncio.ensure_future(self._confirm(path, size, host))
+        try:
+            await asyncio.wait({question})
+        finally:
+            self._question = None
+            question.cancel()  # if this was given up on; nothing for one that ended
         record.state = "downloading"
-        return why
+        return "cancelled by the agent" if question.cancelled() else question.result()
 
     async def cancel(self) -> str:
-        """Give up on the download that is running; what became of it."""
+        """Give up on the download that is running, or on asking about it."""
+        if self._question is not None:
+            self._question.cancel()
+            await asyncio.wait(set(self._tasks), timeout=_CANCEL_S)
+            return "the question was withdrawn: the file is not saved"
         running = self._running.get(self._busy)
         if running is None or running.ended.done():
             return "no download is running"

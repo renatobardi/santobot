@@ -134,6 +134,10 @@ _FILLED_NOW = (
     ".some(field => field.value !== '')"
 )
 _HOLDS_SOMETHING = "function () { return this.value !== ''; }"  # all that is asked of one
+# For the frames of a page to keep still long enough to be looked through: one changes process
+# while it loads, and what was listed is then gone.
+_RESURVEY_S = 5.0
+_RESURVEY_PAUSE_S = 0.1
 _YIELD_EVERY = 200  # nodes: a long loop lets the event loop turn, so that the deadline can fire
 # A field with one of these, or of type password, holds what only the person may type and see.
 _AUTOCOMPLETE = frozenset(("current-password", "new-password"))
@@ -386,6 +390,8 @@ class FileInput:
 class References:
     """The latest snapshot's elements; numbers are never reused within a session."""
 
+    resurvey_s = _RESURVEY_S
+
     def __init__(
         self, allowed: Callable[[str], bool], numbers: Iterator[int] | None = None
     ) -> None:
@@ -395,10 +401,10 @@ class References:
         self._main: Any = None  # the session of the top page's process
         # (loader, backend node) of every password field seen; a new document has a new loader.
         self._secrets: set[tuple[str, int]] = set()
-        # What the last look through the page found, and whether anything was typed since.
-        self.has_password_field = False
-        self.password_filled = False
-        self.typed = False
+        self.has_password_field = False  # whether the last look through the page found one
+        # Documents that came since the tab was made, and how many had when it was looked at.
+        self._documents = 0
+        self._looked_at = -1
         # (loader, "id" or "name", value) of those: a field put in the place of one is one.
         self._names: set[tuple[str, str, str]] = set()
         self._doubtful = False  # a press may have landed elsewhere since the last snapshot
@@ -420,11 +426,23 @@ class References:
         web = url.startswith(("http:", "https:"))
         return self._allowed(frame["securityOrigin"]) and (not web or self._allowed(url))
 
+    def forget_look(self) -> None:
+        """What was looked through counts no more: someone else has used the page since."""
+        self._looked_at = -1
+
+    def new_document(self) -> None:
+        """A frame got one, which nothing has looked through."""
+        self._documents += 1
+
     def may_hold_password(self, acting: bool) -> bool:
-        """Whether a password may be filled in by now: it was, at the last look, or one may
-        have been filled since, by the tools or by the person while no tool was acting.
+        """Whether what the page says now may repeat a password.
+
+        ``acting``: during a click, key, fill or selection of the agent's, which began right after
+        a look that found no password filled in. Only then, and only on the document that look
+        saw, is a password field known to be empty still.
         """
-        return self.password_filled or (self.has_password_field and (self.typed or not acting))
+        looked = self._looked_at == self._documents
+        return not (acting and looked) and (self.has_password_field or not looked)
 
     async def document_in_scope(self, cdp: Any, frame: str) -> bool:
         """Whether ``frame``, of the session's process, holds a document in scope."""
@@ -658,13 +676,28 @@ class References:
         Returns whether one of them is filled in, which is all that is asked of its value.
         """
         async with self._dom:
-            try:
-                return await self._look_through(context, page, cdp)
-            except RefError:  # too large to be looked through: it may hold one
-                self.has_password_field = self.password_filled = True
-                raise
+            loop = asyncio.get_running_loop()
+            end = loop.time() + self.resurvey_s
+            while True:
+                try:
+                    filled = await self._look_through(context, page, cdp)
+                    if filled is not None:
+                        return filled
+                except RefError:  # too large to be looked through: it may hold one
+                    self.has_password_field, self._looked_at = True, -1
+                    raise
+                except TimeoutError:
+                    raise
+                except Exception:  # a frame went away, or to another process, meanwhile
+                    if page.is_closed():
+                        raise
+                if loop.time() >= end:  # never clean: what a password field holds is not known
+                    self.has_password_field, self._looked_at = True, -1
+                    return True
+                await asyncio.sleep(_RESURVEY_PAUSE_S)
 
-    async def _look_through(self, context: Any, page: Any, cdp: Any) -> bool:
+    async def _look_through(self, context: Any, page: Any, cdp: Any) -> bool | None:
+        """``survey`` once; ``None`` if the frames in scope changed while it was made."""
         sessions: list[Any] = []
         try:
             frames = await self._every_frame(context, page, cdp, sessions)
@@ -674,6 +707,7 @@ class References:
                 roots.setdefault(session, frame)
             await self._require_small(frames, main)
             filled = found = False
+            came = self._documents  # a document that comes during the look is not looked at
             seen = 0
             for session, root in roots.items():
                 if not any(
@@ -703,11 +737,25 @@ class References:
                     if self._note(loader, node):
                         found = True
                         filled = filled or await self._is_filled(session, frame, loader, node)
-            self.has_password_field, self.password_filled = found, filled
-            self.typed = False
+            if not filled:  # a frame that moved meanwhile may have been passed over
+                after = await self._every_frame(context, page, cdp, sessions)
+                if self._documents_in_scope(after) != self._documents_in_scope(frames):
+                    return None
+            self.has_password_field, self._looked_at = found, came
             return filled
         finally:
             await _detach(sessions)
+
+    def _documents_in_scope(
+        self, frames: dict[str, tuple[Any, dict[str, Any]]]
+    ) -> set[tuple[str, str]]:
+        """Frame and document of each one that is looked into."""
+        main = next(iter(frames))
+        return {
+            (frame, info["loaderId"])
+            for frame, (_, info) in frames.items()
+            if frame == main or self.in_scope(info)
+        }
 
     async def _require_small(
         self, frames: dict[str, tuple[Any, dict[str, Any]]], main: str
@@ -822,7 +870,6 @@ class References:
             await self._call(target, element, _HEAR_KEYS)
             if not await self._call(target, element, _FOCUSED):
                 raise RefError("the focus moved: try again")
-            self.typed = True
             await send()
             count = len(key.split("+"))  # the modifiers are keys too
             await self._require_heard(
@@ -1109,7 +1156,6 @@ class References:
         await self._write(target, element, text, ref)
 
     async def _write(self, target: _Target, element: str, text: str, name: str) -> None:
-        self.typed = True
         secret = (target.loader, target.node)
         if secret in self._secrets:
             raise RefError(TYPED_BY_PERSON)

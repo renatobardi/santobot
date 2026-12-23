@@ -459,3 +459,49 @@ async def test_every_session_that_intercepts_choosers_is_switched(
     await gives_back(session)
     await page.click("input")
     await until(lambda: heard)
+
+
+async def test_frames_of_other_sites_leave_the_person_their_file_chooser(
+    session: BrowserSession, web: site.Web, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    web.pages["/"] = "<title>Home</title><iframe src='{other}/inner'></iframe>"
+    web.pages["/again"] = "<title>Again</title><iframe src='{other}/inner'></iframe>"
+    web.pages["/inner"] = "<input type=file>"
+    session.is_allowed = lambda url: True
+    await session.goto(web.ok("/"))
+    page, tab = pages(session)[0], session._tabs["t1"]
+    await until(lambda: len(tab.intercepting) == 2)  # the frame has a process of its own
+    sent: list[object] = []
+    send = CDPSession.send
+
+    async def noted(self: Any, method: str, params: Any = None) -> Any:
+        if method == "Page.setInterceptFileChooserDialog":
+            sent.append(params["enabled"])
+        return await send(self, method, params)
+
+    monkeypatch.setattr(CDPSession, "send", noted)
+    await person_takes(session)
+    await page.goto(web.ok("/again"))  # a frame that arrives while the person has it
+    await page.frame_locator("iframe").locator("input").wait_for()
+    await asyncio.sleep(0.5)
+    assert sent and True not in sent
+    await gives_back(session)
+    heard: list[object] = []
+    tab.intercepting[-1].on("Page.fileChooserOpened", heard.append)
+    assert len(tab.intercepting) == 2
+    await page.frame_locator("iframe").locator("input").click()
+    await until(lambda: heard)
+
+
+async def test_after_a_takeover_no_document_counts_as_looked_at(
+    session: BrowserSession, web: site.Web
+) -> None:
+    web.pages["/"] = "<title>Home</title>"
+    await session.goto(web.ok("/"))
+    page = await person_takes(session)
+    await gives_back(session)
+    await page.evaluate("() => setTimeout(() => alert('MARKER'), 100)")
+    tab = session._tabs["t1"]
+    await until(lambda: tab.dialogs.open)
+    said = tab.dialogs.describe()
+    assert "withheld" in said and "MARKER" not in said
