@@ -19,7 +19,7 @@ from santobot.permissions.rules import Action, Rule, RuleKind, RuleSyntaxError, 
 from santobot.tools import ToolError
 
 # These tools ask through the gate, about the very site or app, before doing anything.
-_SELF_GATED = ("mcp__santobot__santo_browser_", "mcp__santobot__santo_screen_")
+_SELF_GATED = tuple(f"mcp__santobot__santo_{kind}_" for kind in ("browser", "screen", "app"))
 # What the "Proatividade" switch of an agent turns off.
 _PROACTIVE_TOOLS = frozenset({"mcp__santobot__santo_followup_create"})
 
@@ -58,16 +58,22 @@ class Gate(Protocol):
         *,
         title: str,
         detail: Mapping[str, Any] | None = None,
+        ask_always: bool = False,
     ) -> None:
         """Return once the action is allowed (by policy or by a human).
 
         Raises ``santobot.tools.ToolError`` when policy denies it or the human rejects it.
         Outside the pre-approved scope this blocks until a human answers in the approvals panel.
+        With ``ask_always`` no mode or allow rule releases the action, only a human.
         """
         ...
 
     def denies(self, agent_id: str, action: Action) -> bool:
         """Whether policy refuses the action right now. Never asks anybody."""
+        ...
+
+    def allows(self, agent_id: str, action: Action) -> bool:
+        """Whether policy lets the action through without asking. Never asks anybody."""
         ...
 
 
@@ -143,8 +149,11 @@ class PolicyGate:
         *,
         title: str,
         detail: Mapping[str, Any] | None = None,
+        ask_always: bool = False,
     ) -> None:
         decision = self._decide(agent_id, action)
+        if ask_always and decision.effect is Effect.ALLOW:
+            decision = Decision(Effect.ASK, "Este pedido sempre precisa da sua aprovação.")
         if decision.effect is Effect.ASK:
             approved = await self._approvals.request(
                 agent_id,
@@ -155,7 +164,10 @@ class PolicyGate:
                 detail={**(detail or {}), "target": action.target},
                 reason=decision.reason,
                 actions=[action],
-                covered_by=lambda rule: self._allowed_with(agent_id, action, rule),
+                # No standing rule to offer for what rules do not release.
+                covered_by=(
+                    None if ask_always else lambda rule: self._allowed_with(agent_id, action, rule)
+                ),
             )
             if not approved:
                 raise ToolError("Ação não aprovada pelo usuário.")
@@ -168,6 +180,12 @@ class PolicyGate:
             return self._decide(agent_id, action).effect is Effect.DENY
         except ToolError:  # unreadable policy
             return True
+
+    def allows(self, agent_id: str, action: Action) -> bool:
+        try:
+            return self._decide(agent_id, action).effect is Effect.ALLOW
+        except ToolError:  # unreadable policy
+            return False
 
     async def require_tool(
         self, agent_id: str, tool: str, *, title: str, detail: Mapping[str, Any]

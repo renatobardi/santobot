@@ -129,14 +129,16 @@ def handle(message: dict[str, Any], turns: list[list[dict[str, Any]]]) -> None:
     if method is None:
         replies[str(rid)].put(message)
     elif method == "initialize":
-        capabilities = {"loadSession": SCENARIO.get("load_session", True)}
+        capabilities: dict[str, Any] = {"loadSession": SCENARIO.get("load_session", True)}
+        capabilities["promptCapabilities"] = {"image": SCENARIO.get("images", True)}
         send({"method": "_cognition.ai/mcp/serversChanged", "params": {}})
         send({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": capabilities}})
     elif method == "session/new":
         current["session"] = SESSION_ID
         mcp_servers[:] = message["params"]["mcpServers"]
         update({"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"})
-        send({"id": rid, "result": {"sessionId": SESSION_ID, "modes": MODES}})
+        result = {"sessionId": SESSION_ID, "modes": MODES, **SCENARIO.get("session", {})}
+        send({"id": rid, "result": result})
     elif method == "session/load":
         current["session"] = message["params"]["sessionId"]
         for payload in SCENARIO.get("replay", []):

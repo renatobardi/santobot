@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -109,6 +110,53 @@ async def test_handshake_declares_fs_and_reports_load_capability(rig: Rig) -> No
         "fs": {"readTextFile": True, "writeTextFile": True},
         "terminal": False,
     }
+
+
+SEES = {"cognition.ai/supportsImages": True}
+
+
+def _models(current: str, *options: dict[str, Any]) -> dict[str, Any]:
+    option = {"id": "model", "type": "select", "currentValue": current, "options": options}
+    return {"session": {"configOptions": [{"id": "mode", "currentValue": "ask"}, option]}}
+
+
+async def test_the_session_says_which_model_is_in_use(rig: Rig) -> None:
+    images = "cognition.ai/supportsImages"
+    fast = {"value": "fast", "name": "Fast", "_meta": {images: False}}
+    slow = {"value": "slow", "name": "Slow", "_meta": {images: True}}
+    provider = await rig.ready(_models("slow", fast, slow))
+    session = await provider.open_session(cwd=rig.tmp)
+    assert (session.model, session.sees_images) == ("slow", True)
+
+
+@pytest.mark.parametrize("scenario", [{}, _models("x"), {"session": {"configOptions": None}}])
+async def test_an_agent_that_says_less_about_its_model(rig: Rig, scenario: dict[str, Any]) -> None:
+    session = await (await rig.ready(scenario)).open_session(cwd=rig.tmp)
+    assert session.sees_images is None
+    assert session.model == ("x" if scenario == _models("x") else None)
+
+
+async def test_a_picture_goes_beside_the_text_as_an_image_block(rig: Rig) -> None:
+    provider = await rig.ready()
+    await provider.open_session(cwd=rig.tmp)
+    await provider.prompt("o que é isto?", [b"\x89PNG-one"])
+    (sent,) = rig.received("session/prompt")
+    assert sent["params"]["prompt"] == [
+        {"type": "text", "text": "o que é isto?"},
+        {
+            "type": "image",
+            "mimeType": "image/png",
+            "data": base64.b64encode(b"\x89PNG-one").decode(),
+        },
+    ]
+
+
+@pytest.mark.parametrize("model", [{}, _models("x", {"value": "x", "_meta": SEES})])
+async def test_an_agent_that_takes_no_image_prompts_sees_none(
+    rig: Rig, model: dict[str, Any]
+) -> None:
+    provider = await rig.ready({"images": False, **model})
+    assert (await provider.open_session(cwd=rig.tmp)).sees_images is False
 
 
 async def test_new_session_modes_and_mcp_servers(rig: Rig) -> None:

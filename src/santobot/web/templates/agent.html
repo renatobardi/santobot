@@ -2,7 +2,7 @@
 {% import "_macros.html" as ui %}
 {% block title %}{{ agent.name }}{% endblock %}
 {% block content %}
-{% call ui.page_head(agent.name) %}<code>{{ agent.workspace }}</code>{% if agent.model %} · modelo {{ agent.model }}{% endif %}{% endcall %}
+{% call ui.page_head(agent.name) %}<code>{{ agent.workspace }}</code>{% if model %} · modelo {{ model }}{% endif %}{% endcall %}
 <div class="columns">
   <section id="conversa" class="card chat" aria-labelledby="titulo-conversa">
     <h2 id="titulo-conversa">Conversa</h2>
@@ -19,6 +19,7 @@
         <div class="bubble"><p class="text"></p></div>
       </div>
     </div>
+    {% include "_screen.html" %}
     {% include "_composer.html" %}
   </section>
   <div class="stack">

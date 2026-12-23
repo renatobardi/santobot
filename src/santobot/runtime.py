@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -54,6 +55,7 @@ from santobot.providers.base import (
     TurnResult,
 )
 from santobot.redact import redact
+from santobot.screen import ScreenError, read_crop
 from santobot.taskqueue import Task
 from santobot.timeutil import now_iso
 
@@ -79,6 +81,11 @@ _FS_TITLES = {RuleKind.READ: "Ler arquivo", RuleKind.WRITE: "Gravar arquivo"}
 ProviderFactory = Callable[..., AgentProvider]
 
 _log = logging.getLogger(__name__)
+
+NO_IMAGES = (
+    "O modelo em uso, ou o agente, não recebe imagens: o recorte da tela não foi enviado. "
+    "Troque o modelo do agente para perguntar sobre a tela."
+)
 
 
 @dataclass
@@ -109,9 +116,13 @@ def _devin_config(agent: AgentPolicy, org: OrgPolicy, requested: PermissionMode)
     # would never be consulted. The denials are defence in depth. Devin does not see through
     # wrappers, globs and the like as our engine does, so there it must bring us every command.
     every_command = [_EVERY_COMMAND] if requested in _UNATTENDED else []
+    # To Devin a web search is read-only, so it would not ask in any mode, yet the words searched
+    # for leave the machine. Not one of our rules: the tool can only be named as a whole.
+    released = requested is PermissionMode.FULL and org.allows_full
+    web_search = [] if released else ["web_search"]
     permissions = {
         "allow": [],
-        "ask": texts(*org.ask, *agent.ask, *every_command),
+        "ask": [*texts(*org.ask, *agent.ask, *every_command), *web_search],
         "deny": texts(*org.deny, *agent.deny),
     }
     return json.dumps({"version": 1, "permissions": permissions}, indent=2)
@@ -129,6 +140,15 @@ def _asked_because_of_us(reported: Rule, commands: Sequence[str]) -> bool:
         and bool(commands)
         and all(rule_blocks(reported, Action(RuleKind.EXEC, command)) for command in commands)
     )
+
+
+def _is_swapped(requested: str | None, used: str) -> bool:
+    """Whether Devin, which says nothing about it, took another model than the one asked for.
+
+    A family or an alias may stand for one of its models: "sonnet" is no swap.
+    """
+    wanted = re.sub(r"[^a-z0-9]+", "-", (requested or "").lower()).strip("-")
+    return wanted not in used.lower()
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -196,6 +216,7 @@ class AgentRuntime:
         self._provider: AgentProvider | None = None
         self._setup: tuple[object, ...] | None = None  # what the provider was started with
         self._session_id: str | None = None
+        self._sees_images: bool | None = None  # of the open session, when known
         self._effective: PermissionMode | None = None
         self._acp_mode: str | None = None  # the one we left Devin in
         self._invalid_rules: set[str] = set()
@@ -212,6 +233,17 @@ class AgentRuntime:
     def effective_mode(self) -> PermissionMode | None:
         """``None`` while no session is open."""
         return self._effective
+
+    @property
+    def sees_no_images(self) -> bool:
+        """Whether the open session, of the model the agent has now, says it takes no picture."""
+        return (
+            self._sees_images is False
+            and self._provider is not None
+            and self._provider.alive
+            and self._setup is not None
+            and self._setup[1] == self._deps.agents.get(self._id).model
+        )
 
     # --- turns ---------------------------------------------------------------------------
 
@@ -244,12 +276,15 @@ class AgentRuntime:
     async def _attempt(self, task: Task) -> TurnResult:
         cancelled = TurnResult("cancelled", "", {})
         try:
-            self._record("turn.started", {"source": task.source, "prompt": task.prompt})
+            started: dict[str, Any] = {"source": task.source, "prompt": task.prompt}
+            if task.image is not None:
+                started["image"] = task.image
+            self._record("turn.started", started)
             provider = await self._ensure_started()
             if self._cancelling:
                 return cancelled
             if self._policy_error is None:
-                result = await provider.prompt(task.prompt)
+                result = await provider.prompt(task.prompt, self._pictures(task.image))
             if self._policy_error is not None:
                 raise self._policy_error
             return result
@@ -268,6 +303,13 @@ class AgentRuntime:
             if error is exc:
                 raise
             raise error from exc
+
+    def _pictures(self, image: str | None) -> list[bytes]:
+        if image is None:
+            return []
+        if self._sees_images is False:
+            raise ScreenError(NO_IMAGES)
+        return [read_crop(self._deps.agents.agent_dir(self._id), image)]
 
     async def cancel(self) -> None:
         """Stop the turn in flight and return once it is over. No-op when idle."""
@@ -369,6 +411,17 @@ class AgentRuntime:
         self._provider = provider
         await provider.start()
         session = await self._open_session(provider, agent)
+        self._sees_images = session.sees_images
+        if session.model is not None:
+            self._record(
+                "model.applied",
+                {
+                    "requested": agent.model,
+                    "used": session.model,
+                    "sees_images": session.sees_images,
+                    "swapped": _is_swapped(agent.model, session.model),
+                },
+            )
         resolution = resolve_mode(
             PermissionMode(agent.permission_mode),
             available_acp_modes=session.available_modes,

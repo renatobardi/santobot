@@ -20,7 +20,8 @@ uv venv && uv pip install -e '.[browser,computer]'
 ```
 
 Extras: `browser` (Playwright, usa o Edge/Chrome já instalado — não baixa navegador), `computer`
-(controle de tela: pyobjc no macOS, pywinauto no Windows), `dev` (pytest, ruff, mypy, pip-licenses).
+(controle de tela: pyobjc no macOS, pywinauto no Windows, libX11/libXtst do sistema no Linux),
+`dev` (pytest, ruff, mypy, pip-licenses).
 
 ## Uso
 
@@ -36,12 +37,22 @@ categorias de permissão efetivas sob a política da organização.
 santobot serve --open
 ```
 
-Sobe o servidor em `127.0.0.1` numa porta aleatória e imprime um link de uso único. O painel só
+Sobe o servidor em `127.0.0.1`, numa porta sorteada, e imprime um link de uso único. O painel só
 aceita a sessão criada por esse link (precisa de JavaScript; se o navegador perder o armazenamento
 local, reinicie o `serve` para obter outro link). Depois que um agente usa mouse ou teclado, o
 painel recusa por 5 s tudo que amplia poderes (aprovar, subir modo, criar regra allow) e também
 desligar o aviso de aprovações; pausar, cancelar, rejeitar e desligar os outros avisos funcionam
 sempre.
+
+A porta é sorteada a cada `serve`. `--port <n>` (1024 a 65535) escolhe uma, para quem precisa de um
+endereço estável, por exemplo num webhook. Se ela estiver ocupada, o `serve` falha e diz qual é —
+nunca troca de porta sozinho.
+
+Só fixe a porta se precisar: ela passa a ser previsível para os outros programas desta máquina. Um
+deles pode ocupá-la enquanto o SantoBot está fechado e, se o seu navegador abrir uma página dele
+naquele endereço, deixar lá um *service worker* que intercepta o próximo link de uso único e toma o
+painel. As outras defesas continuam valendo (token da rotina no webhook, conferência do servidor
+pela linha de comando), mas não cobrem esse caso.
 
 No painel: agentes (chat ao vivo, fila, permissões, memória), aprovações, rotinas, canais e
 tarefas delegadas, auditoria e o doctor.
@@ -55,7 +66,19 @@ tela e a configuração do Devin de cada agente.
 
 As capturas (`santo_browser_screenshot` e `santo_screen_capture`) vão como imagem para o agente, e
 portanto para o modelo; a auditoria guarda só caminho, tamanho e SHA-256. Imagem não passa pela
-redação: uma captura pode mostrar segredos que estejam na tela.
+redação: uma captura pode mostrar segredos que estejam na tela. A de `santo_screen_capture` mostra só
+o app aprovado (o resto fica preto); o que estiver visível nele vai junto.
+
+**Perguntar sobre a tela** (no painel do agente, extra `computer`): o clique captura o monitor
+principal (no Linux, a tela X inteira: **todos os monitores**, não só o principal), você marca uma área, confere o recorte e escreve a pergunta.
+**Capturar em 5 segundos** dá tempo de trazer outra janela para a frente: a página conta (e mostra
+no título da aba), dá para cancelar, e fechar a página desiste; o período de silêncio vale no clique
+e de novo na hora da captura.
+A tela inteira fica só na memória, por até 2 minutos; guarda-se apenas o recorte (PNG na pasta do
+agente, os últimos 20), e a auditoria registra tamanho e SHA-256. Não passa por aprovação, porque é
+ação sua, e nenhum agente tem ferramenta para isso. A captura é a da tela como está naquele
+instante; sem a contagem, a janela do navegador aparece nela. O modelo precisa receber imagens. A captura real em cada sistema não é coberta
+por teste automático.
 
 **Senhas no navegador.** O agente nunca digita em campo de senha. Enquanto um campo de senha de um
 site aprovado está preenchido, a página fica lacrada: nenhuma ferramenta do navegador devolve nada
@@ -76,7 +99,8 @@ a menos que precise dela.
 
 Com ela, outro terminal, um script ou um atalho pode pedir coisas a um agente:
 `santobot agents`, `santobot run <agente> "<pedido>"`, `santobot status <pedido>`,
-`santobot routine list [<agente>]`, `santobot routine run <id>` e `santobot approvals`. Todos aceitam
+`santobot routine list [<agente>]`, `santobot routine run <id>`, `santobot approvals` e
+`santobot ask-screen <agente>`. Todos aceitam
 `--json`.
 
 Pedir e esperar o resultado num script de build (`-` lê o pedido da entrada padrão):
@@ -106,6 +130,12 @@ entrada sintética recente);
 Antes de mandar a credencial, o comando exige que o servidor prove que a conhece
 (`/api/v1/hello`): um programa que tenha ocupado a porta de um SantoBot encerrado não a recebe.
 
+`santobot ask-screen <agente>` serve para um atalho do sistema que você configure (o SantoBot não
+registra atalho global): abre o agente no navegador padrão, com o botão **Perguntar sobre a tela**
+em destaque (sem o foco, para que um Enter que você
+estivesse digitando não capture). O comando não captura nada — quem captura é você, no botão. O endereço não leva chave: só
+funciona no navegador que já entrou pelo link do `serve`.
+
 O pedido entra como seu (origem `cli` na auditoria). A linha de comando não aprova, não muda
 permissões e não cria nem exclui nada. O `serve --scripts` grava a credencial em
 `~/.santobot/cli.json` (só o dono lê; no Windows vale a proteção da pasta) e a apaga ao sair; quem
@@ -125,9 +155,10 @@ horário): o disparo fica marcado como perdido.
 
 - **Webhook local**: `POST /hooks/<id>` em `127.0.0.1`, com o cabeçalho `X-SantoBot-Hook-Token`
   (mostrado uma vez na criação; só o hash é guardado). Corpo de até 16 KiB; pedido com `Origin` é
-  recusado. A porta muda a cada `serve`. Logo após um agente usar mouse/teclado responde `409` com
-  `Retry-After`. No máximo um disparo a cada 30 s por rotina (`429`). Guarde o token fora da pasta
-  de trabalho de qualquer agente: quem o lê dispara a rotina.
+  recusado. O endereço muda a cada `serve`, a menos que você escolha uma porta (`--port`). Logo após um
+  agente usar mouse/teclado responde `409` com `Retry-After`. No máximo um disparo a cada 30 s por
+  rotina (`429`). Guarde o token fora da pasta de trabalho de qualquer agente: quem o lê dispara a
+  rotina.
 - **Depois de outra rotina** do mesmo agente (concluiu, falhou ou ambos); no máximo 3 disparos
   seguidos. Cancelamento não dispara.
 - **Mensagem em canal** do agente, com filtro de texto opcional. Mensagem de outro agente segue a
@@ -135,6 +166,11 @@ horário): o disparo fica marcado como perdido.
 
 Corpo do webhook, saída anterior e mensagem entram no pedido marcados como dado não confiável — o
 que não impede injeção de prompt: prefira rotinas com poucas permissões.
+
+Rotina disparada por acontecimento roda só na fila do agente, com o modo e as aprovações dele: a
+execução avulsa (`devin -p`) não se isola da rede. Só rotinas por relógio podem usá-la; em somente
+leitura ela não escreve, não executa comandos, não usa MCP, busca web nem subagentes e só lê a pasta
+de trabalho, mas o navegador de prévia do Devin ainda abre qualquer URL.
 
 **Proatividade**: o agente pode agendar o próprio retorno (`santo_followup_create`), uma rotina de
 uma vez marcada “criada pelo agente”, só para si: até 10 pendentes, de 60 s a 30 dias à frente, e no
@@ -184,8 +220,11 @@ Precedência: deny da org > deny do agente > ask da org > ask do agente > modo >
 categorias > allow da org > perguntar.
 
 Regras usam a sintaxe do Devin (`Exec(git status)`, `Read(docs/**)`, `Write(**)`,
-`Fetch(domain:example.com)`, `Mcp(...)`) mais duas do SantoBot: `Browser(domain:…)` e
-`App(<bundle id no macOS | nome do .exe no Windows>)`.
+`Fetch(domain:example.com)`, `Mcp(...)`) mais três do SantoBot: `Browser(domain:…)`,
+`App(<bundle id no macOS | nome do .exe no Windows | nome do programa no Linux>)` para controlar um
+app e `Open(<bundle id | nome do .exe | id da entrada .desktop>)` para abri-lo. Permitir um nunca
+permite o outro. Deny e ask casam com qualquer nome do app (nome, bundle id, arquivo, programa), e
+um deny/ask de `App(…)` vale também para abrir; allow exige o identificador exato.
 
 Em `smart`, `full` e `full_sandbox` o SantoBot manda o Devin consultar o app a cada comando de
 shell, para que os deny e a proteção de `~/.santobot` valham de verdade; quem decide é o motor de
@@ -199,6 +238,14 @@ mais estreita que o cobre (`Exec(git status)`, `Browser(domain:…)`, o caminho 
 de confirmar. Só é oferecido quando uma regra resolveria: não aparece se quem pede é a organização,
 uma regra `ask`/`deny`, a proteção de `~/.santobot` ou se a regra conteria um segredo.
 
+**Modelo**: o Devin abre a sessão com o modelo padrão quando a conta não tem acesso ao que você
+escolheu para o agente, e não avisa. A página do agente mostra o modelo em uso, se ele vê imagens, e
+avisa na conversa quando houve troca.
+
+**Busca na web**: o Devin a trata como leitura e buscaria sem perguntar, mas o texto buscado sai da
+máquina. Por isso cada busca pede aprovação, em todos os modos menos `full`. Ainda não há regra para
+liberar buscas de vez.
+
 Entre agentes: um agente só acorda outro que não tenha mais poder que ele — modo igual ou menor,
 as mesmas regras deny/ask, nada liberado sobre uma pasta de projeto que o remetente não alcança.
 `full_sandbox` só acorda `full_sandbox`. Mensagens enviadas por você no painel não têm essa trava.
@@ -207,6 +254,94 @@ Política da organização: arquivo JSON no formato da config do Devin, mais `{"
 para proibir modos. Lido de `SANTOBOT_ORG_POLICY`, `/Library/Application Support/SantoBot/policy.json`,
 `%ProgramData%\SantoBot\policy.json` ou `/etc/santobot/policy.json`. **Arquivo ilegível bloqueia
 tudo** (falha fechada).
+
+## Controle de tela
+
+Ferramentas `santo_screen_capture`, `_elements`, `_click`, `_type`, `_key`, `_scroll`, `_move`, `_drag`,
+`santo_app_open`, `santo_app_focus` e `santo_window_list`. Precisam do extra `computer`;
+`santobot doctor` diz qual backend está em uso e o que falta.
+
+- **Escopo**: capturar, clicar, digitar, teclar, rolar, mover e arrastar agem no app em primeiro
+  plano, liberado por regra `App(…)` ou por uma aprovação que vale a sessão. Rolar, mover e arrastar
+  exigem que cada ponto tocado seja comprovadamente desse app; arrasto que sai dele é recusado.
+  Atalhos de sistema e cantos da tela são recusados.
+- **Ler elementos**: `santo_screen_elements` devolve a árvore de acessibilidade do app em primeiro
+  plano (papel, nome, valor, estado, posição), com a mesma autorização da captura. `_click` e
+  `_type` aceitam `ref` (ex.: `s12`); a referência morre com uma árvore nova, com a troca do app em
+  primeiro plano ou se o elemento sumir ou mudar de papel, nome ou dono. Limites: 500 elementos, 25
+  níveis, 200 caracteres por nome e valor, 40 mil no total, 5 s; passou disso, a resposta avisa que
+  está truncada. Uma leitura de cada vez por agente e por app. O
+  texto é dado não confiável e passa pela redação de segredos. macOS e Windows; **no Linux não há**
+  (as bibliotecas do AT-SPI são LGPL). O que saber:
+  - A árvore mostra mais que a captura: conteúdo fora da área rolada, janelas cobertas ou
+    minimizadas do mesmo app. A barra de menus (macOS) e, no Windows, janelas que não sejam a da
+    frente (inclusive menus e diálogos soltos) ficam de fora.
+  - Conteúdo de outro app embutido na janela aparece só como "conteúdo de outro app omitido".
+    Processos auxiliares (conteúdo web, painéis de abrir/salvar do sistema, *renderers*) contam
+    como parte do app; um auxiliar de outro app sem janela própria também passa, a menos que uma
+    regra deny o cubra.
+  - Apps que não expõem acessibilidade (desenho próprio, parte dos apps Electron) aparecem vazios
+    ou pela metade.
+  - **Senhas**: campo que o sistema marca como seguro aparece só como "campo seguro", sem valor, e
+    não recebe texto; com o
+    foco nele só passam tab, shift+tab, enter, escape e backspace (quem digita é a pessoa). Um campo que o app não
+    marca (senha exibida como texto, app sem acessibilidade) não é reconhecido; no Linux, nenhum é.
+    Colar pelo menu ou pelo botão direito não é impedido.
+  - Para escrever, só passa sem leitura do foco quando o sistema diz que nada tem o foco ou quando
+    não há árvore de acessibilidade (Linux). Se o app não responde, dá erro ou o elemento com foco
+    não pode ser lido, a digitação é recusada com o motivo; apps que expõem mal a acessibilidade
+    podem não aceitar texto.
+  - Não se digita quando o elemento com foco é de outro app (mesmo critério da árvore).
+  - O foco é conferido antes de cada pedaço digitado, não a cada tecla.
+  - Clique por `ref` vai no centro da posição atual do elemento: algo do próprio app por cima dele
+    recebe o clique. Uma lista que reaproveita linhas com o mesmo nome pode trocar o que há ali.
+- **Abrir e trocar de app**: só por identificador (bundle id, `.exe`, id de entrada `.desktop` ou
+  nome do programa), nunca caminho, URL ou argumentos. Sem regra `Open(…)`, abrir pede aprovação
+  **a cada vez**, e essa aprovação não libera controlar o app. O app é resolvido uma vez só: o
+  pedido mostra o caminho (no Linux, também a linha `Exec=`) e é esse que abre. Toda recusa volta
+  ao agente com a mesma frase, para não revelar o que há na máquina; o motivo fica na auditoria.
+- **De onde se abre**: macOS, só `/Applications`, `/System/Applications`,
+  `/System/Library/CoreServices`, os *cryptexes* do sistema (Safari) e, sempre perguntando,
+  `~/Applications`. Um app que a sua conta pode alterar sem senha (a maioria dos arrastados para
+  `/Applications`) também sempre pergunta. Windows: só o que está, seguidos links e junções, em
+  `%SystemRoot%` ou *Program Files* dispensa a pergunta. Linux: **só entradas `.desktop` do
+  sistema** (arquivo regular do root que você não pode alterar em nenhum nível do caminho); apps
+  instalados pelo usuário (`~/.local/share/applications`, Flatpak do usuário) **não podem ser
+  abertos por um agente**. Um programa que você pode alterar sempre pergunta; entradas
+  `DBusActivatable` não são abertas e `Terminal=true` sempre pergunta. Nada dentro da pasta de um
+  agente ou de `~/.santobot` é aberto. "Poder alterar" inclui ser o dono do arquivo ou de uma pasta
+  acima dele, qualquer que seja o modo. Limite no macOS: um app de root direto em `/Applications`
+  pode ser renomeado e substituído por um usuário administrador, o que o SantoBot não impede.
+- **O que se confere de novo antes de abrir** (se mudou, não abre):
+  - **macOS:** caminho real, dispositivo e inode do pacote e do executável principal; tamanho e
+    datas do executável. **Não** se conferem bibliotecas, *helpers* e recursos dentro do pacote,
+    nem a assinatura de código.
+  - **Windows:** caminho real, volume e índice do arquivo, tamanho, datas e SHA-256 do `.exe`.
+    **Não** se conferem as DLLs e outros arquivos ao lado dele.
+  - **Linux:** o texto da entrada `.desktop` e o arquivo do programa do `Exec=` (caminho real,
+    dispositivo, inode, tamanho e datas). **Não** se conferem as bibliotecas e os scripts que o
+    programa carrega, nem arquivos citados nos argumentos.
+- **Ambiente do app aberto**: só uma lista fixa de variáveis (`LAUNCH_ENVIRONMENT` de cada
+  backend: casa, usuário, `PATH`, idioma, sessão gráfica); nenhuma chave ou `SANTOBOT_*`.
+- **Arrasto**: o app da frente e o dono de cada ponto são conferidos de novo a cada passo, e o
+  botão só é pressionado se o começo e o primeiro passo passarem.
+- **Digitação**: em pedaços de 32 caracteres (cada quebra de linha sozinha), conferindo o app da
+  frente antes de cada um; se mudar, para e diz quantos caracteres foram.
+- **Sempre perguntam**, em qualquer modo e apesar de regras allow, com o aviso "equivale a dar um
+  shell": terminais e shells, editores de script e automação, lançadores (inclusive Finder e
+  Explorer), ajustes do sistema, cofres de senha e o que encerra a sessão (`logoff.exe`,
+  `shutdown`…). A lista, curta e por plataforma, está em `_ALWAYS_ASK` de cada backend; IDEs com
+  terminal embutido **não** estão nela. Controlar pede uma vez por sessão; abrir, toda vez. Deny
+  continua negando.
+- **Captura**: mostra só as janelas do app em primeiro plano (recorte na união delas; o que for de
+  outro app, ou de ninguém, fica preto). Se não der para saber onde estão as janelas, ou se elas
+  mudarem durante a captura, é recusada. As coordenadas das outras ferramentas são pixels dessa
+  imagem. Sombras de janela ficam de fora e janela transparente sobre outro app só mostra a área que
+  declara opaca (senão fica preta; no Linux, também a esmaecida ou com forma recortada); cantos
+  arredondados e desfoque ainda podem deixar ver algo.
+- **Listar janelas**: só de apps liberados; títulos passam pela redação de segredos.
+- **macOS**: exige Acessibilidade e Gravação de Tela. **Linux**: só X11 (libX11, libXtst/XTEST, `gio` para abrir apps); **Wayland não é
+  suportado**; a captura cobre a tela X inteira, com todos os monitores.
 
 ## Desenvolvimento
 
@@ -237,8 +372,9 @@ Não verificado:
   perfil do usuário. Não há sandbox.
 - **Linux em máquina real** (inclusive o sandbox fora do macOS): passa no CI, nunca rodou com o
   Devin de verdade.
-- **Eventos reais de mouse/teclado** e a leitura da janela sob o ponteiro no macOS: testados só com
-  backends falsos. Exigem permissão de Acessibilidade e Gravação de Tela.
+- **Controle de tela em tela real** (macOS, Windows e Linux/X11): eventos de mouse/teclado, janela
+  sob o ponteiro, listar, abrir e trocar de app e a leitura de elementos (inclusive o
+  reconhecimento de campos de senha) foram testados só com backends e bibliotecas falsas.
 - A **tabela de política da organização do Devin** não é exposta pelo CLI; o SantoBot aplica só o
   arquivo de política próprio e o que o Devin recusar em tempo de execução. Consequência: uma regra
   **ask de comando** que exista só na política do Devin (nuvem) é respondida automaticamente em modo
@@ -251,8 +387,13 @@ Segurança — riscos residuais aceitos nesta versão:
   teto de 20 turnos por origem, mas o conteúdo de uma mensagem ainda pode influenciar quem a lê.
 - **Navegador**: o escopo vale para navegação e sub-recursos HTTP; WebSockets e nomes DNS que
   resolvem para 127.0.0.1 não são interceptados.
-- **Tela**: o escopo é o app em primeiro plano e a janela sob o clique; atalhos de sistema são
-  recusados. Não há isolamento real — use `App(...)` com parcimônia.
+- **Tela**: o escopo é o app em primeiro plano e a janela sob o ponto; atalhos de sistema são
+  recusados (a lista não cobre os que você personalizou). Não há isolamento real — use `App(...)`
+  com parcimônia. Liberar terminal ou lançador de programas equivale a liberar o shell.
+- **Tela no Linux**: o dono de uma janela vem de `_NET_WM_PID`, que o próprio app declara — um app X11
+  hostil pode se passar por outro. Janela remota (`ssh -X`) pode ser atribuída a um processo local.
+  Apps Java, Flatpak, Snap ou Python aparecem pelo nome do executável (`java`, `python3`…): uma
+  regra `App(java)` libera todos eles (os de Python sempre perguntam). Digitar caracteres fora do layout remapeia uma tecla livre.
 - **Token da bridge** fica no ambiente do processo MCP: outro processo do mesmo usuário pode lê-lo.
   Ele é trocado a cada início, revogado ao parar e só vale enquanto o agente tem tarefa em execução.
 - **Regras de shell** são análise de texto: expansão de chaves (`{a,b}`), escapes `$'\x..'` e

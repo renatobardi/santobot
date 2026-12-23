@@ -1,0 +1,40 @@
+{% import "_macros.html" as ui %}
+{# A question about the screen: the capture is marked here and only the crop is sent. #}
+<div id="tela" class="screen">
+  {% set ask = "/agents/" ~ agent.id ~ "/screen" %}
+  <div class="choices">
+    <form id="capturar" {{ ui.posts(ask, "tela") }}>
+      <button class="sm"{% if stage == "ready" %} data-highlight{% endif %}>Perguntar sobre a tela</button>
+    </form>
+    <form method="post" action="{{ ask }}/countdown" hx-post="{{ ask }}/countdown" hx-swap="none" data-countdown="5">
+      <button class="sm">Capturar em 5 segundos</button>
+    </form>
+    {% if stage == "ready" %}
+    <span class="hint">Nada é capturado até você clicar.</span>
+    {% endif %}
+  </div>
+  <p id="contagem" class="choices" hidden>
+    <span class="hint" role="status"></span>
+    <button type="button" class="sm">Cancelar a contagem</button>
+  </p>
+  {% if stage == "mark" %}
+  {% set base = "/agents/" ~ agent.id ~ "/screen/" ~ capture_id %}
+  {% if doubt %}
+  <p class="notice warn">Na última sessão, o modelo não recebia imagens. Você pode continuar: se ainda não receber, o pedido falha e o recorte não vai para o modelo.</p>
+  {% endif %}
+  <form id="marcar" {{ ui.posts(base ~ "/crop", "recorte") }} data-discard="{{ base }}/cancel" data-seconds="{{ seconds }}">
+    <p class="hint">Arraste sobre a imagem para marcar a área, ou preencha os números (as setas mudam de 1 em 1). A tela inteira não é guardada.</p>
+    <canvas id="captura" data-picture="{{ base }}" role="img" aria-label="Captura da tela inteira"></canvas>
+    <div class="fields">
+      {% for name, label, smallest in [("x", "Esquerda", 0), ("y", "Topo", 0), ("width", "Largura", 8), ("height", "Altura", 8)] %}
+      <label>{{ label }}<input type="number" name="{{ name }}" min="{{ smallest }}" step="1" required inputmode="numeric"></label>
+      {% endfor %}
+    </div>
+    <button class="sm">Ver o recorte</button>
+  </form>
+  <div id="recorte"></div>
+  <form id="desistir" class="inline" {{ ui.posts(base ~ "/cancel", "tela") }}>
+    <button class="sm">Cancelar a captura</button>
+  </form>
+  {% endif %}
+</div>

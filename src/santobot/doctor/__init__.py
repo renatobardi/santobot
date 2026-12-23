@@ -51,6 +51,7 @@ async def run_doctor(
         ("org-policy", 4, "Política da organização", checks.org_policy),
         ("sandbox", 5, "Sandbox disponível", checks.sandbox),
         ("sandbox-live", 5, "Sandbox contém a escrita", proofs.sandbox_live),
+        ("screen-control", 65, "Controle de tela", checks.screen_control),
         ("install-no-admin", 6, "Instalação sem admin", checks.install_no_admin),
         ("mdm", 6, "Gerenciamento da máquina (MDM)", checks.mdm),
     )

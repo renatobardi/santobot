@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import os
 import re
@@ -34,6 +35,18 @@ _EXIT_GRACE_S = 1.0
 _CANCELLED = {"outcome": {"outcome": "cancelled"}}
 
 
+def _model_in_use(options: list[dict[str, Any]]) -> tuple[str | None, bool | None]:
+    """The session's model and whether it takes images; Devin does not always say."""
+    for option in options:
+        if option.get("id") == "model":
+            current = option.get("currentValue")
+            for choice in option.get("options") or ():
+                if choice.get("value") == current:
+                    return current, (choice.get("_meta") or {}).get("cognition.ai/supportsImages")
+            return current, None
+    return None, None
+
+
 class AcpProvider:
     name = "acp"
 
@@ -61,6 +74,7 @@ class AcpProvider:
         self._peer: JsonRpcPeer | None = None
         self._watcher: asyncio.Task[None] | None = None
         self._can_load = False
+        self._image_prompts = False
         self._session_id: str | None = None
         self._replaying = False
         self._chunks: list[str] = []
@@ -115,7 +129,9 @@ class AcpProvider:
         except BaseException:
             await self.close()
             raise
-        self._can_load = bool(result.get("agentCapabilities", {}).get("loadSession"))
+        capabilities = result.get("agentCapabilities", {})
+        self._can_load = bool(capabilities.get("loadSession"))
+        self._image_prompts = bool(capabilities.get("promptCapabilities", {}).get("image"))
         return ProviderInfo(can_load_session=self._can_load, raw=result)
 
     async def open_session(
@@ -164,15 +180,19 @@ class AcpProvider:
             "session/set_mode", {"sessionId": self._require_session(), "modeId": mode_id}
         )
 
-    async def prompt(self, text: str) -> TurnResult:
+    async def prompt(self, text: str, images: Sequence[bytes] = ()) -> TurnResult:
         session_id = self._require_session()
         if self._busy:
             raise ProviderError("a prompt is already in progress")
         self._busy, self._cancelled, self._chunks = True, False, []
+        # https://agentclientprotocol.com/protocol/content, "Image content".
+        blocks = [{"type": "text", "text": text}] + [
+            {"type": "image", "mimeType": "image/png", "data": base64.b64encode(png).decode()}
+            for png in images
+        ]
         try:
             result = await self._require_peer().request(
-                "session/prompt",
-                {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]},
+                "session/prompt", {"sessionId": session_id, "prompt": blocks}
             )
             return TurnResult(
                 stop_reason=result["stopReason"],
@@ -240,11 +260,15 @@ class AcpProvider:
 
     def _session_info(self, session_id: str, resumed: bool, result: dict[str, Any]) -> SessionInfo:
         modes = result.get("modes") or {}
+        model, sees_images = _model_in_use(result.get("configOptions") or [])
         return SessionInfo(
             session_id=session_id,
             resumed=resumed,
             available_modes=tuple(m["id"] for m in modes.get("availableModes", [])),
             current_mode=modes.get("currentModeId"),
+            model=model,
+            # Without the capability no picture may be sent, whatever the model takes.
+            sees_images=sees_images if self._image_prompts else False,
         )
 
     async def _on_update(self, params: dict[str, Any]) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import unicodedata
@@ -17,6 +18,7 @@ from starlette.responses import RedirectResponse, Response
 from santobot.agents import Agent, AgentExists
 from santobot.approvals import Approval
 from santobot.audit import Event
+from santobot.computer.capture import png_size
 from santobot.core import Core
 from santobot.doctor import run_doctor
 from santobot.messaging import MessagingError
@@ -24,7 +26,9 @@ from santobot.notices import KINDS
 from santobot.permissions.categories import CATEGORIES
 from santobot.permissions.modes import MODE_LABELS_PT
 from santobot.routines import Routine
+from santobot.runtime import NO_IMAGES
 from santobot.schedule import ScheduleError
+from santobot.screen import TTL_S, CaptureGone, ScreenError, read_crop, save_crop
 from santobot.timeutil import from_iso, local_tz
 from santobot.web.sse import event_stream
 
@@ -34,6 +38,13 @@ router = APIRouter()
 class NotFound(HTTPException):
     def __init__(self, message: str) -> None:
         super().__init__(404, message)
+
+
+class Refused(HTTPException):
+    """Something the person can put right; the message says what."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(422, message)
 
 
 class Busy(HTTPException):
@@ -297,10 +308,13 @@ _CONVERSATION = (
     "fs.write",
     "provider.crashed",
     "policy.error",
+    "model.applied",
 )
 
 
 def _is_shown(event: Event) -> bool:
+    if event.kind == "model.applied":  # the page's header has it; only a swap is news
+        return bool(event.payload["swapped"])
     if event.kind == "turn.finished":  # the answer already says so, unless it was cut short
         return event.payload.get("stop_reason") != "end_turn"
     if event.kind == "tool.returned":
@@ -325,6 +339,16 @@ def _mode_note(core: Core, agent: Agent) -> str:
     return "O modo escolhido passa a valer na próxima mensagem."
 
 
+def _model_note(core: Core, agent: Agent) -> str:
+    """The model in use as Devin told it, or the chosen one until then."""
+    applied = core.audit.list(agent_id=agent.id, kind="model.applied", limit=10_000)
+    if applied and applied[-1].payload["requested"] == agent.model:
+        used = applied[-1].payload
+        blind = " (não vê imagens)" if used["sees_images"] is False else ""
+        return f"{used['used']}{blind}"
+    return agent.model or ""
+
+
 def _agent_context(core: Core, agent_id: str, *, q: str = "", **extra: Any) -> dict[str, Any]:
     agent = _agent(core, agent_id)
     in_force = core.supervisor.effective_mode(agent_id)
@@ -334,7 +358,9 @@ def _agent_context(core: Core, agent_id: str, *, q: str = "", **extra: Any) -> d
         "conversation_kinds": " ".join(_CONVERSATION),
         "tasks": core.queue.list(agent_id, limit=20),
         "prompt_error": "",
+        "stage": "",  # of the question about the screen: "", "ready" or "mark"
         "in_force": in_force,
+        "model": _model_note(core, agent),
         "mode_note": "" if in_force == agent.permission_mode else _mode_note(core, agent),
         "chosen_categories": core.agents.categories(agent_id),
         "rules": core.agents.rules(agent_id),
@@ -350,8 +376,10 @@ def _agent_context(core: Core, agent_id: str, *, q: str = "", **extra: Any) -> d
 
 
 @router.get("/agents/{agent_id}")
-async def agent_page(request: Request, core: CoreDep, agent_id: str) -> Response:
-    return render(request, "agent.html", _agent_context(core, agent_id))
+async def agent_page(request: Request, core: CoreDep, agent_id: str, view: str = "") -> Response:
+    # "santobot ask-screen" lands here: on the button, which only the person presses.
+    extra = {"stage": "ready"} if view == "screen" else {}
+    return render(request, "agent.html", _agent_context(core, agent_id, **extra))
 
 
 @router.get("/agents/{agent_id}/events")
@@ -395,6 +423,163 @@ async def send_message(
         )
     core.send(agent_id, prompt)
     return _agent_changed(request, core, agent_id, "_composer.html")
+
+
+# --- a question about the screen -----------------------------------------------------------------
+
+Number = Annotated[int, Form()]
+
+
+def _refuse_the_blind(core: Core, agent: Agent) -> None:
+    """Say before sending what is already known: that no picture would be seen."""
+    if core.supervisor.sees_no_images(agent.id):
+        raise Refused(NO_IMAGES)
+
+
+def _saw_no_images(core: Core, agent: Agent) -> bool:
+    """What an earlier session said of this model. It may be out of date: only worth a warning."""
+    applied = core.audit.list(agent_id=agent.id, kind="model.applied", limit=10_000)
+    last = applied[-1].payload if applied else None
+    return bool(last and last["requested"] == agent.model and last["sees_images"] is False)
+
+
+def _cut(core: Core, agent_id: str, capture_id: str, rect: dict[str, int]) -> bytes:
+    try:
+        return core.screen.crop(agent_id, capture_id, **rect)
+    except CaptureGone as exc:
+        raise NotFound(str(exc)) from exc
+    except ScreenError as exc:
+        raise Refused(str(exc)) from exc
+
+
+def _screen_view(request: Request, core: Core, agent_id: str, **extra: Any) -> Response:
+    context = {"agent": _agent(core, agent_id), "stage": "", **extra}
+    return render(request, "_screen.html", context)
+
+
+def _png(png: bytes) -> Response:
+    return Response(png, media_type="image/png")
+
+
+@router.post("/agents/{agent_id}/screen/countdown")
+async def start_countdown(core: CoreDep, agent_id: str) -> Response:
+    """Leave to count down, and nothing else: the page asks for the capture when it gets to zero.
+
+    A click made by an agent is refused here, as any change is. Looking only at the end would
+    not do: by then the quiet period after that click is over.
+    """
+    _refuse_the_blind(core, _agent(core, agent_id))
+    return Response(status_code=204)
+
+
+@router.post("/agents/{agent_id}/screen")
+async def capture_screen(request: Request, core: CoreDep, agent_id: str) -> Response:
+    agent = _agent(core, agent_id)
+    _refuse_the_blind(core, agent)
+    try:
+        capture = await core.screen.capture(agent_id)
+    except ScreenError as exc:
+        raise Refused(str(exc)) from exc
+    if core.agents.find(agent_id) is None:  # deleted while the screen was being grabbed
+        core.screen.drop(capture.id)
+        raise NotFound("Este agente não existe.")
+    core.audit.record("screen.captured", agent_id=agent_id)
+    return _screen_view(
+        request,
+        core,
+        agent_id,
+        stage="mark",
+        capture_id=capture.id,
+        seconds=TTL_S,
+        doubt=_saw_no_images(core, agent),
+    )
+
+
+@router.get("/agents/{agent_id}/screen/{capture_id}")
+async def captured_screen(core: CoreDep, agent_id: str, capture_id: str) -> Response:
+    try:
+        return _png(core.screen.get(agent_id, capture_id).shown)
+    except CaptureGone as exc:
+        raise NotFound(str(exc)) from exc
+
+
+@router.post("/agents/{agent_id}/screen/{capture_id}/crop")
+async def preview_crop(
+    request: Request,
+    core: CoreDep,
+    agent_id: str,
+    capture_id: str,
+    x: Number,
+    y: Number,
+    width: Number,
+    height: Number,
+) -> Response:
+    rect = {"x": x, "y": y, "width": width, "height": height}
+    size = png_size(_cut(core, agent_id, capture_id, rect))
+    context = {"agent": _agent(core, agent_id), "capture_id": capture_id, "rect": rect}
+    return render(request, "_screen_crop.html", context | {"size": size})
+
+
+@router.get("/agents/{agent_id}/screen/{capture_id}/crop")
+async def cropped_screen(
+    core: CoreDep, agent_id: str, capture_id: str, x: int, y: int, width: int, height: int
+) -> Response:
+    rect = {"x": x, "y": y, "width": width, "height": height}
+    return _png(_cut(core, agent_id, capture_id, rect))
+
+
+@router.post("/agents/{agent_id}/screen/{capture_id}/send")
+async def ask_about_screen(
+    request: Request,
+    core: CoreDep,
+    agent_id: str,
+    capture_id: str,
+    x: Number,
+    y: Number,
+    width: Number,
+    height: Number,
+    prompt: Text = "",
+) -> Response:
+    _refuse_the_blind(core, _agent(core, agent_id))
+    png = _cut(core, agent_id, capture_id, {"x": x, "y": y, "width": width, "height": height})
+    if not prompt.strip():
+        raise Refused("Escreva a pergunta antes de enviar.")
+    try:
+        crop_id = save_crop(core.agents.agent_dir(agent_id), png)
+    except ScreenError as exc:
+        raise Refused(str(exc)) from exc
+    core.screen.drop(capture_id)  # nothing awaits since it was cut: it is used once
+    size = png_size(png)
+    core.audit.record(
+        "screen.sent",
+        agent_id=agent_id,
+        payload={
+            "width": size[0],
+            "height": size[1],
+            "bytes": len(png),
+            "sha256": hashlib.sha256(png).hexdigest(),
+        },
+    )
+    core.send(agent_id, prompt, image=crop_id)
+    return _screen_view(request, core, agent_id)
+
+
+@router.post("/agents/{agent_id}/screen/{capture_id}/cancel")
+async def cancel_capture(
+    request: Request, core: CoreDep, agent_id: str, capture_id: str
+) -> Response:
+    _agent(core, agent_id)
+    core.screen.drop(capture_id)
+    return _screen_view(request, core, agent_id)
+
+
+@router.get("/agents/{agent_id}/crops/{crop_id}")
+async def sent_crop(core: CoreDep, agent_id: str, crop_id: str) -> Response:
+    _agent(core, agent_id)
+    try:
+        return _png(read_crop(core.agents.agent_dir(agent_id), crop_id))
+    except ScreenError as exc:
+        raise NotFound(str(exc)) from exc
 
 
 @router.post("/agents/{agent_id}/pause")

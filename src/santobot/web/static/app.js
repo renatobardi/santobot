@@ -100,10 +100,22 @@ document.addEventListener("focusout", () => {
 
 let title = document.title;
 let counted = null; // what was last shown, so that only a change is announced
+let screenNote = ""; // before the title: the countdown to a capture, or that it is ready
+
+function showTitle(count) {
+  document.title = screenNote + (count ? `(${count}) ${title}` : title);
+}
+
+const pendingCount = () => Number(document.getElementById("pendentes")?.dataset.count ?? 0);
+
+function noteInTitle(note) {
+  screenNote = note;
+  showTitle(pendingCount());
+}
 
 function showPendingInTitle() {
-  const count = Number(document.getElementById("pendentes")?.dataset.count ?? 0);
-  document.title = count ? `(${count}) ${title}` : title;
+  const count = pendingCount();
+  showTitle(count);
   const announced = document.getElementById("anuncio");
   if (announced && counted !== null && count !== counted) {
     announced.textContent = count ? `Aprovações pendentes: ${count}` : "Nenhuma aprovação pendente";
@@ -266,7 +278,7 @@ function followConversation(log) {
         const same = page.getElementById(details.id);
         if (same) same.open = true;
       }
-      if (!fresh || fresh.isEqualNode(current)) return;
+      if (!fresh || fresh.isEqualNode(asSent(current))) return;
       keepingTheEndInView(() => current.replaceWith(document.adoptNode(fresh)));
     });
     const onEvent = (event) => {
@@ -297,6 +309,216 @@ function followConversation(log) {
   if (!document.hidden) open();
 }
 
+// --- the screen --------------------------------------------------------------------------------
+
+// Pictures are read like everything else, with the token, which no <img> can send; and the
+// policy of our pages would not let one show what was read. So they are painted on canvases.
+const pictures = new WeakMap(); // canvas -> what was painted on it
+
+async function paint(canvas) {
+  const response = await request(canvas.dataset.picture);
+  if (!response.ok) {
+    const gone = document.createElement("p");
+    gone.className = "hint";
+    gone.dataset.added = "";
+    gone.textContent = "Esta imagem não está mais disponível.";
+    canvas.hidden = true;
+    canvas.after(gone);
+    return;
+  }
+  const picture = await createImageBitmap(await response.blob());
+  canvas.width = picture.width;
+  canvas.height = picture.height;
+  pictures.set(canvas, picture);
+  canvas.getContext("2d").drawImage(picture, 0, 0);
+  if (canvas.id === "captura" && document.hidden) noteInTitle("(captura pronta) ");
+}
+
+// The server forgets the whole picture after a while, and so does the page, by the clock.
+const deadlines = new WeakMap(); // marking view -> when it is over
+
+function dropExpired() {
+  const view = document.getElementById("marcar");
+  if (!view) return;
+  if (!deadlines.has(view)) deadlines.set(view, Date.now() + Number(view.dataset.seconds) * 1000);
+  if (Date.now() < deadlines.get(view)) return;
+  for (const canvas of view.parentElement.querySelectorAll("canvas")) {
+    pictures.get(canvas)?.close();
+    canvas.width = canvas.height = 0;
+  }
+  const gone = document.createElement("p");
+  gone.className = "notice warn";
+  gone.setAttribute("role", "status");
+  gone.textContent = "A captura expirou. Capture a tela de novo.";
+  view.replaceWith(gone);
+  document.getElementById("recorte")?.remove();
+  document.getElementById("desistir")?.remove();
+}
+
+setInterval(dropExpired, 1000);
+document.addEventListener("visibilitychange", dropExpired);
+
+new MutationObserver(() => {
+  dropExpired(); // starts the clock of a view as soon as it is there
+  for (const canvas of document.querySelectorAll("canvas[data-picture]")) {
+    if (pictures.has(canvas)) continue;
+    pictures.set(canvas, null);
+    paint(canvas).catch(console.warn);
+  }
+}).observe(document.documentElement, { childList: true, subtree: true });
+
+// As the server sent it: without what painting a picture changed in the element.
+function asSent(element) {
+  const copy = element.cloneNode(true);
+  copy.querySelectorAll("[data-added]").forEach((added) => added.remove());
+  for (const canvas of copy.querySelectorAll("canvas[data-picture]")) {
+    for (const name of ["width", "height", "hidden"]) canvas.removeAttribute(name);
+  }
+  return copy;
+}
+
+const SIDES = ["x", "y", "width", "height"];
+
+// The numbers are the selection: dragging fills them in, and the picture shows what they say.
+function showSelection(canvas) {
+  const picture = pictures.get(canvas);
+  if (!picture) return;
+  const [x, y, width, height] = SIDES.map((name) => Number(canvas.form.elements[name].value));
+  const pen = canvas.getContext("2d");
+  pen.drawImage(picture, 0, 0);
+  if (width > 0 && height > 0) {
+    pen.fillStyle = "rgb(0 0 0 / 55%)";
+    const outside = new Path2D();
+    outside.rect(0, 0, canvas.width, canvas.height);
+    outside.rect(x, y, width, height);
+    pen.fill(outside, "evenodd");
+    pen.lineWidth = 2 * (canvas.width / canvas.clientWidth || 1);
+    pen.strokeStyle = "white";
+    pen.strokeRect(x, y, width, height);
+    pen.setLineDash([pen.lineWidth * 3]);
+    pen.strokeStyle = "black";
+    pen.strokeRect(x, y, width, height);
+    pen.setLineDash([]);
+  }
+}
+
+// A preview is of the selection it was made from: it goes when that one changes.
+const forgetPreview = () => document.getElementById("recorte")?.replaceChildren();
+
+let dragging = null; // where the drag began
+
+function pointOn(canvas, event) {
+  const box = canvas.getBoundingClientRect();
+  const within = (value, most) => Math.round(Math.min(Math.max(value, 0), 1) * most);
+  return [
+    within((event.clientX - box.left) / box.width, canvas.width),
+    within((event.clientY - box.top) / box.height, canvas.height),
+  ];
+}
+
+function selectTo(canvas, event) {
+  const end = pointOn(canvas, event);
+  const values = [0, 1].map((i) => Math.min(dragging[i], end[i]));
+  values.push(...[0, 1].map((i) => Math.abs(dragging[i] - end[i])));
+  SIDES.forEach((name, i) => { canvas.form.elements[name].value = values[i]; });
+  forgetPreview();
+  showSelection(canvas);
+}
+
+document.addEventListener("pointerdown", (event) => {
+  const canvas = event.target;
+  if (canvas.id !== "captura" || event.button !== 0 || !pictures.get(canvas)) return;
+  event.preventDefault();
+  canvas.form = canvas.closest("form");
+  canvas.setPointerCapture(event.pointerId);
+  dragging = pointOn(canvas, event);
+});
+
+document.addEventListener("pointermove", (event) => {
+  if (dragging && event.target.id === "captura") selectTo(event.target, event);
+});
+
+document.addEventListener("pointerup", (event) => {
+  if (!dragging || event.target.id !== "captura") return;
+  selectTo(event.target, event);
+  dragging = null;
+  const { form } = event.target;
+  if (form.checkValidity()) form.requestSubmit();
+});
+
+document.addEventListener("pointercancel", () => { dragging = null; });
+
+document.addEventListener("input", (event) => {
+  const canvas = event.target.closest("#marcar")?.querySelector("canvas");
+  if (!canvas) return;
+  canvas.form = canvas.closest("form");
+  forgetPreview();
+  showSelection(canvas);
+});
+
+// The countdown is the page's own: closing it leaves nothing that could capture. It goes by the
+// clock, not by the ticks, which a hidden tab gets late and far apart.
+let countdown = null; // the interval of the one in progress
+
+function stopCountdown() {
+  if (countdown === null) return;
+  clearInterval(countdown);
+  countdown = null;
+  const line = document.getElementById("contagem");
+  if (line) {
+    line.hidden = true;
+    line.querySelector("[role=status]").textContent = "";
+  }
+  noteInTitle("");
+}
+
+function countDown(seconds) {
+  stopCountdown();
+  const deadline = Date.now() + seconds * 1000;
+  const tick = () => {
+    const left = Math.ceil((deadline - Date.now()) / 1000);
+    const line = document.getElementById("contagem");
+    if (!line || left <= 0) {
+      stopCountdown();
+      document.getElementById("capturar")?.requestSubmit();
+      return;
+    }
+    const said = `Captura em ${left} s. Traga para a frente o que quer mostrar.`;
+    const status = line.querySelector("[role=status]");
+    if (status.textContent === said) return; // so that it is announced once
+    status.textContent = said;
+    line.hidden = false;
+    noteInTitle(`(${left} s) `);
+  };
+  countdown = setInterval(tick, 250);
+  tick();
+}
+
+// The server gave leave to count: it refuses a click made by an agent.
+document.addEventListener("htmx:afterRequest", (event) => {
+  const seconds = event.target.dataset?.countdown;
+  if (seconds && event.detail.xhr.status === 204) countDown(Number(seconds));
+});
+
+document.addEventListener("click", (event) => {
+  if (event.target.closest("#contagem button")) stopCountdown();
+});
+
+// Capturing at once calls the countdown off: one capture for each click.
+document.addEventListener("submit", (event) => {
+  if (event.target.id === "capturar") stopCountdown();
+}, true);
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && countdown === null) noteInTitle("");
+});
+
+// Leaving drops the whole picture at once; it would expire by itself anyway.
+window.addEventListener("pagehide", () => {
+  const open = document.querySelector("[data-discard]");
+  if (open) request(open.dataset.discard, { method: "POST", keepalive: true });
+});
+
 // --- forms -------------------------------------------------------------------------------------
 
 document.addEventListener("keydown", (event) => {
@@ -312,6 +534,19 @@ document.addEventListener("change", (event) => {
   for (const box of event.target.form.querySelectorAll(`input[name="${name}"]`)) {
     box.checked = event.target.checked;
   }
+});
+
+// A routine fired by an event only runs in the agent's queue: the other runner is put out of
+// reach and the choice moves. What the other runner asks for goes with it, by CSS.
+const EVENT_TRIGGERS = ["webhook", "after", "channel"];
+
+document.addEventListener("change", (event) => {
+  const trigger = event.target;
+  if (trigger.name !== "schedule_kind") return;
+  const runner = trigger.form.elements.runner;
+  const byEvent = EVENT_TRIGGERS.includes(trigger.value);
+  runner.querySelector("option[value=print]").disabled = byEvent;
+  if (byEvent) runner.value = "queue";
 });
 
 // Every send shows on the button that made it, and is not made twice while it is on its way.
@@ -376,6 +611,8 @@ async function start() {
   const conversation = document.getElementById("historico");
   if (conversation) followConversation(conversation);
   followServer();
+  // Shown, never focused: a Space or Enter still being typed must not capture the screen.
+  document.querySelector("[data-highlight]")?.scrollIntoView({ block: "center" });
   showPendingInTitle();
   showPermission();
 }

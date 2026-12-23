@@ -48,6 +48,7 @@ class FakeDevin:
         self.crash_on_load = False
         self.on_open: Callable[[], Awaitable[None]] | None = None
         self.sessions: list[str] = []
+        self.model_in_use: tuple[str | None, bool | None] = (None, None)
         self.spawned: list[FakeProvider] = []
 
     def factory(self, handlers: ClientHandlers, **options: Any) -> FakeProvider:
@@ -84,6 +85,7 @@ class FakeProvider:
         self.mode: str | None = None
         self.modes_set: list[str] = []
         self.prompts: list[str] = []
+        self.images: list[bytes] = []
         self.cancels = 0
         self.closed = False
         self._started = False
@@ -127,7 +129,7 @@ class FakeProvider:
             self.devin.sessions.append(session_id)
         modes = self.devin.sandbox_modes if self.sandbox else self.devin.modes
         self.mode = modes[0]
-        return SessionInfo(session_id, resumed, modes, self.mode)
+        return SessionInfo(session_id, resumed, modes, self.mode, *self.devin.model_in_use)
 
     async def set_mode(self, mode_id: str) -> None:
         modes = self.devin.sandbox_modes if self.sandbox else self.devin.modes
@@ -137,10 +139,11 @@ class FakeProvider:
         self.mode = mode_id
         await self.handlers.on_event(ProviderEvent("mode", {"mode_id": mode_id}))
 
-    async def prompt(self, text: str) -> TurnResult:
+    async def prompt(self, text: str, images: Sequence[bytes] = ()) -> TurnResult:
         if self.closed:
             raise ProviderCrashed("connection closed")
         self.prompts.append(text)
+        self.images += images
         self._chunks = []
         self._over = asyncio.get_running_loop().create_future()
         script = asyncio.ensure_future(self.devin.script(self, text))

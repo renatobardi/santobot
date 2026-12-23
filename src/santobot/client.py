@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import unicodedata
+import webbrowser
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -227,6 +228,21 @@ def run_routine(api: _Api, args: argparse.Namespace) -> int:
     answer = api("POST", f"/routines/{args.routine}/run", {})
     task = f": pedido {answer['task_id']}" if answer["task_id"] else ""
     return _show(args, answer, [f"Rotina {args.routine} disparada{task}."])
+
+
+def ask_screen(api: _Api, args: argparse.Namespace) -> int:
+    """Only opens the panel: a script captures nothing, the person presses the button there."""
+    known = api("GET", "/agents")["agents"]
+    found = [a for key in ("id", "name") for a in known if a[key] == args.agent]
+    if not found:
+        raise _Failed("Este agente não existe.")
+    # No token in it: it only works in the browser that already holds the session.
+    url = f"http://127.0.0.1:{api.credential.port}/agents/{found[0]['id']}?view=screen"
+    opened = webbrowser.open(url)
+    _show(args, {"url": url}, [url])
+    if not opened:
+        _say("Não foi possível abrir o navegador: abra o endereço no que já mostra o painel.")
+    return 0 if opened else 1
 
 
 def approvals(api: _Api, args: argparse.Namespace) -> int:

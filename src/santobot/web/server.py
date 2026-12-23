@@ -1,10 +1,11 @@
-"""Runs the app on a random local port, from the first request to an orderly stop."""
+"""Runs the app on a local port, from the first request to an orderly stop."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import socket
+import sys
 import webbrowser
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -18,6 +19,31 @@ from santobot.core import build_core
 from santobot.runtime import ProviderFactory
 from santobot.web.app import create_app
 from santobot.web.auth import Keys
+
+
+class PortUnavailable(Exception):
+    """The port to serve on could not be had."""
+
+
+def _listen(port: int) -> socket.socket:
+    """Listen on 127.0.0.1:``port`` (0: any free one) or raise: never on another port instead."""
+    sock = socket.socket()
+    try:
+        if sys.platform == "win32":
+            # There, SO_REUSEADDR lets a second program share the port; this forbids it.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            # Skips the wait after an earlier serve: a listener on 127.0.0.1 still keeps the port.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", port))
+        sock.listen()  # now, not after the Core starts: two starts cannot both get this far
+    except OSError as exc:
+        sock.close()
+        raise PortUnavailable(
+            f"Não foi possível usar a porta {port}: outro SantoBot aberto ou outro programa pode "
+            f"estar com ela ({exc.strerror}). Feche-o ou escolha outra com `--port <n>`."
+        ) from exc
+    return sock
 
 
 class WebServer(uvicorn.Server):
@@ -67,15 +93,16 @@ async def serve(
     home: Path,
     *,
     command: Sequence[str] = ("devin",),
+    port: int = 0,  # a random one: see "--port" in the README before fixing it
     open_browser: bool = False,
     scripts: bool = False,
     provider_factory: ProviderFactory | None = None,
     ready: Callable[[Running], None] | None = None,
 ) -> None:
     """Serve until cancelled. ``ready`` is called once the server is listening."""
-    with socket.socket() as sock:
-        # The port has to be known before the Core is built: agents call back to it.
-        sock.bind(("127.0.0.1", 0))
+    # The port has to be had before the Core is built: agents call back to it, and a start that
+    # cannot serve must not touch the data of the one that does.
+    with _listen(port) as sock:
         port = sock.getsockname()[1]
         core = build_core(
             home,

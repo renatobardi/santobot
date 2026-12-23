@@ -68,6 +68,8 @@ class SessionInfo:
     resumed: bool
     available_modes: tuple[str, ...]
     current_mode: str | None
+    model: str | None = None  # the one in use, when the agent says so
+    sees_images: bool | None = None
 
 
 class FsDenied(Exception):
@@ -121,7 +123,10 @@ class AgentProvider(Protocol):
         resume_session_id: str | None = None,
     ) -> SessionInfo: ...
     async def set_mode(self, mode_id: str) -> None: ...
-    async def prompt(self, text: str) -> TurnResult: ...
+    async def prompt(self, text: str, images: Sequence[bytes] = ()) -> TurnResult:
+        """``images`` are PNGs; only for a session that does not say it sees none."""
+        ...
+
     async def cancel(self) -> None: ...
     async def close(self) -> None: ...
     @property
