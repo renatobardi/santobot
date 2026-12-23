@@ -288,7 +288,14 @@ class FakeRoute:
 
 class FakeSession(BrowserSession):
     def __init__(self, profile_dir: Path) -> None:
-        super().__init__(profile_dir, channel="chrome", headless=True, is_allowed=_allowed)
+        self.popups_blocked: list[str] = []
+        super().__init__(
+            profile_dir,
+            channel="chrome",
+            headless=True,
+            is_allowed=_allowed,
+            on_popup_blocked=self.popups_blocked.append,
+        )
         self.sealed: set[object] = set()  # pages with a filled password
         self.stuck: set[object] = set()  # pages that answer nothing
         self.contexts: list[FakeContext] = []
@@ -779,6 +786,15 @@ async def test_a_block_is_over_only_once_the_blank_page_is_in_place(
 # --- tabs ----------------------------------------------------------------------------------
 
 
+async def _popup(session: FakeSession, url: str, method: str = "GET") -> str:
+    """What a page asking for a popup looks like: a navigation that has no frame yet."""
+    handler = session.context.route_handler
+    assert handler is not None
+    route = FakeRoute(url, None, method=method)
+    await handler(route)
+    return route.result
+
+
 async def _listing(session: FakeSession) -> list[str]:
     return (await session.tabs()).text.splitlines()
 
@@ -852,6 +868,60 @@ async def test_a_selected_tab_that_closed_is_not_replaced_behind_the_agents_back
     assert len(session.contexts) == 1
 
 
+async def test_a_popup_to_an_approved_host_becomes_a_tab(session: FakeSession) -> None:
+    await session.goto(OK)
+    assert await _popup(session, OK + "pop?q=1") == "abort"  # the popup itself loads nothing
+    result = await session.snapshot()
+    assert result.notes == (f"a page opened a new tab t2: {OK}pop",)
+    assert await _listing(session) == [
+        f't1 (selected): "Title" {OK}',
+        f't2: "Title" {OK}pop?q=1',
+    ]
+    assert session.context.pages[1].visited == [OK + "pop?q=1"]
+    assert (await session.snapshot()).notes == ()  # said once
+
+
+async def test_a_popup_to_another_host_is_blocked_audited_and_asks_nothing(
+    session: FakeSession,
+) -> None:
+    await session.goto(OK)
+    assert await _popup(session, BAD + "?q=1") == "abort"
+    result = await session.snapshot()  # no NavigationBlocked: nothing is asked
+    assert len(result.notes) == 1 and f"was blocked: {BAD};" in result.notes[0]
+    assert session.popups_blocked == [BAD + "?q=1"]
+    assert len(session.context.pages) == 1
+
+
+async def test_a_popup_led_off_scope_by_a_redirect_is_closed(session: FakeSession) -> None:
+    await session.goto(OK)
+    session.context.redirects[OK + "go"] = BAD
+    await _popup(session, OK + "go")
+    result = await session.snapshot()
+    assert f"was blocked: {BAD};" in result.notes[0]
+    assert session.popups_blocked == [BAD]
+    assert session.context.pages[1].closed
+    assert len(await _listing(session)) == 1
+
+
+async def test_a_popup_that_sends_a_form_is_closed(session: FakeSession) -> None:
+    await session.goto(OK)
+    await _popup(session, OK + "form", method="POST")
+    assert "sends a form" in (await session.snapshot()).notes[0]
+    assert len(session.context.pages) == 1
+
+
+async def test_popups_cannot_flood(session: FakeSession) -> None:
+    await session.goto(OK)
+    for number in range(30):
+        await _popup(session, f"{OK}{number}")
+    for number in range(30):
+        await _popup(session, f"{BAD}{number}")
+    notes = (await session.snapshot()).notes
+    assert len(await _listing(session)) == 8
+    assert notes.count("popups beyond the limit of 8 tabs were closed") == 1
+    assert len(session.popups_blocked) <= 8 and len(notes) <= 17
+
+
 async def test_a_sealed_tab_shows_no_title_and_only_its_path(session: FakeSession) -> None:
     await session.goto(OK + "login?next=hunter2#f")
     session.sealed.add(session.page)
@@ -862,6 +932,7 @@ async def test_a_sealed_tab_shows_no_title_and_only_its_path(session: FakeSessio
     ]
     assert (await session.snapshot()).text == "hello world"  # the other tab is usable
     session.sealed.add(session.context.pages[1])
+    await _popup(session, OK + "pop")
     await session.tab_select("t1")
     with pytest.raises(BrowserError, match="a password is filled in"):
         await session.click("button")

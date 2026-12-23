@@ -72,6 +72,7 @@ def site() -> Iterator[Site]:
                 time.sleep(120)  # a sub-resource that is never answered
                 return
             redirects = {
+                "/popup-away": state.other("/popup?by=redirect"),
                 "/redirect": state.other("/landing"),
                 "/chain": state.ok("/redirect"),
                 "/moved": state.ok("/"),
@@ -383,6 +384,22 @@ def site() -> Iterator[Site]:
                 "<button onclick=\"this.textContent='pressed'\">Press</button>"
             )
             pages["/private"] = pages["/private?box"] = "<button>TOPSECRET</button>"
+            opens = (
+                ("approved", f"window.open('{state.ok('/popup?q=1')}')"),
+                ("away", f"window.open('{state.other('/popup?q=1')}')"),
+                ("noopener", f"window.open('{state.other('/popup')}','_blank','noopener')"),
+                ("empty", "window.open()"),
+                ("blank", "window.open('about:blank').document.write('written')"),
+                ("redirect", f"window.open('{state.ok('/popup-away')}')"),
+                ("flood", f"for(let i=0;i<20;i++)window.open('{state.ok('/popup?n=')}'+i)"),
+            )
+            pages["/popups"] = "<title>Popups</title>" + "".join(
+                f'<button id={name} onclick="{script}">{name}</button>' for name, script in opens
+            )
+            pages["/popups"] += (
+                f"<form method=post target=_blank action='{state.ok('/popup?post')}'>"
+                "<button id=post>post</button></form>"
+            )
             pages["/closer"] = (
                 "<title>Closer</title>"
                 "<button id=b onclick='setTimeout(()=>window.close(),1500)'>bye</button>"
@@ -453,12 +470,9 @@ async def test_direct_and_clicked_off_scope_navigation_is_aborted(
     assert site.off_scope_hits() == []
 
 
-@pytest.mark.parametrize("selector", ["#pop", "#blank"])
-async def test_popups_load_nothing_and_are_closed(
-    site: Site, session: BrowserSession, selector: str
-) -> None:
+async def test_a_popup_off_scope_loads_nothing(site: Site, session: BrowserSession) -> None:
     await session.goto(site.ok("/"))
-    page = await session.click(selector)
+    page = await session.click("#pop")
     assert page.url == site.ok("/")
     assert not [hit for hit in site.hits if "/popup" in hit]
     assert session._browser is not None
@@ -2288,6 +2302,63 @@ async def test_a_reference_of_one_tab_is_refused_in_another(
     with pytest.raises(BrowserError, match="stale or unknown reference"):
         await session.click_ref(second)
     assert "sent" in (await session.click_ref(first)).text  # still its own
+
+
+@pytest.mark.parametrize("selector", ["#approved", "#blank"])
+async def test_a_popup_to_an_approved_address_becomes_a_tab(
+    site: Site, session: BrowserSession, selector: str
+) -> None:
+    path = "/popups" if selector == "#approved" else "/"
+    await session.goto(site.ok(path))
+    page = await session.click(selector)
+    assert page.url == site.ok(path)
+    assert page.notes == (f"a page opened a new tab t2: {site.ok('/popup')}",)
+    listed = await _listing(session)
+    assert len(listed) == 2 and listed[1].startswith('t2: "Other" ' + site.ok("/popup"))
+    assert len(_pages(session)) == 2
+    assert len([hit for hit in site.hits if "/popup?" in hit or hit.endswith("/popup")]) == 1
+    await session.tab_select("t2")
+    assert (await session.snapshot()).text == "other page"
+
+
+@pytest.mark.parametrize("selector", ["#away", "#noopener", "#redirect"])
+async def test_a_popup_to_another_address_asks_nothing_of_it(
+    site: Site, session: BrowserSession, selector: str
+) -> None:
+    blocked: list[str] = []
+    session.on_popup_blocked = blocked.append
+    await session.goto(site.ok("/popups"))
+    page = await session.click(selector)
+    assert page.url == site.ok("/popups")
+    assert len(page.notes) == 1 and "was blocked: " + site.other("/popup") in page.notes[0]
+    assert len(blocked) == 1 and blocked[0].startswith(site.other("/popup"))
+    assert site.off_scope_hits() == []
+    await _until_closed(session, 1)
+    assert len(await _listing(session)) == 1
+
+
+@pytest.mark.parametrize("selector", ["#empty", "#blank", "#post"])
+async def test_a_popup_with_no_address_or_with_a_form_is_closed(
+    site: Site, session: BrowserSession, selector: str
+) -> None:
+    await session.goto(site.ok("/popups"))
+    page = await session.click(selector)
+    assert not [note for note in page.notes if "new tab" in note]
+    await _until_closed(session, 1)
+    assert len(await _listing(session)) == 1
+    assert not [hit for hit in site.hits if "/popup?" in hit]
+
+
+async def test_popups_stop_at_the_limit(site: Site, session: BrowserSession) -> None:
+    await session.goto(site.ok("/popups"))
+    page = await session.click("#flood")
+    assert page.notes.count("popups beyond the limit of 8 tabs were closed") == 1
+    assert session.full
+    assert len(await _listing(session)) == 8
+    with pytest.raises(BrowserError, match="already 8 tabs"):
+        await session.tab_open(site.ok("/"))
+    await _until_closed(session, 8)
+    assert len([hit for hit in site.hits if "/popup?" in hit or hit.endswith("/popup")]) == 7
 
 
 async def test_a_sealed_tab_beside_a_usable_one(site: Site, session: BrowserSession) -> None:

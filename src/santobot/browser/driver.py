@@ -7,7 +7,8 @@ too: a frame outside the approved hosts is loaded, but nothing is read from it o
 
 Playwright's ``route`` does not see server redirects, so every document request of a tab is
 also paused through CDP ``Fetch``, which does see each hop before it is sent. ``route`` stays
-to stop popups from loading anything.
+to stop popups from loading anything: Chrome asks for a popup's page before anything can guard it,
+so one to an approved address is opened again in a tab that is guarded from the start.
 
 ``is_forbidden`` URLs (the SantoBot panel itself) are refused for any request, iframes included.
 """
@@ -42,8 +43,10 @@ _DEADLINE_S = 30.0
 _STOP_S = 5.0  # for a cancelled action to unwind, and for the browser to close
 _CLOSED = "the browser was closed"
 _MAX_TABS = 8
+_MAX_NOTES = 3 * _MAX_TABS  # a page cannot make the news of its popups grow without end
 _MAX_TITLE = 200
 _TAB_S = 3.0  # for a tab to say what it shows, or to come to the front
+_POPUP_S = 5.0  # for popups to load before the action that opened them answers
 _NO_TAB = "no tab is open: use santo_browser_open first"
 _UNKNOWN_TAB = "no tab with that id: see santo_browser_tabs"
 _FULL = f"there are already {_MAX_TABS} tabs: close one with santo_browser_tab_close first"
@@ -269,12 +272,14 @@ class BrowserSession:
         headless: bool = False,
         is_allowed: Callable[[str], bool],
         is_forbidden: Callable[[str], bool] = lambda url: False,
+        on_popup_blocked: Callable[[str], None] = lambda url: None,
     ) -> None:
         self.profile_dir = profile_dir
         self.channel = channel
         self.headless = headless
         self.is_allowed = is_allowed
         self.is_forbidden = is_forbidden
+        self.on_popup_blocked = on_popup_blocked
         self._lock = asyncio.Lock()
         self._running: asyncio.Future[PageSnapshot] | None = None  # the action holding the lock
         self._closes = 0  # how many times ``close`` was called: queued actions give up
@@ -282,6 +287,8 @@ class BrowserSession:
         self._tabs: dict[str, Tab] = {}
         self._selected: Tab | None = None
         self._creating = asyncio.Lock()  # a page of our own is no popup while it is being guarded
+        self._popups: set[asyncio.Task[None]] = set()  # popups being opened again
+        self._reserved = 0  # of those, the ones that are not tabs yet
         # What happened to the tabs since the last answer: as told, and without the address.
         self._notes: list[tuple[str, str]] = []
         self._tab_numbers = itertools.count(1)  # never reused, relaunches included
@@ -315,7 +322,7 @@ class BrowserSession:
 
     @property
     def full(self) -> bool:
-        return len(self._live()) >= _MAX_TABS
+        return len(self._live()) + self._reserved >= _MAX_TABS
 
     async def tabs(self) -> PageSnapshot:
         """The tabs, one line each; ``text`` of the answer."""
@@ -607,6 +614,7 @@ class BrowserSession:
 
         async def action() -> PageSnapshot:
             answer = await operation()
+            await self._popups_loaded()  # what the action opened is told with it
             sealed = answer.text == WAITS
             news = tuple(bare if sealed else told for told, bare in self._notes)
             self._notes.clear()
@@ -922,6 +930,7 @@ class BrowserSession:
             await asyncio.wait_for(self._page.bring_to_front(), self.tab_s)
 
     async def _listing(self) -> PageSnapshot:
+        await self._popups_loaded()
         tabs = self._live()
         if not tabs:
             raise BrowserError(_NO_TAB)
@@ -963,10 +972,71 @@ class BrowserSession:
         return f"({why}) {_without_query(str(page.url))}"
 
     def _tell(self, told: str, bare: str = "") -> None:
-        self._notes.append((told, bare or told))
+        note = (told, bare or told)
+        if note not in self._notes and len(self._notes) < _MAX_NOTES:
+            self._notes.append(note)
+
+    def _popup(self, url: str, method: str) -> None:
+        """A page asked for a popup of ``url``, which loads nothing by itself."""
+        scoped = self._frame_allowed(url)
+        if not scoped:
+            try:
+                url_host(url)
+            except ValueError:
+                return  # no address of the web: just closed
+            self._popup_blocked(url)
+        elif method != "GET":
+            self._tell("a popup that sends a form was closed")
+        elif self.full:
+            self._tell(f"popups beyond the limit of {_MAX_TABS} tabs were closed")
+        else:
+            self._reserved += 1
+            task = asyncio.ensure_future(self._reopen(url))
+            self._popups.add(task)
+            task.add_done_callback(self._popups.discard)
+
+    def _popup_blocked(self, url: str) -> None:
+        # Up to the path: the query of what a page opens may be what was typed into it.
+        bare = "a popup to a site that was not approved was blocked"
+        then = "open it with santo_browser_tab_open if you need it"
+        told = f"{bare}: {_without_query(url)}; {then}"
+        said = [note for note, _ in self._notes]
+        if told in said:
+            return
+        if sum(note.startswith(bare) for note in said) >= _MAX_TABS:
+            self._tell("more popups were blocked")
+            return
+        self._tell(told, bare)
+        self.on_popup_blocked(url)
+
+    async def _reopen(self, url: str) -> None:
+        """Load a popup's address in a tab of our own, which is not selected."""
+        assert self._browser is not None
+        errors = self._browser.error
+        try:
+            try:
+                tab = await self._new_tab()
+            finally:
+                self._reserved -= 1
+        except (errors, TimeoutError):
+            return  # the browser is going away
+        bare = f"a page opened a new tab {tab.id}"
+        note = (f"{bare}: {_without_query(url)}", bare)
+        self._tell(*note)
+        with contextlib.suppress(errors):  # as any page that failed to load, it stays
+            await tab.page.goto(url, wait_until="commit")
+        if tab.blocked is not None:  # a redirect tried to leave the approved sites
+            if note in self._notes:
+                self._notes.remove(note)
+            self._popup_blocked(tab.blocked)
+            await self._discard(tab)
+
+    async def _popups_loaded(self) -> None:
+        if self._popups:
+            await asyncio.wait(set(self._popups), timeout=_POPUP_S)
 
     async def _guard_context(self, context: Any) -> None:
-        """Install what holds for every page: popups are inert."""
+        """Install what holds for every page: popups are inert, whatever they are asked to show."""
         assert self._browser is not None
         errors = self._browser.error
 
@@ -978,10 +1048,13 @@ class BrowserSession:
                     frame = request.frame
                 except errors:  # a popup that has no page yet
                     decision = "abort"
+                    self._popup(request.url, request.method)
                 else:
                     tab = self._tab_of(frame.page)
                     if tab is None:  # a popup: nothing is loaded into it
                         decision = "abort"
+                        if frame.parent_frame is None:
+                            self._popup(request.url, request.method)
                     else:
                         main = frame is tab.page.main_frame
                         if route_decision(request.url, True, main, self.is_allowed) == "abort":
@@ -1039,10 +1112,16 @@ class BrowserSession:
         return tab
 
     async def _shutdown(self) -> None:
+        popups = set(self._popups)
+        for task in popups:
+            task.cancel()
+        if popups:
+            await asyncio.wait(popups, timeout=_STOP_S)
         browser, self._browser = self._browser, None
         self._selected = None
         self._tabs.clear()
         self._notes.clear()
+        self._reserved = 0
         if browser is None:
             return
         for close in (browser.context.close, browser.stop):
