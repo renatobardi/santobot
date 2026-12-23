@@ -677,7 +677,9 @@ def test_a_read_only_run_reads_nothing_outside_the_workspace(tmp_path: Path) -> 
     (home / "santobot.db").write_text("x")
     (home / "agents" / "bia").mkdir()
     (home / "agents" / "ana" / "routine-1.json").write_text("x")
-    (home / "odd [name]*").mkdir()
+    # "*" is a pattern character too, but Windows does not allow it in a name.
+    odd = "odd [name]" if sys.platform == "win32" else "odd [name]*"
+    (home / odd).mkdir()
     (tmp_path / ".ssh").mkdir()
 
     config = print_config(True, org=OrgPolicy(), agent_rules=(), workspace=workspace)
@@ -696,7 +698,8 @@ def test_a_read_only_run_reads_nothing_outside_the_workspace(tmp_path: Path) -> 
     ):
         assert denied(outside), outside
     # A name that would be a pattern is denied by one that matches it and never less.
-    assert denied(real.parents[2] / "odd ?name??")
+    shown = "".join("?" if c in "[]*" else c for c in odd)
+    assert denied(real.parents[2] / shown)
     # Nothing denies the workspace itself or any folder on the way to it.
     for inside in (real, *real.parents):
         assert not any(
