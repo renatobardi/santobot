@@ -178,8 +178,11 @@ class PyObjCNative:
         apps = running.runningApplicationsWithBundleIdentifier_(bundle_id)
         if not apps:
             return ()
-        urls = (apps[0].bundleURL(), apps[0].executableURL())
-        return tuple(str(u.lastPathComponent()).removesuffix(".app") for u in urls if u is not None)
+        bundle = apps[0].bundleURL()
+        urls = (bundle, apps[0].executableURL())
+        files = (str(u.lastPathComponent()).removesuffix(".app") for u in urls if u is not None)
+        inside = () if bundle is None else self.bundle_names(bundle)
+        return tuple(dict.fromkeys((*files, *inside)))
 
     def executable_of(self, url: Any) -> str | None:
         bundle = self._appkit.NSBundle.bundleWithURL_(url)
@@ -191,6 +194,21 @@ class PyObjCNative:
 
     def writable(self, path: str) -> bool:
         return os.access(path, os.W_OK)
+
+    def bundle_names(self, url: Any) -> tuple[str, ...]:
+        """The names a bundle gives itself, whether or not it is running."""
+        bundle = self._appkit.NSBundle.bundleWithURL_(url)
+        if bundle is None:
+            return ()
+        keys = ("CFBundleDisplayName", "CFBundleName", "CFBundleExecutable")
+        found = (
+            str(info[key])
+            for info in (bundle.infoDictionary(), bundle.localizedInfoDictionary())
+            if info
+            for key in keys
+            if info.get(key)
+        )
+        return tuple(dict.fromkeys(found))
 
     def real_path(self, path: str) -> str:
         return os.path.realpath(path)
@@ -434,8 +452,10 @@ class MacBackend:
         reasons = [self._location(path, files[0])]
         if any(self._native.writable(file) for file in files):
             reasons.append("Sua conta pode alterar este app sem senha: confira o caminho.")
+        app = self._app(name, bundle_id)
+        aliases = tuple(dict.fromkeys((*app.aliases, *self._native.bundle_names(url))))
         return Resolved(
-            self._app(name, bundle_id),
+            AppInfo(name, bundle_id, aliases=aliases),
             path=path,
             handle=(url, identity),
             ask_reason=" ".join(filter(None, reasons)) or None,

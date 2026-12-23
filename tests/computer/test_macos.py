@@ -17,6 +17,7 @@ from santobot.computer.backend import (
     WindowInfo,
     file_identity,
 )
+from santobot.permissions.rules import Action, RuleKind, parse_rule, rule_blocks
 
 SHIFT, CTRL, ALT, CMD = 0x20000, 0x40000, 0x80000, 0x100000
 
@@ -38,6 +39,7 @@ class FakeNative:
         self.writable_paths: set[str] = set()
         self.without_executable: set[str] = set()
         self.gone: set[str] = set()
+        self.info: dict[str, tuple[str, ...]] = {}  # names inside each bundle
         self.files: dict[str, tuple[str, ...]] = {}
         self.frame: tuple[int, int, int, int] = (0, 25, 1470, 861)  # menu bar and Dock out
 
@@ -55,6 +57,9 @@ class FakeNative:
 
     def path_of(self, url: str) -> str:
         return url.removeprefix("file://")
+
+    def bundle_names(self, url: str) -> tuple[str, ...]:
+        return self.info.get(url.removeprefix("file://"), ())
 
     def executable_of(self, url: str) -> str | None:
         path = url.removeprefix("file://")
@@ -591,6 +596,7 @@ def test_native_names_of_an_application_on_disk() -> None:
     )
     native = object.__new__(macos.PyObjCNative)
     native._appkit = SimpleNamespace(NSRunningApplication=running)
+    native._appkit.NSBundle = SimpleNamespace(bundleWithURL_=lambda url: None)
     assert native.other_names("com.apple.TextEdit") == ("TextEdit", "TextEditBin")
     assert native.other_names("com.apple.Nope") == ()
 
@@ -812,3 +818,29 @@ def test_native_executable_of_a_bundle() -> None:
     native._appkit = SimpleNamespace(NSBundle=SimpleNamespace(bundleWithURL_=bundles.get))
     assert native.executable_of("with") == "/A.app/Contents/MacOS/a"
     assert native.executable_of("without") is None
+
+
+def test_an_app_that_is_not_running_carries_the_names_of_its_bundle() -> None:
+    """``App(Code)`` has to keep Visual Studio Code from being opened."""
+    backend, native = installed_at("/Applications/Visual Studio Code.app")
+    native.opened = {}
+    native.info = {"/Applications/Visual Studio Code.app": ("Code", "Electron")}
+    app = backend.resolve_app("com.example.tool").app
+    assert {"Code", "Electron", "Tool"} <= set(app.names)
+    rule = parse_rule("App(Code)")
+    assert rule_blocks(rule, Action(RuleKind.OPEN, app.target, app.names))
+
+
+def test_native_names_inside_a_bundle() -> None:
+    """Over fake system modules."""
+    info = {"CFBundleDisplayName": "Code", "CFBundleName": "Code", "CFBundleExecutable": "Electron"}
+    bundle = SimpleNamespace(
+        infoDictionary=lambda: info,
+        localizedInfoDictionary=lambda: {"CFBundleDisplayName": "Código"},
+    )
+    bare = SimpleNamespace(infoDictionary=lambda: None, localizedInfoDictionary=lambda: None)
+    bundles = {"code": bundle, "bare": bare}
+    native = object.__new__(macos.PyObjCNative)
+    native._appkit = SimpleNamespace(NSBundle=SimpleNamespace(bundleWithURL_=bundles.get))
+    assert native.bundle_names("code") == ("Code", "Electron", "Código")
+    assert native.bundle_names("bare") == () == native.bundle_names("nothing")
