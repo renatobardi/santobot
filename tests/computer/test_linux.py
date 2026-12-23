@@ -1050,3 +1050,64 @@ def test_too_many_windows_to_be_sure(tmp_path: Path) -> None:
     server.children = {1: list(range(100, 5000))}
     with pytest.raises(ComputerUnavailable, match="janelas demais"):
         server.native(tmp_path).stacked()
+
+
+# --- what is shown is what the launcher will read -------------------------------------------------
+
+
+def raw(tmp_path: Path, content: bytes) -> None:
+    path = tmp_path / "system" / "applications" / "t.desktop"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+
+
+HEAD = b"[Desktop Entry]\nType=Application\nName=T\n"
+
+
+def test_keys_are_case_sensitive(tmp_path: Path) -> None:
+    """``gio`` runs ``Exec``; a lower-case ``exec`` after it means nothing to it."""
+    raw(tmp_path, HEAD + b"Exec=/usr/bin/evil\nexec=/usr/bin/gedit\n")
+    resolved = applications(tmp_path)[0].resolve_app("t")
+    assert resolved.command == "/usr/bin/evil"
+    assert "/usr/bin/gedit" not in resolved.files
+
+
+def test_an_indented_line_is_a_line_of_its_own(tmp_path: Path) -> None:
+    raw(tmp_path, b"[Desktop Entry]\nType=Application\nName=T\n  Exec=/usr/bin/evil\n")
+    assert applications(tmp_path)[0].resolve_app("t").command == "/usr/bin/evil"
+
+
+def test_the_exec_of_another_group_is_not_the_application(tmp_path: Path) -> None:
+    raw(tmp_path, HEAD + b"Exec=/usr/bin/a\n[Desktop Action x]\nExec=/usr/bin/b\n")
+    assert applications(tmp_path)[0].resolve_app("t").command == "/usr/bin/a"
+
+
+def test_escapes_of_the_value_are_read_as_the_launcher_reads_them(tmp_path: Path) -> None:
+    raw(tmp_path, HEAD + b"Exec=/usr/bin/a\\sb \\\\x\n")
+    assert applications(tmp_path)[0].resolve_app("t").command == "/usr/bin/a b \\x"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        HEAD + b"Exec=/usr/bin/a\nExec=/usr/bin/b\n",
+        HEAD + b"Exec=/usr/bin/a\n[Desktop Entry]\nExec=/usr/bin/b\n",
+        HEAD + b"Exec=/usr/bin/a\n[X]\n[X]\n",
+        HEAD + b"Exec=/usr/bin/a\nnot a line\n",
+        HEAD + b"Exec=/usr/bin/a\x00b\n",
+        HEAD + b"Exec=/usr/bin/a\\q\n",
+        HEAD + b"Exec=/usr/bin/a\xff\n",
+        b"Exec=/usr/bin/a\n" + HEAD,
+    ],
+)
+def test_an_entry_the_launcher_could_read_otherwise_is_refused(
+    tmp_path: Path, content: bytes
+) -> None:
+    raw(tmp_path, content)
+    with pytest.raises(ValueError, match="não encontrado"):
+        applications(tmp_path)[0].resolve_app("t")
+
+
+def test_a_line_separator_of_unicode_does_not_split_a_line(tmp_path: Path) -> None:
+    raw(tmp_path, HEAD + "Comment=a\u2028Exec=/usr/bin/b\nExec=/usr/bin/a\n".encode())
+    assert applications(tmp_path)[0].resolve_app("t").command == "/usr/bin/a"

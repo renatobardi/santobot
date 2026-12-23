@@ -6,12 +6,12 @@ ever sent. Wayland has no equivalent open to any client, so it is refused.
 
 from __future__ import annotations
 
-import configparser
 import contextlib
 import ctypes
 import functools
 import os
 import posixpath
+import re
 import shlex
 import shutil
 import stat
@@ -582,6 +582,46 @@ def user_writable(path: Path, home: str) -> bool:
     )
 
 
+_ESCAPES = {"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
+
+
+def _unescape(value: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        if match[1] not in _ESCAPES:
+            raise ValueError("invalid escape")
+        return _ESCAPES[match[1]]
+
+    return re.sub(r"\\(.?)", replace, value)
+
+
+def _desktop_entry(text: str) -> dict[str, str]:
+    """The ``[Desktop Entry]`` group, read the way GLib's key files are: that is what launches.
+
+    Keys are case sensitive, an indented line is a line like any other, and only a newline ends
+    one. Anything that two readers could take differently raises ``ValueError``.
+    """
+    groups: dict[str, dict[str, str]] = {}
+    group: dict[str, str] | None = None
+    if "\x00" in text:
+        raise ValueError("NUL in entry")
+    for line in text.split("\n"):
+        line = line.removesuffix("\r").lstrip(" \t")
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            name = line.rstrip(" \t")
+            if not name.endswith("]") or name in groups:
+                raise ValueError("bad or repeated group")
+            group = groups[name] = {}
+            continue
+        key, separator, value = line.partition("=")
+        key = key.rstrip(" \t")
+        if group is None or not separator or not key or key in group:
+            raise ValueError("bad or repeated key")
+        group[key] = value.lstrip(" \t")
+    return groups.get("[Desktop Entry]", {})
+
+
 def _read_text(path: Path) -> str:
     """A small regular file: a pipe named like an entry must not block."""
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
@@ -591,32 +631,31 @@ def _read_text(path: Path) -> str:
         data = file.read(_MAX_ENTRY_BYTES + 1)
     if len(data) > _MAX_ENTRY_BYTES:
         raise ValueError("file too large")
-    return data.decode("utf-8", "replace")
+    return data.decode("utf-8")
 
 
 def _read_entry(path: Path) -> _Entry | None:
-    parser = configparser.RawConfigParser(strict=False, delimiters=("=",))
     try:
         text = _read_text(path)
-        parser.read_string(text)
-        section = parser["Desktop Entry"]
-        words = shlex.split(section.get("exec", ""))
-    except (OSError, ValueError, KeyError, configparser.Error):
+        section = _desktop_entry(text)
+        exec_line = _unescape(section.get("Exec", ""))
+        words = shlex.split(exec_line)
+    except (OSError, ValueError):
         return None
-    hidden = section.get("hidden", "").lower() == "true"
-    if section.get("type") != "Application" or hidden or not words:
+    hidden = section.get("Hidden") == "true"
+    if section.get("Type") != "Application" or hidden or not words:
         return None
     command = next((w.partition("=")[2] for w in words if w.startswith("--command=")), "")
     if os.path.basename(words[0]) == "env":
         words = [w for w in words[1:] if "=" not in w and not w.startswith("-")] or words
     return _Entry(
         path,
-        section.get("name", path.stem)[:80],
+        section.get("Name", path.stem)[:80],
         os.path.basename(words[0]),
-        section.get("startupwmclass", ""),
+        section.get("StartupWMClass", ""),
         os.path.basename(command),
         words[0],
-        section.get("exec", ""),
+        exec_line,
         text,
     )
 
