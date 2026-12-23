@@ -325,6 +325,7 @@ class Tab:
     dialogs: Dialogs
     blocked: str | None = None  # the address this page was stopped from going to
     chooser: tuple[str, int] | None = None  # frame and node of the input it asked files for
+    acting: bool = False  # a tool is at work on it, so the person is not taken to be
     # The addresses of the popups it opened with a gesture, whose windows are not here yet.
     clicked: deque[str] = dataclass_field(default_factory=lambda: deque(maxlen=_RECENT))
 
@@ -926,6 +927,7 @@ class BrowserSession:
         assert tab is not None
         if tab.dialogs.open:
             raise BrowserError(f"{_HELD}: {tab.dialogs.describe()}")
+        tab.acting = True
         work = asyncio.ensure_future(
             self._act(act, selector, read=read, leaving=leaving, looking=looking)
         )
@@ -933,6 +935,7 @@ class BrowserSession:
         try:
             await asyncio.wait({work, held}, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            tab.acting = False
             held.cancel()
             if not work.done():  # it waits on a page that waits for the answer
                 _give_up(work)
@@ -1582,7 +1585,7 @@ class BrowserSession:
             numbers=self._dialog_numbers,
             answer_s=self.dialog_s,
             in_scope=self._frame_allowed,
-            may_hold_password=lambda: refs.has_password_field,
+            may_hold_password=lambda: refs.may_hold_password(tab.acting),
             tell=self._tell,
         )
         tab = Tab(name, page, cdp, refs, dialogs)

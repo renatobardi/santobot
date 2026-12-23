@@ -153,20 +153,50 @@ async def test_a_dialog_of_a_frame_outside_the_scope_is_dismissed_unread(
     assert "SECRET-AD" not in said + page.text
 
 
-async def test_a_page_with_a_password_field_does_not_give_its_dialog_text(
-    web: Web, real: BrowserSession
-) -> None:
-    web.pages["/"] = (
-        "<title>In</title><input id=pw type=password aria-label=Secret>"
-        "<button id=b onclick=\"out.textContent=confirm('HIDDEN-TEXT')\">c</button><p id=out></p>"
-    )
+_SIGN_IN = (
+    "<title>In</title><input id=pw type=password aria-label=Secret>"
+    "<input id=user aria-label=User oninput=\"out.textContent=confirm('TYPED-TEXT')\">"
+    "<button id=b onclick=\"out.textContent=confirm('ASKED-TEXT')\">c</button><p id=out></p>"
+)
+
+
+async def test_an_empty_sign_in_form_does_not_hide_a_dialog(web: Web, real: BrowserSession) -> None:
+    web.pages["/"] = _SIGN_IN
     await real.goto(web.ok())
     asked = await asyncio.wait_for(real.click("#b"), 15)
-    assert "withheld" in _news(asked) and "HIDDEN-TEXT" not in _news(asked)
+    assert 'dialog d1: "ASKED-TEXT"' in _news(asked)
+    assert "true" in (await _answer(real, True)).text
+
+
+@pytest.mark.parametrize("who", ["a tool typing", "nobody acting"])
+async def test_a_dialog_is_withheld_once_a_password_may_have_been_filled(
+    web: Web, real: BrowserSession, who: str
+) -> None:
+    web.pages["/"] = _SIGN_IN + (
+        "" if who == "a tool typing" else "<script>setTimeout(()=>b.click(),1500)</script>"
+    )
+    opened = await real.goto(web.ok())
+    if who == "a tool typing":
+        asked = await asyncio.wait_for(real.type("#user", "x"), 15)
+    else:  # the person may be at the window by then
+        await asyncio.sleep(2)
+        asked = opened
+    said = _news(asked) + real._selected.dialogs.describe()  # type: ignore[union-attr]
+    assert "withheld" in said and "-TEXT" not in said
     with pytest.raises(BrowserError, match="only be dismissed") as refused:
         await _answer(real, True)
-    assert "HIDDEN-TEXT" not in str(refused.value)
+    assert "-TEXT" not in str(refused.value)
     assert "false" in (await _answer(real, False)).text
+
+
+async def test_a_filled_password_still_hides_a_dialog(web: Web, real: BrowserSession) -> None:
+    web.pages["/"] = (
+        "<input type=password value=hunter2>"
+        "<script>setTimeout(()=>confirm('ASKED-TEXT'),1500)</script>"
+    )
+    await real.goto(web.ok())
+    await asyncio.sleep(2)
+    assert "ASKED-TEXT" not in real._selected.dialogs.describe()  # type: ignore[union-attr]
 
 
 async def test_closing_the_browser_with_a_dialog_open_does_not_hang(
