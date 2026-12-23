@@ -235,6 +235,20 @@ class RoutineStore:
         )
         return [_routine(row) for row in rows]
 
+    def spent_followups(self) -> builtins.list[Routine]:
+        """Follow-ups that fired or were missed and have nothing left to run.
+
+        One the person disabled before it was due has no run, and stays.
+        """
+        rows = self._db.query(
+            "SELECT * FROM routines r WHERE origin IS NOT NULL AND enabled = 0 "
+            "AND EXISTS (SELECT 1 FROM routine_runs WHERE routine_id = r.id) "
+            "AND NOT EXISTS (SELECT 1 FROM routine_runs u JOIN tasks t ON t.id = u.task_id "
+            "WHERE u.routine_id = r.id AND u.status = 'queued' "
+            "AND t.status IN ('queued', 'running')) ORDER BY id"
+        )
+        return [_routine(row) for row in rows]
+
     def followup_firings(self, root: int | None) -> int:
         """How many follow-ups this request has fired; the audit outlives their rows."""
         row = self._db.query_one(
@@ -484,6 +498,7 @@ class Scheduler:
 
     async def tick(self) -> None:
         """Fire everything that is due."""
+        self._remove_spent()
         at = self._now()
         for routine in self._store.due(at):
             try:
@@ -580,6 +595,16 @@ class Scheduler:
             refused = self._audit.list(kind="routine.blocked", task_id=task.id)
             if task.status != "cancelled" and not refused:
                 self._follow(routine, run_id)
+            if routine.origin is not None:  # the audit keeps what it did
+                self._store.delete(routine.id)
+
+    def _remove_spent(self) -> None:
+        """Follow-ups do not pile up: what was missed or left behind by a crash goes."""
+        for routine in self._store.spent_followups():
+            last = self._store.runs(routine.id, limit=1)[0]
+            if last.status == "missed":
+                self._record("routine.followup_missed", routine)
+            self._store.delete(routine.id)
 
     def _follow(self, source: Routine, run_id: int) -> None:
         """Fire what waits for the end of this run."""

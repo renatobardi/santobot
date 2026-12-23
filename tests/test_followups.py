@@ -257,7 +257,7 @@ async def test_proactivity_off_refuses_and_skips_without_deleting(box: Box) -> N
     box.agents.set_proactive("ana", True)
     await box.fire(20)
     assert box.enqueued[-1].source == f"routine:{late.id}"
-    assert box.statuses(early) == ["missed"]
+    assert [r.id for r in box.followups()] == [late.id]  # the missed one is gone by now
 
 
 async def test_a_paused_agents_follow_up_does_not_fire(box: Box) -> None:
@@ -373,6 +373,60 @@ async def test_what_was_already_scheduled_beyond_twenty_does_not_fire(box: Box) 
     assert box.statuses(last) == ["missed"]
     [skipped] = box.audit.list(kind="routine.skipped")
     assert "20 retornos para este pedido" in skipped.payload["reason"]
+
+
+@pytest.mark.parametrize("status", ["done", "failed", "cancelled"])
+async def test_a_follow_up_is_removed_when_its_run_ends(box: Box, status: str) -> None:
+    await box.create()
+    [followup] = box.followups()
+    after = box.routine("after", "", name="depois", event_filter="any")
+    mine = box.routine("once", SOON)
+    await box.fire()
+    for _ in range(2):  # the follow-up's task, then the person's own one-shot
+        box.idle("ana")
+        task = box.run_next()
+        box.scheduler.handle_task_finished(box.queue.finish(task.id, status=status, result="x"))
+
+    assert [r.id for r in box.store.list()] == [after.id, mine.id]
+    kind = "routine.finished" if status == "done" else "routine.failed"
+    assert followup.id in [e.payload["routine_id"] for e in box.audit.list(kind=kind)]
+    # What waited for its end still fired.
+    assert (box.statuses(after) != []) is (status != "cancelled")
+
+
+@pytest.mark.parametrize("why", ["closed", "paused", "off"])
+async def test_a_missed_follow_up_is_removed_the_next_time_round(box: Box, why: str) -> None:
+    await box.create()
+    [followup] = box.followups()
+    mine = box.routine("once", SOON)
+    if why == "closed":
+        box.clock.advance(minutes=5)
+        box.scheduler.start_up()
+    else:
+        if why == "paused":
+            box.agents.set_queue_paused("ana", True)
+        else:
+            box.agents.set_proactive("ana", False)
+        await box.fire()
+    assert box.statuses(followup) == ["missed"]
+
+    await box.scheduler.tick()
+
+    assert [r.id for r in box.followups()] == []
+    assert mine.id in [r.id for r in box.store.list()]
+    [event] = box.audit.list(kind="routine.followup_missed")
+    assert event.payload["routine_id"] == followup.id
+
+
+async def test_a_follow_up_still_waiting_is_not_removed(box: Box) -> None:
+    await box.create()
+    await box.create(at(timedelta(hours=1)))
+    queued, disabled = box.followups()
+    box.store.set_enabled(disabled.id, False)  # by the person, who may enable it again
+    await box.fire()
+    await box.scheduler.tick()
+    assert [r.id for r in box.followups()] == [queued.id, disabled.id]
+    assert box.audit.list(kind="routine.followup_missed") == []
 
 
 # --- through the whole app ---------------------------------------------------------------------

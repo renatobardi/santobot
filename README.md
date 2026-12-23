@@ -68,12 +68,14 @@ Corpo do webhook, saída anterior e mensagem entram no pedido marcados como dado
 que não impede injeção de prompt: prefira rotinas com poucas permissões.
 
 **Proatividade**: o agente pode agendar o próprio retorno (`santo_followup_create`), uma rotina de
-uma vez marcada “criada pelo agente”, só para si: até 10 pendentes, de 60 s a 30 dias à frente, e
-no máximo 5 retornos seguidos e 20 disparos por pedido original seu. Em `ask` e `accept_edits` agendar e cancelar pedem aprovação; de
-`smart` para cima, não. O retorno roda com as permissões do momento em que roda, e o pedido volta
-como anotação do próprio agente, delimitada: não é um pedido seu nem concede nada. Se o pedido original veio de outro agente, a regra de quem pode
-acordar quem continua valendo. Cancele em Rotinas ou no painel do agente; a chave
-**Proatividade** do agente impede agendar e disparar.
+uma vez marcada “criada pelo agente”, só para si: até 10 pendentes, de 60 s a 30 dias à frente, e no
+máximo 5 retornos seguidos e 20 disparos por pedido original seu. Em `ask` e `accept_edits` agendar
+e cancelar pedem aprovação; de `smart` para cima, não. O retorno roda com as permissões do momento
+em que roda, e o pedido volta como anotação do próprio agente, delimitada: não é um pedido seu nem
+concede nada. Se o pedido original veio de outro agente, a regra de quem pode acordar quem continua
+valendo. O retorno sai da lista de Rotinas quando termina, ou logo depois de perdido; a auditoria
+guarda o registro. Cancele em Rotinas ou no painel do agente; a chave **Proatividade** do agente
+impede agendar e disparar.
 
 ## Arquitetura
 
