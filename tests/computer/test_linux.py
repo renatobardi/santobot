@@ -14,7 +14,7 @@ from typing import Any, ClassVar
 import pytest
 
 from santobot.computer import linux
-from santobot.computer.backend import AppInfo, ComputerUnavailable, WindowInfo
+from santobot.computer.backend import AppInfo, ComputerUnavailable, ScreenWindow, WindowInfo
 
 X11_ENV = {"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"}
 
@@ -328,6 +328,7 @@ class FakeNative:
         for code, sym in enumerate(self.NAMED.values(), start=60):
             self.layout[sym] = (code, 0)
         self.spare: int | None = 200
+        self.stack: list[tuple[int, tuple[int, int, int, int] | None]] = []
         self.caps = False
         self.windows: dict[int, tuple[int, str]] = {50: (7, "notes.txt"), 60: (8, "shell")}
         self.names: dict[int, str] = {7: "gedit", 8: "xterm"}
@@ -381,6 +382,9 @@ class FakeNative:
 
     def process_name(self, pid: int | None) -> str | None:
         return None if pid is None else self.names.get(pid)
+
+    def stacked(self) -> list[tuple[int, tuple[int, int, int, int] | None]]:
+        return self.stack
 
     def title(self, window: int) -> str:
         return self.windows[window][1]
@@ -1013,3 +1017,36 @@ def test_programs_are_looked_up_in_that_same_path(
     backend = linux.LinuxBackend(FakeNative(), env=env, writable=lambda path: False)
     backend.resolve_app("x")
     assert asked == ["/usr/bin"]
+
+
+def test_screen_windows_front_to_back() -> None:
+    backend, native = make()
+    native.stack = [(50, (0, 0, 10, 10)), (99, (0, 0, 5, 5)), (60, None)]
+    assert backend.screen_windows() == [
+        ScreenWindow("gedit", (0, 0, 10, 10)),
+        ScreenWindow(None, (0, 0, 5, 5)),
+        ScreenWindow("xterm", None),
+    ]
+
+
+def test_the_stack_is_the_viewable_children_of_the_root(tmp_path: Path) -> None:
+    server = Server()
+    places = {10: (2, 1, 0, 0, 50, 40, 2), 11: (0, 1, 0, 0, 9, 9, 0), 12: (2, 2, 0, 0, 9, 9, 0)}
+
+    def attributes(display: int, window: int, out: Any) -> int:
+        if window == 13:
+            return 0  # gone, or unreadable
+        a = out._obj
+        a.map_state, a.window_class, a.x, a.y, a.width, a.height, a.border_width = places[window]
+        return 1
+
+    server.x11.results["XGetWindowAttributes"] = attributes
+    server.children = {1: [13, 12, 11, 10]}  # bottom to top
+    assert server.native(tmp_path).stacked() == [(10, (0, 0, 54, 44)), (13, None)]
+
+
+def test_too_many_windows_to_be_sure(tmp_path: Path) -> None:
+    server = Server()
+    server.children = {1: list(range(100, 5000))}
+    with pytest.raises(ComputerUnavailable, match="janelas demais"):
+        server.native(tmp_path).stacked()

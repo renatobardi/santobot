@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from santobot.computer import windows
-from santobot.computer.backend import AppInfo, ComputerUnavailable, WindowInfo
+from santobot.computer.backend import AppInfo, ComputerUnavailable, ScreenWindow, WindowInfo
 
 
 class FakeNative:
@@ -57,6 +57,9 @@ class FakeNative:
     def start(self, path: str, environment: dict[str, str]) -> None:
         self.calls.append(("start", path))
         self.environments.append(environment)
+
+    def stacked(self) -> list[tuple[str | None, tuple[int, int, int, int] | None]]:
+        return [("Code.exe", (0, 0, 10, 10)), (None, (0, 0, 5, 5)), ("notepad.exe", None)]
 
     def windows(self) -> list[tuple[int, str, str]]:
         return self.window_list
@@ -419,3 +422,11 @@ def test_the_process_gets_no_arguments_and_only_that_environment() -> None:
     assert argv == [r"C:\Windows\notepad.exe"]
     assert options["env"] == {"A": "1"} and options["cwd"] == r"C:\Windows"
     assert options.get("shell", False) is False
+
+
+def test_screen_windows() -> None:
+    assert windows.WindowsBackend(FakeNative()).screen_windows() == [
+        ScreenWindow("Code.exe", (0, 0, 10, 10)),
+        ScreenWindow(None, (0, 0, 5, 5)),
+        ScreenWindow("notepad.exe", None),
+    ]

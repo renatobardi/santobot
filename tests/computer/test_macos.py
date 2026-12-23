@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from santobot.computer import macos
-from santobot.computer.backend import AppInfo, ComputerUnavailable, WindowInfo
+from santobot.computer.backend import AppInfo, ComputerUnavailable, ScreenWindow, WindowInfo
 
 SHIFT, CTRL, ALT, CMD = 0x20000, 0x40000, 0x80000, 0x100000
 
@@ -405,7 +405,15 @@ def test_native_reads_the_window_list_and_screen() -> None:
         NSScreen=SimpleNamespace(screens=lambda: [screen]), NSRunningApplication=running
     )
     assert native.windows() == [
-        {"pid": 7, "owner": "", "layer": 0, "alpha": 1.0, "bounds": (1, 2, 3, 4), "title": ""}
+        {
+            "pid": 7,
+            "owner": "",
+            "layer": 0,
+            "alpha": 1.0,
+            "bounds": (1, 2, 3, 4),
+            "title": "",
+            "placed": True,
+        }
     ]
     assert native.visible_frame() == (0, 25, 1470, 861)
     assert native.bundle_id_of(7) == "com.example"
@@ -671,3 +679,31 @@ def test_apps_are_launched_with_a_clean_environment(monkeypatch: pytest.MonkeyPa
     [environment] = native.environments
     assert environment["HOME"] == "/Users/me"
     assert not {"SANTOBOT_HOME", "ANTHROPIC_API_KEY"} & set(environment)
+
+
+def test_screen_windows_front_to_back_with_their_bounds() -> None:
+    backend, native = make()
+    native.apps = {1: "com.apple.TextEdit"}
+    ghost = window(9, SCREEN, owner="ghost", alpha=0.0)
+    native.window_list = [
+        window(5, (90, 90, 20, 20), layer=2147483630, owner="Window Server"),  # pointer
+        window(6, SCREEN, layer=20, owner="Dock"),  # the Dock's invisible overlay
+        ghost,
+        window(7, (0, 0, 1470, 25), layer=24, owner="Window Server"),  # menu bar
+        window(1, (10, 30, 400, 300), owner="TextEdit"),
+        window(1, (50, 50, 100, 100), owner="TextEdit", alpha=0.5),  # sees through
+        window(8, SCREEN, layer=30, owner="Widgets"),  # a full screen layer of someone else
+        window(1, (0, 0, 0, 0), owner="TextEdit"),  # nothing to see
+    ]
+    assert backend.screen_windows() == [
+        ScreenWindow("Window Server", (0, 0, 1470, 25)),
+        ScreenWindow("com.apple.TextEdit", (10, 30, 400, 300)),
+        ScreenWindow(None, (50, 50, 100, 100)),
+        ScreenWindow("Widgets", SCREEN),
+    ]
+
+
+def test_a_window_the_system_gives_no_bounds_for() -> None:
+    backend, native = make()
+    native.window_list = [{**window(1, (0, 0, 0, 0)), "placed": False}]
+    assert backend.screen_windows() == [ScreenWindow("app", None)]

@@ -30,6 +30,7 @@ from santobot.computer.backend import (
     AppInfo,
     ComputerUnavailable,
     Resolved,
+    ScreenWindow,
     WindowInfo,
     launch_environment,
     matches_shortcut,
@@ -71,6 +72,7 @@ _X11: dict[str, tuple[Any, list[Any]]] = {
         _int,
         [_Display, _Window, _Atom, ctypes.c_long, ctypes.c_long, _bool, _Atom, *[_ref] * 5],
     ),
+    "XGetWindowAttributes": (_int, [_Display, _Window, _ref]),
     "XQueryTree": (_int, [_Display, _Window, *[_ref] * 4]),
     "XTranslateCoordinates": (_bool, [_Display, _Window, _Window, _int, _int, *[_ref] * 3]),
     "XSendEvent": (_int, [_Display, _Window, _bool, ctypes.c_long, _ref]),
@@ -96,6 +98,8 @@ _FROM_PAGER = 2  # window managers honour activation requests that say so
 _XKB_CORE_KEYBOARD = 0x100
 _LOCK_MASK = 2
 _MAX_DESCENDANTS = 64
+_MAX_TOPLEVEL = 2048
+_INPUT_OUTPUT, _IS_VIEWABLE = 1, 2
 LAUNCH_ENVIRONMENT = (
     "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "TZ", "LANG", "LANGUAGE", "LC_*",
     "DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "DESKTOP_SESSION", "XDG_RUNTIME_DIR",
@@ -129,6 +133,34 @@ class _ClientMessage(ctypes.Structure):
         ("message_type", _Atom),
         ("format", _int),
         ("data", ctypes.c_long * 5),
+    )
+
+
+class _WindowAttributes(ctypes.Structure):  # XWindowAttributes, in full
+    _fields_ = (
+        ("x", _int),
+        ("y", _int),
+        ("width", _int),
+        ("height", _int),
+        ("border_width", _int),
+        ("depth", _int),
+        ("visual", ctypes.c_void_p),
+        ("root", _Window),
+        ("window_class", _int),
+        ("bit_gravity", _int),
+        ("win_gravity", _int),
+        ("backing_store", _int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", _bool),
+        ("colormap", ctypes.c_ulong),
+        ("map_installed", _bool),
+        ("map_state", _int),
+        ("all_event_masks", ctypes.c_long),
+        ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", _bool),
+        ("screen", ctypes.c_void_p),
     )
 
 
@@ -216,6 +248,27 @@ class X11Native:
                 if keys[code // 8] & (1 << code % 8):
                     self._xtst.XTestFakeKeyEvent(display, code, False, 0)
             self._x11.XSync(display, False)
+
+    def stacked(self) -> list[tuple[int, tuple[int, int, int, int] | None]]:
+        """Windows that show, front to back, with their bounds on the screen."""
+        with self._locked() as display:
+            children = self._tree(self._root)
+            if len(children) > _MAX_TOPLEVEL:
+                raise ComputerUnavailable("Há janelas demais para saber o que está na tela.")
+            found: list[tuple[int, tuple[int, int, int, int] | None]] = []
+            for window in reversed(children):  # listed bottom to top
+                attributes = _WindowAttributes()
+                reference = ctypes.byref(attributes)
+                if not self._x11.XGetWindowAttributes(display, window, reference):
+                    found.append((window, None))
+                elif (
+                    attributes.map_state == _IS_VIEWABLE
+                    and attributes.window_class == _INPUT_OUTPUT
+                ):
+                    border = 2 * attributes.border_width
+                    width, height = attributes.width + border, attributes.height + border
+                    found.append((window, (attributes.x, attributes.y, width, height)))
+            return found
 
     def screen_size(self) -> tuple[int, int]:
         with self._locked() as display:
@@ -338,6 +391,10 @@ class X11Native:
             return child.value
 
     def _children(self, window: int) -> list[int]:
+        # Any program may create windows by the thousand.
+        return self._tree(window)[:_MAX_DESCENDANTS]
+
+    def _tree(self, window: int) -> list[int]:
         with self._locked() as display:
             root, parent, count = _Window(), _Window(), _uint()
             data = ctypes.c_void_p()
@@ -345,9 +402,7 @@ class X11Native:
             if not self._x11.XQueryTree(display, window, *references) or not data.value:
                 return []
             try:
-                # Any program may create windows by the thousand.
-                shown = min(count.value, _MAX_DESCENDANTS)
-                return ctypes.cast(data, ctypes.POINTER(_Window))[:shown]
+                return ctypes.cast(data, ctypes.POINTER(_Window))[: count.value]
             finally:
                 self._x11.XFree(data)
 
@@ -844,6 +899,11 @@ class LinuxBackend:
         if window not in self._native.clients() or self._name_of(window) != resolved.app.name:
             raise ComputerUnavailable(f"O app {resolved.app.name} não está mais aberto.")
         self._native.activate(window)
+
+    def screen_windows(self) -> list[ScreenWindow]:
+        return [
+            ScreenWindow(self._name_of(window), bounds) for window, bounds in self._native.stacked()
+        ]
 
     def list_windows(self) -> list[WindowInfo]:
         found = []

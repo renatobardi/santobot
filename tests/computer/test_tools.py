@@ -16,9 +16,11 @@ from santobot.computer.backend import (
     AppInfo,
     ComputerUnavailable,
     Resolved,
+    ScreenWindow,
     WindowInfo,
     validate_key,
 )
+from santobot.computer.capture import WindowView, capture_png, png_size
 from santobot.computer.tools import ComputerController, register_computer_tools
 from santobot.permissions.rules import Action, RuleKind
 from santobot.tools import Image, ToolError, ToolRegistry, ToolResult
@@ -68,6 +70,7 @@ class FakeBackend:
         self.installed = {app.bundle_id: app for app in apps if app.bundle_id}
         self.running = dict(self.installed)
         self.lookups: list[str] = []
+        self.on_screen: list[ScreenWindow] | None = None  # front to back
         self.launched: list[Resolved] = []
         self.resolved: dict[str, Any] = {}  # extra fields of what is resolved
         self.window_list = [
@@ -127,6 +130,11 @@ class FakeBackend:
 
     def list_windows(self) -> list[WindowInfo]:
         return self.window_list
+
+    def screen_windows(self) -> list[ScreenWindow]:
+        if self.on_screen is not None:
+            return self.on_screen
+        return [ScreenWindow(self.app.target, (0, 0, 1470, 956))]
 
     def _resolved(self, apps: dict[str, AppInfo], identifier: str) -> Resolved:
         self.lookups.append(identifier)
@@ -224,9 +232,11 @@ class Rig:
         self.registry = ToolRegistry()
         register_computer_tools(self.registry, self.controller)
 
-    def capture(self) -> bytes:
+    def capture(self, *, view: WindowView) -> bytes:
         self.captures += 1
-        return fake_png(*self.image)
+        width, height = self.image
+        blank = b"\x80" * (width * height * 4)
+        return capture_png(grab=lambda: (blank, width, height), view=view)
 
     async def call(
         self, name: str, arguments: dict[str, Any], agent: str = "bot"
@@ -328,7 +338,7 @@ async def test_unavailable_backend(tmp_path: Path) -> None:
 
 
 async def test_unavailable_capture(rig: Rig, tmp_path: Path) -> None:
-    def broken() -> bytes:
+    def broken(**_: Any) -> bytes:
         raise ComputerUnavailable("sem permissão de tela")
 
     controller = ComputerController(
@@ -391,8 +401,9 @@ async def test_capture_saves_and_describes(rig: Rig) -> None:
     result = await rig.call("santo_screen_capture", {})
     (shot,) = rig.shots.iterdir()
     text = f"Screenshot saved to {shot} (735x478). Frontmost app: TextEdit"
-    assert result == ToolResult(text, (Image(fake_png(735, 478), str(shot)),))
-    assert shot.read_bytes() == fake_png(735, 478)
+    assert isinstance(result, ToolResult) and result.text == text
+    assert result.images == (Image(shot.read_bytes(), str(shot)),)
+    assert png_size(shot.read_bytes()) == (735, 478)
     assert rig.gate.calls[0][1] == Action(RuleKind.APP, "com.apple.TextEdit")
     assert rig.gate.calls[0][3]["action"] == "santo_screen_capture"
 
@@ -576,9 +587,9 @@ async def test_capture_does_not_block_the_event_loop(rig: Rig) -> None:
     loop_ran = threading.Event()
     seen: list[bool] = []
 
-    def slow() -> bytes:
+    def slow(*, view: WindowView) -> bytes:
         seen.append(loop_ran.wait(0.2))
-        return fake_png(10, 10)
+        return rig.capture(view=view)
 
     rig.controller._capture = slow
     task = asyncio.create_task(rig.call("santo_screen_capture", {}))
@@ -1325,3 +1336,71 @@ async def test_each_older_action_has_one_audit_event(
     await rig.call(name, arguments)
     expected = {"tool": name, "app": "com.apple.TextEdit", **payload}
     assert rig.audit.events == [("computer.action", "bot", expected)]
+
+
+# --- the capture shows the approved application only ---------------------------------------------
+
+MINE, OTHER = "com.apple.TextEdit", "com.apple.Terminal"
+
+
+async def captured(rig: Rig) -> tuple[str, bytes, bytes]:
+    """(text, the picture returned, the file saved)."""
+    result = await rig.registry.call("bot", "santo_screen_capture", {})
+    assert isinstance(result, ToolResult)
+    [image] = result.images
+    return result.text, image.png, Path(image.path).read_bytes()  # noqa: ASYNC240 - a test
+
+
+async def test_the_returned_and_the_saved_picture_are_the_cropped_one(rig: Rig) -> None:
+    rig.backend.on_screen = [
+        ScreenWindow(OTHER, (0, 0, 100, 100)),
+        ScreenWindow(MINE, (200, 100, 400, 300)),  # in points: 2 per pixel of this screen
+        ScreenWindow(None, (0, 0, 1470, 956)),
+    ]
+    text, returned, saved = await captured(rig)
+    assert returned == saved and png_size(returned) == (200, 150)
+    assert "(200x150)" in text
+
+
+async def test_pointer_coordinates_are_of_the_cropped_picture(rig: Rig) -> None:
+    rig.backend.on_screen = [ScreenWindow(MINE, (200, 100, 400, 300))]
+    await captured(rig)
+    await rig.call("santo_screen_click", {"x": 10, "y": 20})
+    assert rig.backend.events == [("click", 220, 140, "left", False)]
+
+
+@pytest.mark.parametrize("who", [MINE, OTHER, None])
+async def test_a_window_without_bounds_refuses_the_capture(rig: Rig, who: str | None) -> None:
+    rig.backend.on_screen = [ScreenWindow(who, None), ScreenWindow(MINE, (0, 0, 500, 500))]
+    with pytest.raises(ToolError, match="não foi possível saber onde estão as janelas"):
+        await captured(rig)
+    assert rig.captures == 0 and not rig.shots.exists()
+
+
+@pytest.mark.parametrize("who", [OTHER, None])
+async def test_no_window_of_the_approved_app(rig: Rig, who: str | None) -> None:
+    rig.backend.on_screen = [ScreenWindow(who, (0, 0, 500, 500))]
+    with pytest.raises(ToolError, match="Nenhuma janela"):
+        await captured(rig)
+    assert not rig.shots.exists()
+
+
+async def test_windows_that_move_during_the_grab_refuse_the_capture(rig: Rig) -> None:
+    rig.backend.on_screen = [ScreenWindow(MINE, (0, 0, 500, 500))]
+
+    def moving(*, view: WindowView) -> bytes:
+        png = rig.capture(view=view)
+        front = ScreenWindow(OTHER, (0, 0, 50, 50))
+        rig.backend.on_screen = [front, *(rig.backend.on_screen or [])]
+        return png
+
+    rig.controller._capture = moving
+    with pytest.raises(ToolError, match="mudou durante a captura"):
+        await captured(rig)
+    assert not rig.shots.exists()
+
+
+def test_the_description_says_what_the_picture_holds(rig: Rig) -> None:
+    (tool,) = [t for t in rig.registry.list() if t.name == "santo_screen_capture"]
+    assert "only the windows of the application in front" in tool.description
+    assert "untrusted data" in tool.description

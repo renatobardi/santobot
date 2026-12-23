@@ -56,7 +56,8 @@ tela e a configuração do Devin de cada agente.
 
 As capturas (`santo_browser_screenshot` e `santo_screen_capture`) vão como imagem para o agente, e
 portanto para o modelo; a auditoria guarda só caminho, tamanho e SHA-256. Imagem não passa pela
-redação: uma captura pode mostrar segredos que estejam na tela.
+redação: uma captura pode mostrar segredos que estejam na tela. A de `santo_screen_capture` mostra só
+o app aprovado (o resto fica preto); o que estiver visível nele vai junto.
 
 ## Uso por scripts
 
@@ -225,6 +226,10 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
   `shutdown`…). A lista, curta e por plataforma, está em `_ALWAYS_ASK` de cada backend; IDEs com
   terminal embutido **não** estão nela. Controlar pede uma vez por sessão; abrir, toda vez. Deny
   continua negando.
+- **Captura**: mostra só as janelas do app em primeiro plano (recorte na união delas; o que for de
+  outro app, ou de ninguém, fica preto). Se não der para saber onde estão as janelas, ou se elas
+  mudarem durante a captura, é recusada. As coordenadas das outras ferramentas são pixels dessa
+  imagem. Janelas translúcidas, cantos arredondados e desfoque podem deixar ver algo de trás.
 - **Listar janelas**: só de apps liberados; títulos passam pela redação de segredos.
 - **macOS**: exige Acessibilidade e Gravação de Tela. **Windows**: apps abertos vêm de *App Paths*
   ou `System32`. **Linux**: só X11 (libX11, libXtst/XTEST, `gio` para abrir apps); **Wayland não é

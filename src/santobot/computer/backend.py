@@ -83,6 +83,14 @@ class Resolved:
 
 
 @dataclass(frozen=True)
+class ScreenWindow:
+    """Something on the screen: who it belongs to and where it is, in the coordinates of clicks."""
+
+    owner: str | None  # named like ``AppInfo`` targets; ``None`` if unknown
+    bounds: tuple[int, int, int, int] | None  # left, top, width, height
+
+
+@dataclass(frozen=True)
 class WindowInfo:
     app: AppInfo
     title: str
@@ -135,6 +143,10 @@ class InputBackend(Protocol):
 
     def focus_app(self, resolved: Resolved) -> None:
         """Bring to the front what ``running_app`` returned."""
+        ...
+
+    def screen_windows(self) -> list[ScreenWindow]:
+        """Everything on the screen, front to back, for the capture to hide what it must."""
         ...
 
     def list_windows(self) -> list[WindowInfo]:

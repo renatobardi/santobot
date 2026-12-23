@@ -17,6 +17,7 @@ from santobot.computer.backend import (
     AppInfo,
     ComputerUnavailable,
     Resolved,
+    ScreenWindow,
     WindowInfo,
     launch_environment,
     matches_shortcut,
@@ -213,6 +214,7 @@ class PyObjCNative:
                     # Absent without the Screen Recording permission.
                     "title": str(info.get(quartz.kCGWindowName) or ""),
                     "bounds": tuple(int(bounds.get(k, 0)) for k in ("X", "Y", "Width", "Height")),
+                    "placed": bool(bounds),
                 }
             )
         return result
@@ -319,6 +321,26 @@ class MacBackend:
                 continue
             return self._native.bundle_id_of(window["pid"]) or str(window["owner"])
         return None
+
+    def screen_windows(self) -> list[ScreenWindow]:
+        width, height = self._native.display_size()
+        found = []
+        for window in self._native.windows():
+            bounds, layer = window["bounds"], window["layer"]
+            if window["alpha"] <= 0 or layer >= _CURSOR_LAYER:
+                continue
+            owner = self._native.bundle_id_of(window["pid"]) or str(window["owner"])
+            if not window.get("placed", True):
+                found.append(ScreenWindow(owner, None))
+                continue
+            full_screen = _contains(bounds, 0, 0) and _contains(bounds, width - 1, height - 1)
+            # Only these are known to be invisible: anyone else's full screen layer is hidden.
+            unseen = layer > 0 and full_screen and window["owner"] in ("Dock", "Window Server")
+            if unseen or bounds[2] <= 0 or bounds[3] <= 0:
+                continue
+            # A translucent window shows what is behind it, so it never counts as the app's.
+            found.append(ScreenWindow(owner if window["alpha"] >= 1 else None, bounds))
+        return found
 
     def list_windows(self) -> list[WindowInfo]:
         found = []

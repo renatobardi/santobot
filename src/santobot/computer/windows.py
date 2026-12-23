@@ -17,6 +17,7 @@ from santobot.computer.backend import (
     AppInfo,
     ComputerUnavailable,
     Resolved,
+    ScreenWindow,
     WindowInfo,
     launch_environment,
     matches_shortcut,
@@ -29,6 +30,7 @@ from santobot.computer.backend import (
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _GA_ROOT = 2
 _SW_RESTORE = 9
+_DWMWA_EXTENDED_FRAME_BOUNDS, _DWMWA_CLOAKED = 9, 14
 LAUNCH_ENVIRONMENT = (
     "SystemRoot", "SystemDrive", "windir", "ComSpec", "PATH", "PATHEXT", "TEMP", "TMP",
     "USERPROFILE", "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH", "APPDATA",
@@ -340,6 +342,50 @@ class WindowsNative:
         user32.EnumWindows(visitor(visit), 0)
         return found
 
+    def stacked(self) -> list[tuple[str | None, tuple[int, int, int, int] | None]]:
+        """Every window that shows, front to back: (exe name, bounds in physical pixels)."""
+        if sys.platform != "win32":
+            raise ComputerUnavailable(MISSING_EXTRA)
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32")
+        dwmapi = ctypes.WinDLL("dwmapi")
+        visitor = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [visitor, wintypes.LPARAM]
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        dwmapi.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        found: list[tuple[str | None, tuple[int, int, int, int] | None]] = []
+
+        def visit(window: int, _: int) -> bool:
+            if not user32.IsWindowVisible(window) or user32.IsIconic(window):
+                return True
+            cloaked = wintypes.DWORD()  # other virtual desktops, suspended Store apps
+            dwmapi.DwmGetWindowAttribute(window, _DWMWA_CLOAKED, ctypes.byref(cloaked), 4)
+            if cloaked.value:
+                return True
+            # Without the invisible resize border that GetWindowRect includes.
+            rect = wintypes.RECT()
+            size = ctypes.sizeof(rect)
+            failed = dwmapi.DwmGetWindowAttribute(
+                window, _DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), size
+            )
+            width, height = rect.right - rect.left, rect.bottom - rect.top
+            if failed:
+                found.append((_process_name(window), None))
+            elif width > 0 and height > 0:
+                found.append((_process_name(window), (rect.left, rect.top, width, height)))
+            return True
+
+        if not user32.EnumWindows(visitor(visit), 0):
+            raise ComputerUnavailable("Não foi possível listar as janelas da tela.")
+        return found
+
     def activate(self, window: int) -> bool:
         if sys.platform != "win32":
             return False
@@ -392,6 +438,9 @@ class WindowsBackend:
     def window_owner_at(self, x: int, y: int) -> str | None:
         name = self._native.window_process_name_at(x, y)
         return None if name is None else str(name)
+
+    def screen_windows(self) -> list[ScreenWindow]:
+        return [ScreenWindow(owner, bounds) for owner, bounds in self._native.stacked()]
 
     def list_windows(self) -> list[WindowInfo]:
         return [
