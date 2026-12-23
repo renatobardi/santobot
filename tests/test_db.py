@@ -141,3 +141,19 @@ def test_the_trigger_migration_keeps_routines_runs_and_the_id_counter(tmp_path: 
     ).lastrowid
     assert added == 3
     new.close()
+
+
+def test_a_database_of_the_followups_gets_the_notice_preferences_next(tmp_path: Path) -> None:
+    versions = [migration.version for migration in available_migrations()]
+    assert versions == list(range(1, len(versions) + 1))  # none twice: the second would be skipped
+    before = tmp_path / "before"
+    before.mkdir()
+    for migration in available_migrations()[:7]:
+        (before / migration.path.name).write_bytes(migration.path.read_bytes())
+    Database.open(tmp_path / "s.db", migrations_dir=before).close()
+
+    new = Database.open(tmp_path / "s.db")
+    assert new.schema_version() == 8
+    assert new.query("SELECT proactive FROM agents") == []  # 0007
+    assert new.query("SELECT kind FROM notices_off") == []  # 0008
+    new.close()

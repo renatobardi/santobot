@@ -144,6 +144,20 @@ async def test_removing_categories_always_works(site: Site, clock: Clock) -> Non
     assert site.core.agents.categories("ana") == frozenset()
 
 
+async def test_turning_proactivity_off_always_works(site: Site, clock: Clock) -> None:
+    path = "/agents/ana/proactivity"
+    assert (await during_input(site, clock, path, {"proactive": "off"})).status == 200
+    assert not site.core.agents.get("ana").proactive
+
+
+async def test_turning_proactivity_on_waits(site: Site, clock: Clock) -> None:
+    site.core.set_proactive("ana", False)
+    for value in ("on", ["off", "on"], ["on", "off"], ""):
+        form: Form = {"proactive": value}
+        assert is_busy(await during_input(site, clock, "/agents/ana/proactivity", form)), value
+    assert not site.core.agents.get("ana").proactive
+
+
 # --- everything else waits ---------------------------------------------------------------------
 
 
@@ -187,6 +201,7 @@ async def test_allowing_waits(site: Site, clock: Clock) -> None:
         "/agents/ana/resume",
         "/agents/ana/memory",
         "/agents/ana/memory/1/delete",
+        "/agents/ana/followups/1/cancel",
         "/routines",
         "/routines/1/enable",
         "/routines/1/delete",

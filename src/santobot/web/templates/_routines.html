@@ -1,11 +1,11 @@
 {% import "_macros.html" as ui %}
 <div id="routines" class="stack">
-  <section id="lista-routines" class="card" aria-label="Lista de rotinas" {{ ui.refreshed("/routines", "routine.fired routine.finished routine.failed routine.timeout routine.missed routine.skipped routine.disabled") }}>
+  <section id="lista-routines" class="card" aria-label="Lista de rotinas" {{ ui.refreshed("/routines", "routine.fired routine.finished routine.failed routine.timeout routine.missed routine.skipped routine.disabled routine.followup_created routine.followup_cancelled routine.followup_missed") }}>
   {% if rows %}
     <ul class="rows">
     {% for routine, runs in rows %}
       <li>
-        <span class="row-main"><strong>{{ routine.name }}</strong> <span class="muted">· {{ names.get(routine.agent_id, routine.agent_id) }}</span></span>
+        <span class="row-main"><strong>{{ routine.name }}</strong> <span class="muted">· {{ names.get(routine.agent_id, routine.agent_id) }}{% if routine.origin is not none %} · criada pelo agente{% endif %}</span></span>
         <span class="tag{% if routine.enabled %} live{% endif %}">{{ "Ativa" if routine.enabled else "Desativada" }}</span>
         <span class="row-side">
           <form {{ ui.posts("/routines/" ~ routine.id ~ ("/disable" if routine.enabled else "/enable"), "routines") }}>
