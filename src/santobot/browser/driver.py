@@ -75,6 +75,10 @@ _GONE = (
     "the selected tab was closed by its page: list them with santo_browser_tabs and choose one "
     "with santo_browser_tab_select"
 )
+# The origin of a blank page that nobody's document made: one with another origin was made, and
+# may have been written into, by a document of that one, whatever its address says.
+_OPAQUE = "://"
+_ANOTHERS = "the blank page was made by another site: it was cleared and nothing of it was read"
 _ERROR_PAGE = re.compile("chrome-error:")  # where Chrome goes when a request fails
 _MOVED = "the page moved to another site since the previous step: nothing was done"
 _BACK = (
@@ -1000,7 +1004,7 @@ class BrowserSession:
         return any(look is not False for look in looks)
 
     async def _in_place(self, tab: Tab) -> bool:
-        """Whether the tab is on a blank page of ours, or on a document in scope."""
+        """Whether the tab is on a blank page nobody else made, or on a document in scope."""
         assert self._browser is not None
         try:
             await _bounded(tab.cdp.send("Page.stopLoading"))
@@ -1008,8 +1012,8 @@ class BrowserSession:
         except (self._browser.error, TimeoutError):
             return False
         url = str(frame["url"])
-        if url == "about:blank":
-            return True
+        if url == "about:blank":  # not one that any document made, approved or not
+            return str(frame["securityOrigin"]) == _OPAQUE
         return url.startswith(("http:", "https:")) and tab.refs.in_scope(frame)
 
     async def _replace(self, tab: Tab) -> None:
@@ -1331,6 +1335,9 @@ class BrowserSession:
         if url is None:
             url = str(self._page.url)
             if url == "about:blank":
+                if await self._blank_of_another(self._cdp):
+                    await self._blank()
+                    raise BrowserError(_ANOTHERS)
                 return
             if url.startswith("chrome-error:"):
                 await self._blank()
@@ -1344,6 +1351,12 @@ class BrowserSession:
         blocked = NavigationBlocked(url)
         blocked.tab = tab
         raise blocked
+
+    async def _blank_of_another(self, cdp: Any) -> bool:
+        """For a tab whose address is blank: whether a site out of scope made it."""
+        tree = await _bounded(cdp.send("Page.getFrameTree"))
+        origin = str(tree["frameTree"]["frame"]["securityOrigin"])
+        return origin != _OPAQUE and not self._frame_allowed(origin)
 
     def _check_site(self) -> None:
         held = held_site.get()
@@ -1660,6 +1673,8 @@ class BrowserSession:
                 context = self._browser_context()
                 if await tab.refs.survey(context, page, tab.cdp):
                     why = "a password is filled in"
+                elif str(page.url) == "about:blank" and await self._blank_of_another(tab.cdp):
+                    why = "outside the approved sites"  # its title was another site's
                 else:
                     shown = redact_url(str(page.url))
                     if len(shown) > _MAX_ADDRESS:
@@ -1823,7 +1838,9 @@ class BrowserSession:
                 frames = await asyncio.wait_for(frames_of(tab.cdp), self.tab_s)
             if frame in frames:
                 info = frames[frame][1]
-                blank = frame == next(iter(frames)) and info["url"] == "about:blank"
+                # Blank and made by nobody: only the tools take a tab anywhere from there.
+                main = frame == next(iter(frames))
+                blank = main and info["url"] == "about:blank" and info["securityOrigin"] == _OPAQUE
                 return blank or tab.refs.in_scope(info)
         with contextlib.suppress(self._browser.error, TimeoutError):  # a process of its own
             targets = await _bounded(browser.send("Target.getTargets"))

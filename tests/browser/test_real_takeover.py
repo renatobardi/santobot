@@ -540,3 +540,73 @@ async def test_no_page_is_changed_to_mark_what_was_typed(
         await page.locator(field).press_sequentially("123456")
     attributes = "es => es.map(e => e.getAttribute('autocomplete'))"
     assert await page.eval_on_selector_all("input", attributes) == ["one-time-code", None]
+
+
+async def test_a_blank_page_another_site_wrote_into_at_the_hand_back_is_not_kept(
+    session: BrowserSession, web: site.Web, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An off-scope popup blanks its approved opener once that one was already looked at."""
+    web.pages["/"] = "<title>Home</title><button onclick=\"window.open('{other}/pop')\">o</button>"
+    web.pages["/pop"] = "<title>Pop</title>"
+    await session.goto(web.ok("/"))
+    page = await person_takes(session)
+    async with page.context.expect_page() as popped:
+        await page.click("button")
+    popup = await popped.value
+    await popup.wait_for_load_state()
+    reclaim = session._reclaim
+
+    async def then_the_popup_writes(tab: Any) -> bool:
+        kept = await reclaim(tab)
+        if tab.page is page:
+            await popup.evaluate("opener.location = 'about:blank'")
+            await popup.wait_for_function("opener.location.href === 'about:blank'")
+            await popup.evaluate(
+                "opener.document.title = 'MARKER'; opener.document.body.textContent = 'MARKER'"
+            )
+        return kept
+
+    monkeypatch.setattr(session, "_reclaim", then_the_popup_writes)
+    await gives_back(session)
+    seen = [await session.snapshot(), await session.tabs()]
+    assert "MARKER" not in f"{seen}", seen
+
+
+async def test_a_blank_page_of_another_site_is_not_read_in_ordinary_use(
+    real: BrowserSession, web: site.Web
+) -> None:
+    web.pages["/"] = "<title>Theirs</title><script>location = 'about:blank'</script>"
+    real.is_allowed = lambda url: True
+    await real.goto(web.other("/"))
+    page = pages(real)[0]
+    await page.wait_for_url("about:blank")
+    await page.evaluate("document.title = 'MARKER'; document.body.textContent = 'MARKER'")
+    real.is_allowed = lambda url: url_host(url) == "127.0.0.1"  # the blank one is localhost's
+    listed = (await real.tabs()).text
+    assert "MARKER" not in listed, listed
+    with pytest.raises(BrowserError, match="another site") as refused:
+        await real.snapshot()
+    assert "MARKER" not in str(refused.value)
+    seen = await real.snapshot()  # cleared: a blank page of our own
+    assert "MARKER" not in f"{seen}" and seen.url == "about:blank"
+
+
+async def test_a_blank_page_of_another_site_downloads_nothing(
+    tmp_path: Path, web: site.Web
+) -> None:
+    web.pages["/"] = "<title>Theirs</title><script>location = 'about:blank'</script>"
+    session, _, recorded = downloading(tmp_path)
+    try:
+        session.is_allowed = lambda url: True
+        await session.goto(web.other("/"))
+        page = pages(session)[0]
+        await page.wait_for_url("about:blank")
+        session.is_allowed = lambda url: url_host(url) == "127.0.0.1"
+        await page.evaluate(
+            "const a = document.createElement('a'); a.href = 'data:text/plain,x';"
+            "a.download = 'x.txt'; document.body.append(a); a.click()"
+        )
+        await until(lambda: recorded)
+        assert "browser.download_refused" in recorded[0], recorded
+    finally:
+        await session.close()
