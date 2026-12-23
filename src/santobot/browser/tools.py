@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from santobot.agents import AgentStore
 from santobot.audit import Audit
-from santobot.browser.batch import news_of_step, register_batch
+from santobot.browser.batch import register_batch, step_seen
 from santobot.browser.channels import detect_channel
 from santobot.browser.driver import (
     TABS_FULL,
@@ -26,6 +26,7 @@ from santobot.browser.driver import (
     BrowserUnavailable,
     NavigationBlocked,
     PageSnapshot,
+    site_of,
     url_host,
 )
 from santobot.computer.capture import png_size
@@ -169,7 +170,8 @@ class BrowserManager:
 
     async def open(self, agent_id: str, url: str) -> PageSnapshot:
         await self._approve(agent_id, url)
-        return await self._following(agent_id, self._session(agent_id), lambda s: s.goto(url))
+        session = self._session(agent_id)
+        return await self._following(agent_id, session, lambda s: s.goto(url), url)
 
     async def open_tab(self, agent_id: str, url: str) -> PageSnapshot:
         existing = self._sessions.get(agent_id)
@@ -177,7 +179,16 @@ class BrowserManager:
             raise ToolError(TABS_FULL)
         await self._approve(agent_id, url)
         session = self._session(agent_id)
-        return await self._following(agent_id, session, lambda s: s.tab_open(url))
+        return await self._following(agent_id, session, lambda s: s.tab_open(url), url)
+
+    def site(self, agent_id: str) -> str | None:
+        """The site the agent's selected tab is on, if it has one."""
+        session = self._sessions.get(agent_id)
+        return None if session is None else session.site
+
+    def leading_away(self, agent_id: str) -> bool:
+        session = self._sessions.get(agent_id)
+        return session is not None and session.leading_away
 
     async def on_page(self, agent_id: str, operation: _Operation) -> PageSnapshot:
         """Run ``operation`` on the page the agent already has open."""
@@ -280,12 +291,19 @@ class BrowserManager:
             self._audit.record("browser.popup_blocked", agent_id=agent_id, payload=payload)
 
     async def _following(
-        self, agent_id: str, session: BrowserSession, operation: _Operation
+        self, agent_id: str, session: BrowserSession, operation: _Operation, named: str = ""
     ) -> PageSnapshot:
-        """Run ``operation``; if it was led off scope, ask about that URL and go there once."""
+        """Run ``operation``; if it was led off scope, ask about that URL and go there once.
+
+        ``named`` is the address the operation itself asked for, if it did.
+        """
+        before = session.site
         try:
             return await operation(session)
         except NavigationBlocked as blocked:
+            step, there = step_seen.get(), site_of(blocked.url)
+            if step is not None and not (named and site_of(named) == there):
+                step.led(elsewhere=there != before)
             await self._approve(agent_id, blocked.url)
             try:
                 return await session.goto(blocked.url, blocked.tab)
@@ -408,8 +426,8 @@ def register_browser_tools(registry: ToolRegistry, manager: BrowserManager) -> N
             if not page.notes:
                 return shown
             news = "".join(f"\n[{note}]" for note in page.notes)
-            if (kept := news_of_step.get()) is not None:
-                kept.append(news)
+            if (step := step_seen.get()) is not None:
+                step.news = news
             if isinstance(shown, ToolResult):
                 return replace(shown, text=shown.text + news)
             return shown + news

@@ -579,3 +579,11 @@ async def test_an_interruption_after_the_last_step_says_why_there_is_no_snapshot
     result, _ = await (await app.start(OPEN, step("reload")))
     assert str(result).startswith("All 2 steps ran.")
     assert str(result).endswith("no snapshot of the selected tab: the agent was paused")
+
+
+async def test_opening_an_address_that_ends_on_another_site_stops_the_batch(app: App) -> None:
+    app.core.add_rule(app.agent, "allow", "Browser(domain:b.example)")
+    app.world.redirects[A] = B
+    result, _ = await (await app.start(OPEN, step("key", key="Enter")))
+    assert str(result).startswith("Stopped after step 1: ")
+    assert "key Enter" not in app.world.log

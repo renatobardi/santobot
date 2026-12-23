@@ -130,6 +130,14 @@ def site() -> Iterator[Site]:
                 "<button id=other onclick=\"out.textContent='pressed'\">Other</button>"
                 "<p id=out></p>"
             )
+            pages["/drifts"] = (
+                "<title>Drifts</title><input aria-label=Here oninput=\"fetch('/typed-here')\">"
+                f"<script>setTimeout(()=>location.href='{state.other('/arrived')}',2500)</script>"
+            )
+            pages["/arrived"] = (
+                "<title>Arrived</title><input id=late aria-label=Late"
+                " oninput=\"fetch('/typed')\"><a href=/arrived?again>again</a>"
+            )
             pages["/leaves"] = (
                 "<title>Leaves</title><script>setTimeout(()=>"
                 f"location.href='{state.other('/landing')}',1000)</script>"
@@ -2686,3 +2694,93 @@ async def test_the_session_says_whether_its_window_is_still_there(
     for page in _pages(session):
         await page.close()  # as the person does
     assert not session.alive
+
+
+# A page that leads elsewhere must not get the rest of a batch.
+
+
+async def _drifting(site: Site, batched: App, mode: str, approved: bool) -> list[dict[str, Any]]:
+    """The first steps of a batch that ends on a page about to move to another site."""
+    batched.core.set_mode(batched.agent, mode)
+    first: list[dict[str, Any]] = []
+    if approved:  # visited: the browser goes there without asking again
+        batched.core.add_rule(batched.agent, "allow", "Browser(domain:localhost)")
+        first.append(step("open", url=site.other("/arrived")))
+    return [*first, step("open", url=site.ok("/drifts"))]
+
+
+async def _settled(call: asyncio.Task[Any], batched: App) -> str:
+    """The answer of the batch; what it still asks is approved, and told apart."""
+    asked = ""
+    async with asyncio.timeout(60):
+        while not call.done():
+            for row in batched.core.approvals.pending():
+                asked += f"[asked {row.title}]"
+                batched.answer(row)
+            await asyncio.sleep(0.05)
+    result, _ = await call
+    return asked + str(result)
+
+
+@pytest.mark.parametrize("approved", [True, False], ids=["approved", "unapproved"])
+@pytest.mark.parametrize("mode", ["ask", "full"])
+async def test_a_page_that_moved_while_a_step_waited_is_not_acted_on(
+    site: Site, batched: App, mode: str, approved: bool
+) -> None:
+    steps = await _drifting(site, batched, mode, approved)
+    batched.core.add_rule(batched.agent, "ask", "Mcp(mcp__santobot__santo_browser_type)")
+    typing = step("type", selector="input", text="secret plan")
+    call = await batched.start(*steps, typing, step("key", key="Enter"))
+    row = await batched.pending()
+    session = batched.core.browser._sessions[batched.agent]
+    async with asyncio.timeout(20):
+        while "drifts" in session._page.url and not session._selected.blocked:  # noqa: ASYNC110
+            await asyncio.sleep(0.05)
+    batched.answer(row)
+    text = await _settled(call, batched)
+    assert f"step {len(steps) + 1} santo_browser_type: failed" in text
+    assert "moved to another site" in text and "1 step(s) not run" in text
+    assert "asked" not in text  # nobody is asked to follow the page
+    assert not any(hit.endswith("/typed") for hit in site.hits)
+
+
+@pytest.mark.parametrize("mode", ["ask", "full"])
+async def test_a_page_that_moves_while_a_step_looks_for_its_element(
+    site: Site, batched: App, mode: str
+) -> None:
+    steps = await _drifting(site, batched, mode, approved=True)
+    typing = step("type", selector="#late", text="secret plan")  # only the other site has it
+    text = await _settled(await batched.start(*steps, typing, step("reload")), batched)
+    assert "santo_browser_type: failed" in text and "moved to another site" in text
+    assert not any(hit.endswith("/typed") for hit in site.hits)
+
+
+@pytest.mark.parametrize("approved", [True, False], ids=["approved", "unapproved"])
+@pytest.mark.parametrize("mode", ["ask", "full"])
+async def test_a_page_that_moves_during_a_step_stops_the_batch(
+    site: Site, batched: App, mode: str, approved: bool
+) -> None:
+    steps = await _drifting(site, batched, mode, approved)
+    waiting = step("wait", text="not on any page", timeout_s=6)
+    if approved:
+        waiting = step("wait", selector="#late")
+    typing = step("type", selector="input", text="secret plan")
+    text = await _settled(await batched.start(*steps, waiting, typing), batched)
+    assert "1 step(s) not run" in text and "another site" in text
+    assert "santo_browser_type" not in text
+    if not approved:
+        assert "the action of this step may not have happened" in text
+    assert not any(hit.endswith("/typed") for hit in site.hits)
+
+
+@pytest.mark.parametrize("visited", [True, False])
+async def test_a_step_that_leads_to_another_site_is_the_last(
+    site: Site, batched: App, visited: bool
+) -> None:
+    batched.core.add_rule(batched.agent, "allow", "Browser(domain:localhost)")
+    first = [step("open", url=site.other("/arrived"))] if visited else []
+    steps = [*first, step("open", url=site.ok("/")), step("click", selector="#out")]
+    text = await _settled(await batched.start(*steps, step("reload")), batched)
+    assert f"Stopped after step {len(steps)}: " in text and "1 step(s) not run" in text
+    assert ("may not have happened" in text) is not visited
+    assert "snapshot of the selected tab" in text  # where it is now can be read
