@@ -268,6 +268,7 @@ def site() -> Iterator[Site]:
                 "root.innerHTML='<button><span>Hidden</span></button>';"
                 "root.querySelector('button').onclick=()=>n.textContent++</script>"
             )
+            pages["/removable"] = "<title>Removable</title><iframe src=/pressme></iframe>"
             pages["/sandbox"] = "<iframe sandbox srcdoc='<p>Boxed</p>'></iframe>"
             pages["/shadowframe"] = (
                 "<div id=h></div><script>h.attachShadow({mode:'closed'}).innerHTML="
@@ -2066,3 +2067,38 @@ async def test_a_doubtful_press_says_it_may_have_happened(
     _after_the_hit_test(session, "f.style.display = 'block'")
     with pytest.raises(BrowserError, match=r"may already have happened.*do not repeat it blindly"):
         await session.click("#b")
+
+
+# --- only a real navigation explains a press that nothing can confirm --------------------------
+
+
+@pytest.mark.parametrize("by", ["click", "key"])
+async def test_a_frame_removed_after_a_press_does_not_pass_for_a_navigation(
+    site: Site, session: BrowserSession, by: str
+) -> None:
+    await session.goto(site.ok("/removable"))
+    ref = _ref((await session.accessibility_tree()).text, "button", "Press")
+    assert session._page is not None and session._cdp is not None
+    page, cdp = session._page, session._cdp
+    send, press = cdp.send, page.keyboard.press
+    remove = "() => document.querySelector('iframe').remove()"
+
+    async def removing(method: str, params: Any = None) -> Any:
+        answer = await send(method, params)
+        if method == "Input.dispatchMouseEvent" and params["type"] == "mouseReleased":
+            await page.evaluate(remove)
+        return answer
+
+    async def removing_key(key: str) -> None:
+        await press(key)
+        await page.evaluate(remove)
+
+    if by == "click":
+        cdp.send = removing
+        with pytest.raises(BrowserError, match=_ELSEWHERE):
+            await session.click_ref(ref)
+    else:
+        await page.frames[1].focus("button")
+        page.keyboard.press = removing_key
+        with pytest.raises(BrowserError, match=_ELSEWHERE):
+            await session.press_key("Enter")

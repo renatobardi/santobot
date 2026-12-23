@@ -726,12 +726,15 @@ class References:
                 only = ", ".join(sorted(leaving))
                 raise RefError(f"{TYPED_BY_PERSON}: only {only} there")
             target = _Target(session, frame, loader, node["backendNodeId"], "", "")
+            top = await self._top_loader(cdp)
             await self._call(target, element, _HEAR_KEYS)
             if not await self._call(target, element, _FOCUSED):
                 raise RefError("the focus moved: try again")
             await send()
             count = len(key.split("+"))  # the modifiers are keys too
-            await self._require_heard(target, element, _HEARD_KEYS, "the focused element", count)
+            await self._require_heard(
+                target, element, _HEARD_KEYS, "the focused element", (cdp, top), count
+            )
         finally:
             await _detach(sessions)
 
@@ -803,14 +806,14 @@ class References:
         target, element, world, node = await self._resolve(ref)
         if _properties(node).get("disabled"):
             raise RefError(f"element {ref} is disabled")
-        await self._press(target, element, world, f"element {ref}")
+        await self._press(target, element, world, f"element {ref}", self._main)
 
     async def click_element(self, cdp: Any, element: Any) -> None:
         """Click a Playwright element of the top document, as ``click`` does by reference."""
         target, found, world = await self._adopt(cdp, element)
-        await self._press(target, found, world, "the element")
+        await self._press(target, found, world, "the element", cdp)
 
-    async def _press(self, target: _Target, element: str, world: int, name: str) -> None:
+    async def _press(self, target: _Target, element: str, world: int, name: str, main: Any) -> None:
         """Press the mouse on the middle of the element, only if it is what is there.
 
         Never on a frame, or an element owning one: the press would go to the frame's document.
@@ -830,6 +833,7 @@ class References:
             view = (await cdp.send("Page.getLayoutMetrics"))["cssVisualViewport"]
             point = {"x": int(x + view["pageX"]), "y": int(y + view["pageY"])}
             within = await self._within(target)
+            top = await self._top_loader(main)
             await self._call(target, element, _HEAR_PRESS)
             hit = await cdp.send("DOM.getNodeForLocation", point)
         except Exception as error:
@@ -841,22 +845,46 @@ class References:
             cdp.send("Input.dispatchMouseEvent", {"type": "mousePressed", **click}),
             cdp.send("Input.dispatchMouseEvent", {"type": "mouseReleased", **click}),
         )
-        await self._require_heard(target, element, _HEARD_PRESS, name)
+        await self._require_heard(target, element, _HEARD_PRESS, name, (main, top))
+
+    async def _top_loader(self, main: Any) -> str:
+        return str(next(iter((await _frames(main)).values()))[1]["loaderId"])
 
     async def _require_heard(
-        self, target: _Target, element: str, script: str, name: str, *values: object
+        self,
+        target: _Target,
+        element: str,
+        script: str,
+        name: str,
+        top: tuple[Any, str],
+        *values: object,
     ) -> None:
+        """``top`` is the top page's session and the loader it had before the press."""
         try:
             heard = await self._call(target, element, script, values=values)
-        except Exception:  # the press took the page somewhere else, its documents with it
+        except Exception:  # its document is gone: fine only if something navigated
+            heard = None
+        if heard is True or (heard is None and await self._navigated(target, *top)):
             return
-        if heard is False:
-            self._doubtful = True
-            raise RefError(
-                f"the press may have landed elsewhere than on {name}. What it was meant to do "
-                "may already have happened: do not repeat it blindly. Nothing more is pressed "
-                "until a new santo_browser_snapshot"
-            )
+        self._doubtful = True
+        raise RefError(
+            f"the press may have landed elsewhere than on {name}. What it was meant to do "
+            "may already have happened: do not repeat it blindly. Nothing more is pressed "
+            "until a new santo_browser_snapshot"
+        )
+
+    async def _navigated(self, target: _Target, main: Any, loader: str) -> bool:
+        """Whether the top page, or the target's frame, has a new document.
+
+        A frame that is simply gone does not count: a page can remove one to hide a press.
+        """
+        try:
+            if await self._top_loader(main) != loader:
+                return True
+            found = (await _frames(target.cdp)).get(target.frame)
+        except Exception:  # nothing can be asked any more
+            return False
+        return found is not None and found[1]["loaderId"] != target.loader
 
     async def _within(self, target: _Target) -> set[int]:
         """The element and what is inside it, frames and what hangs from them left out."""
@@ -885,16 +913,24 @@ class References:
 
     async def set_checked(self, ref: str, checked: bool) -> None:
         target, element, world, _ = await self._resolve(ref)
-        await self._check_box(target, element, element, world, checked, f"element {ref}")
+        name = f"element {ref}"
+        await self._check_box(target, element, element, world, checked, name, self._main)
 
     async def check_element(self, cdp: Any, element: Any, checked: bool) -> None:
         """``set_checked`` by a Playwright element, which may be the box's label."""
         target, found, world = await self._adopt(cdp, element)
         box = await self._field(target, found)
-        await self._check_box(target, found, box, world, checked, "the element")
+        await self._check_box(target, found, box, world, checked, "the element", cdp)
 
     async def _check_box(
-        self, target: _Target, pressed: str, box: str, world: int, checked: bool, name: str
+        self,
+        target: _Target,
+        pressed: str,
+        box: str,
+        world: int,
+        checked: bool,
+        name: str,
+        main: Any,
     ) -> None:
         state = await self._call(target, box, _CHECKED)
         if state is None:
@@ -903,7 +939,7 @@ class References:
             return
         if not checked and await self._call(target, box, _IS_RADIO):
             raise RefError(f"{name} is a radio button: check another one instead")
-        await self._press(target, pressed, world, name)
+        await self._press(target, pressed, world, name, main)
         if await self._call(target, box, _CHECKED) is not checked:
             raise RefError(f"clicking {name} did not change it")
 
