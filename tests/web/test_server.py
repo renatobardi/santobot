@@ -192,6 +192,7 @@ def test_the_real_command_ends_well_on_signals(tmp_path: Path, name: str, backgr
         process.wait()
     assert (process.returncode, out, err) == (0, "", "")
     assert not (home / "santobot.db-wal").exists()  # the database was closed, not abandoned
+    assert not (home / "cli.json").exists()  # nor the CLI credential
 
 
 async def test_the_test_site_cannot_start_the_real_devin(

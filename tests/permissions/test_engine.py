@@ -281,3 +281,155 @@ def test_shell_arguments_expand_powershell_variables(
 
     monkeypatch.setenv("SANTO_TEST_DIR", "/somewhere")
     assert "/somewhere/x" in _shell_arguments("cat $env:SANTO_TEST_DIR/x", tmp_path)
+
+
+# SantoBot's own command line: it sends requests as the person, so no mode and no rule releases it
+
+_OWN = "O comando chama o próprio SantoBot: pode enviar pedidos em seu nome."
+_EVERY_MODE = [M.ASK, M.ACCEPT_EDITS, M.SMART, M.FULL_SANDBOX, M.FULL]
+
+
+@pytest.mark.parametrize("mode", _EVERY_MODE)
+@pytest.mark.parametrize(
+    "command",
+    [
+        'santobot run ana "x"',
+        "/usr/local/bin/santobot agents",
+        'python -m santobot run ana "x"',
+        "python3 -msantobot agents",
+        ".venv/bin/python3.12 -I -m santobot agents",
+        "py -Im santobot agents",
+        'FOO=1 santobot run ana "x"',
+        'true && santobot run ana "x"',
+        "ls; santobot agents | head",
+        "santobot.exe agents",
+        "SantoBot.EXE agents",
+        r"C:\venv\Scripts\santobot.exe agents",
+        '"C:\\Program Files\\SantoBot\\santobot.exe" agents',
+        "env santobot agents",
+        "nohup santobot run ana x",
+        "bash -c 'santobot run ana x'",
+        "san''tobot agents",
+        # lines that cannot be read: the name of the program is enough
+        "santobot run ana x > out.txt",
+        "echo $(santobot agents)",
+        "time santobot agents",
+        "(python -m santobot agents)",
+        # project runners
+        "uv run santobot agents",
+        "uv run python -m santobot agents",
+        "uv run -m santobot agents",
+        "uv run --with requests santobot agents",
+        "uv run .venv/bin/santobot agents",
+        "uvx santobot agents",
+        "poetry run santobot agents",
+        "pipx run santobot==0.1.0 agents",
+        "pdm run santobot agents",
+        "hatch run santobot agents",
+        "rye run santobot agents",
+        "uv run bash -c 'santobot agents'",
+        # Windows shells and launchers
+        'cmd /c "santobot agents"',
+        "cmd.exe /c santobot.exe agents",
+        r"C:\Windows\System32\cmd.exe /c santobot agents",
+        "powershell -Command santobot agents",
+        'pwsh -c "santobot run ana x"',
+        "start santobot agents",
+        # a glob as the program: the line cannot be read
+        "/bin/santo*ot agents",
+        "santo?ot agents",
+        # reproduced by the security review
+        """python -c "from santobot.cli import main; main(['agents'])\"""",
+        """python3 -Ic "import subprocess; subprocess.run(['santobot', 'agents'])\"""",
+        "python - <<EOF\nfrom santobot import cli\nEOF",
+        """node -e "require('child_process').execSync('santobot agents')\"""",
+        """osascript -e 'do shell script "santobot agents"'""",
+        "coverage run -m santobot agents",
+        "pypy3 -m santobot agents",
+        "mytool -m santobot agents",
+        r"find . -maxdepth 0 -exec santobot agents \;",
+        "caffeinate santobot agents",
+        "arch -arm64 santobot agents",
+        "watch -n 2 santobot agents",
+        "script -q /dev/null santobot agents",
+        "tmux new-session -d santobot agents",
+        "tmux new -d 'santobot agents'",
+        "conda run santobot agents",
+        "/x/bin/s* agents",
+        "santo{bot,} agents",
+        "bash -c '/x/bin/santo*ot agents'",
+        "santo^bot agents",
+        "call santobot agents",
+        'forfiles /c "santobot agents"',
+        "santobot.cmd agents",
+        "santobot.bat agents",
+        "Start-Process santobot",
+        "Start-Process -FilePath santobot -ArgumentList agents",
+        'iex "santobot agents"',
+        "santo`bot agents",
+        'bash.exe -c "santobot agents"',
+        "env.exe santobot agents",
+        "wsl santobot agents",
+        "wsl -- santobot agents",
+        "ssh localhost santobot agents",
+        "ssh -p 22 me@host santobot agents",
+        "sudo -u bob -E santobot agents",
+        "doas -u bob santobot agents",
+    ],
+)
+def test_santobots_own_command_line_needs_the_person(ws: Path, command: str, mode: M) -> None:
+    a = agent(ws, mode, categories=("shell_read", "build_test"), allow=("Exec(santobot)",))
+    org = OrgPolicy(allow=r("Exec(santobot)", "Exec(*)"))
+    decision = decide(Action(K.EXEC, command), a, org)
+    assert (decision.effect, decision.reason) == (Effect.ASK, _OWN)
+
+
+@pytest.mark.parametrize("mode", _EVERY_MODE)
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat docs/santobot.md",
+        "git log --grep santobot",
+        "echo santobot",
+        "pip show santobot",
+        "python -m pip show santobot",
+        "python -m pytest tests/santobot",
+        'grep -rn "santobot run" README.md',
+        "cat src/santobot/cli.py > copia.py",
+        "env | grep SANTOBOT_HOME",
+        "uv run pytest",
+        "poetry run ruff check",
+        "uv run mypy src/santobot",
+        "uv pip show santobot",
+        "cmd /c type docs/santobot.md",
+        # the name as an argument of an ordinary program, or a glob that runs nothing
+        "cd /Users/x/Projects/santobot && uv run pytest 2>&1 | tail",
+        "grep -rn santobot src 2>/dev/null",
+        "(cd santobot && ls)",
+        "uv run pytest -k santobot",
+        "rm -rf /tmp/*bot > x",
+        "python -c 'print(1)'",
+        """python -c "open('docs/santobot.md')\"""",
+        "git commit -m 'santobot: fix'",
+        "find . -name santobot",
+        "ls s*",
+        "tmux new -s santobot",
+        "ssh host ls santobot",
+        "sudo -u santobot ls",
+    ],
+)
+def test_only_mentioning_santobot_is_not_calling_it(ws: Path, command: str, mode: M) -> None:
+    assert decide(Action(K.EXEC, command), agent(ws, mode), OrgPolicy()).reason != _OWN
+    check(decide(Action(K.EXEC, command), agent(ws, M.FULL), OrgPolicy()), Effect.ALLOW)
+
+
+def test_an_allowed_interpreter_does_not_release_santobot(ws: Path) -> None:
+    a = agent(ws, allow=("Exec(python *)",))
+    check(decide(Action(K.EXEC, "python -c 'print(1)'"), a, OrgPolicy()), Effect.ALLOW)
+    line = 'python -c "from santobot.cli import main"'
+    assert decide(Action(K.EXEC, line), a, OrgPolicy()).reason == _OWN
+
+
+def test_a_deny_rule_still_beats_asking_about_santobot(ws: Path) -> None:
+    a = agent(ws, M.FULL, deny=("Exec(santobot)",))
+    check(decide(Action(K.EXEC, "santobot agents"), a, OrgPolicy()), Effect.DENY)

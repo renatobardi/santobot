@@ -3,8 +3,10 @@
 Other sites open in the user's browser, other programs on the machine and the browser that an
 agent drives can all reach 127.0.0.1. Only the first browser to open the link printed in the
 terminal gets in, and only our own pages may read or change anything. The MCP bridge has its own
-tokens, valid under ``/bridge/`` and nowhere else. A webhook (``POST /hooks/<id>``) needs no
-session: its route checks the routine's own token, and no web page may call it.
+tokens, valid under ``/bridge/`` and nowhere else; so does the CLI, under ``/api/v1/``, where no
+session counts and which is closed unless the person asked for scripts. A webhook
+(``POST /hooks/<id>``) needs no session: its route checks the routine's own token, and no web page
+may call it.
 
 The session cookie proves little: browsers send it to every port of this machine, so a server
 started by an agent may hold it. What it cannot hold is the CSRF token, which leaves here once,
@@ -59,6 +61,7 @@ class Keys:
     launch: str = field(default_factory=_secret)  # in the printed link; works once
     session: str = field(default_factory=_secret)  # in the cookie
     csrf: str = field(default_factory=_secret)  # in app.js's storage, sent as a header
+    cli: str = field(default_factory=_secret)  # in the credential file, for the CLI
 
 
 class _TooLarge(Exception):
@@ -74,6 +77,7 @@ class Guard:
         *,
         keys: Keys,
         port: int,
+        scripts: bool,
         agent_for: Callable[[str], str | None],
         unauthorized: Callable[[Request], Response],
         shell: Callable[[Request], Response],
@@ -81,6 +85,7 @@ class Guard:
         self._app = app
         self._keys = keys
         self._launched = False
+        self._scripts = scripts  # off: ``/api/v1/`` is closed to every token
         self._hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
         self._origins = tuple(f"http://{host}" for host in self._hosts)
         self._agent_for = agent_for
@@ -140,6 +145,15 @@ class Guard:
                 return _plain("Não autorizado.", 401)
             request.state.agent_id = agent_id
             return None
+        if path.startswith("/api/v1/"):
+            # A script sends no Origin: whatever does is a web page, and none may come here.
+            if "origin" in headers:
+                return _plain("Origem não permitida.", 403)
+            # The client asks this first, to learn who is there before it sends the token.
+            hello = path == "/api/v1/hello" and request.method == "GET"
+            if self._scripts and (hello or _same(_bearer(headers), self._keys.cli)):
+                return None
+            return _plain("Não autorizado.", 401)
 
         has_session = any(
             _same(candidate, self._keys.session)

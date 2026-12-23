@@ -48,6 +48,55 @@ tarefas delegadas, auditoria e o doctor.
 Dados ficam em `~/.santobot` (ou `SANTOBOT_HOME`): `santobot.db`, perfis de navegador, capturas de
 tela e a configuração do Devin de cada agente.
 
+## Uso por scripts
+
+Desligado por padrão. Só com `santobot serve --scripts` um script desta máquina pode enviar pedidos
+**em seu nome** — e, portanto, um agente em modo "Total (perigoso)" também pode. Deixe a flag fora
+a menos que precise dela.
+
+Com ela, outro terminal, um script ou um atalho pode pedir coisas a um agente:
+`santobot agents`, `santobot run <agente> "<pedido>"`, `santobot status <pedido>`,
+`santobot routine list [<agente>]`, `santobot routine run <id>` e `santobot approvals`. Todos aceitam
+`--json`.
+
+Pedir e esperar o resultado num script de build (`-` lê o pedido da entrada padrão):
+
+```bash
+git log -20 --oneline | santobot run redator - --wait > notas.md
+```
+
+O que vem pela entrada padrão vai como **palavra sua**, sem marca de dado não confiável: não canalize
+texto que você não escreveu (mensagens de commit de outras pessoas, por exemplo) para um agente com
+permissões amplas. E um pedido passado como argumento aparece para outros usuários da máquina na
+lista de processos: use `-` para o que for privado.
+
+Disparar uma rotina por um atalho do sistema (na fila do agente, responde o número do pedido):
+
+```bash
+santobot routine run 3
+```
+
+Com `--wait`, o progresso vai para a saída de erro (inclusive quando o pedido espera uma aprovação) e
+Ctrl+C para de esperar sem cancelar o pedido. Código de saída: `0` deu certo (no `status`, também
+enquanto o pedido está em andamento); `1` o pedido falhou ou foi cancelado (`run --wait` e
+`status`), a rotina falhou ao disparar, ou o SantoBot não pôde atender agora (rotina em execução,
+entrada sintética recente);
+`2` uso errado ou SantoBot parado; `130` Ctrl+C.
+
+Antes de mandar a credencial, o comando exige que o servidor prove que a conhece
+(`/api/v1/hello`): um programa que tenha ocupado a porta de um SantoBot encerrado não a recebe.
+
+O pedido entra como seu (origem `cli` na auditoria). A linha de comando não aprova, não muda
+permissões e não cria nem exclui nada. O `serve --scripts` grava a credencial em
+`~/.santobot/cli.json` (só o dono lê; no Windows vale a proteção da pasta) e a apaga ao sair; quem
+tem outro `SANTOBOT_HOME` ou usou `--home` precisa definir `SANTOBOT_HOME` também nos scripts.
+
+**Atenção:** um comando de agente que chama o SantoBot (`santobot …`, `python -m santobot`) pede a
+sua aprovação nas formas que o SantoBot reconhece, em qualquer modo, e nenhuma regra `allow` o
+libera. É uma ajuda, não uma barreira: um nome montado em variável, um script que o agente escreve e
+executa ou a leitura da credencial seguida de um pedido direto ao servidor passam — sem a trava de
+quem pode acordar quem. A proteção de verdade é `--scripts` ficar desligado, que é o padrão.
+
 ## Rotinas
 
 Disparam por relógio (intervalo, cron, uma vez) ou por acontecimento, sempre com o SantoBot aberto.
@@ -120,7 +169,9 @@ Regras usam a sintaxe do Devin (`Exec(git status)`, `Read(docs/**)`, `Write(**)`
 
 Em `smart`, `full` e `full_sandbox` o SantoBot manda o Devin consultar o app a cada comando de
 shell, para que os deny e a proteção de `~/.santobot` valham de verdade; quem decide é o motor de
-permissões, sem interromper você quando nada proíbe. Apertar permissões (novo deny/ask, tirar
+permissões, sem interromper você quando nada proíbe. Comando que chama o próprio SantoBot pede
+aprovação nas formas que o SantoBot reconhece, mesmo com regra `allow` (ver
+[Uso por scripts](#uso-por-scripts)). Apertar permissões (novo deny/ask, tirar
 allow, baixar o modo) cancela o turno em andamento.
 
 **Aprovar sempre**: num pedido pendente, além de aprovar, dá para criar na hora a regra `allow`

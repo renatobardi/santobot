@@ -96,7 +96,8 @@ ICON = "/favicon.ico"  # a file like those of /static: the same for everybody, n
 async def test_every_route_but_static_needs_the_session(site: Site) -> None:
     checked = 0
     for route in routes(site.app):
-        if route.path.startswith(("/static", "/hooks/")) or route.path == ICON:  # test_hooks.py
+        # /hooks/ and /api/ have no session: test_hooks.py, test_api.py
+        if route.path.startswith(("/static", "/hooks/", "/api/")) or route.path == ICON:
             continue
         for method in route.methods:
             reply = await site.raw(method, example(route.path), {"Origin": site.origin})
@@ -128,7 +129,8 @@ async def test_the_cookie_alone_reads_nothing(site: Site) -> None:
     paths = [
         example(route.path).replace("/ana", "/ana-secreta")
         for route in routes(site.app)
-        if "GET" in (getattr(route, "methods", None) or ()) and not route.path.startswith("/bridge")
+        if "GET" in (getattr(route, "methods", None) or ())
+        and not route.path.startswith(("/bridge", "/api/"))
         if route.path != ICON
     ]
     assert len(paths) > 8
@@ -205,7 +207,7 @@ async def test_every_mutating_route_needs_our_origin(site: Site) -> None:
         example(route.path)
         for route in routes(site.app)
         if set(getattr(route, "methods", None) or ()) - {"GET", "HEAD"}
-        and not route.path.startswith(("/bridge", "/hooks/"))  # test_hooks.py
+        and not route.path.startswith(("/bridge", "/hooks/", "/api/"))  # their own tests
     ]
     assert paths
     for path in paths:
