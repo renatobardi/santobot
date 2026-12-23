@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from playwright.async_api import Error
 
 from browser import web as site
 from browser.conftest import _channel
@@ -351,3 +353,73 @@ async def test_every_browser_tool_waits_while_the_person_has_it(app: App, web: s
         app.core.browser.control(app.agent).limit_s = 0.05
         for name, given in arguments.items():
             assert "still has the browser" in await turn.refused(name, **given), name
+
+
+@pytest.mark.parametrize("mode", ["ask", "full"])
+@pytest.mark.parametrize("by", ["itself", "its popup"])
+async def test_a_page_that_never_stops_navigating_tells_nothing_of_where_the_person_was(
+    app: App, web: site.Web, mode: str, by: str
+) -> None:
+    """Every 5 ms, so that some navigation falls into every gap of the hand-back."""
+    spin = f"setInterval(() => {{ %s = '{{other}}/{MARKER}' }}, 5)"
+    web.pages[f"/{MARKER}"] = f"<title>{MARKER}</title><script>{spin % 'location.href'}</script>"
+    web.pages["/opens"] = f"<title>Opens</title><script>{spin % 'opener.location.href'}</script>"
+    web.pages["/"] = (
+        "<title>Home</title><button onclick=\"window.open('{other}/opens')\">o</button>"
+    )
+    app.core.set_mode(app.agent, mode)
+    for _ in range(4):
+        async with Turn(app) as turn:
+            await turn.ok("open", url=web.ok("/"))
+            await app.core.browser.take_over(app.agent)
+            theirs = page(app.core, app.agent)
+            if by == "itself":
+                await theirs.goto(web.other(f"/{MARKER}"), wait_until="commit")
+            else:
+                async with theirs.context.expect_page():
+                    await theirs.click("button")
+            await asyncio.sleep(0.3)
+            before = app.core.audit.tail(limit=1)[0].id
+            await app.core.browser.hand_back(app.agent)
+            await asyncio.sleep(0.3)
+            answers = []
+            for name in ("tabs", "snapshot", "tabs"):
+                call = turn.start(name)
+                done, _ = await asyncio.wait({call}, timeout=10)
+                assert done, app.core.approvals.pending()  # a question only a person ends
+                answers.append(str(call.result()[0]))
+            told = "".join(answers)
+            assert MARKER not in told and "localhost" not in told, told
+            since = app.core.audit.list(after_id=before, limit=1000)
+            recorded = json.dumps([event.payload for event in since])
+            assert MARKER not in recorded and "localhost" not in recorded, recorded
+            assert app.core.browser._hosts[app.agent] <= {f"127.0.0.1:{web.port}"}
+
+
+async def test_nothing_that_an_off_scope_page_does_at_the_hand_back_is_kept(
+    app: App, web: site.Web
+) -> None:
+    web.pages["/loads"] = (
+        f"<a id=a href=/{MARKER}.txt>x</a><script>setInterval(() => {{ a.click();"
+        " confirm('hi') }, 5)</script>"
+    )
+    web.pages[f"/{MARKER}.txt"] = site.attachment(b"x", f"{MARKER}.txt")
+    web.pages["/"] = "<title>Home</title>"
+    async with Turn(app) as turn:
+        await turn.ok("open", url=web.ok("/"))
+        await app.core.browser.take_over(app.agent)
+        theirs = page(app.core, app.agent)
+
+        async def person_dismisses(dialog: Any) -> None:
+            with contextlib.suppress(Error):  # its page may be gone by then
+                await dialog.dismiss()
+
+        theirs.on("dialog", person_dismisses)
+        await theirs.goto(web.other("/loads"), wait_until="commit")
+        await asyncio.sleep(0.5)
+        before = app.core.audit.tail(limit=1)[0].id
+        await app.core.browser.hand_back(app.agent)
+        told = await turn.ok("downloads") + await turn.ok("tabs")
+        assert MARKER not in told and "localhost" not in told, told
+    since = app.core.audit.list(after_id=before, limit=1000)
+    assert "localhost" not in json.dumps([event.payload for event in since])

@@ -319,6 +319,7 @@ class Downloads:
         self._tasks: set[asyncio.Task[None]] = set()
         self._cdp: Any = None  # the session of the browser being watched
         self._lent = False  # the person has the browser: what they download is theirs
+        self._returning = False  # it is being taken back: what starts now is cancelled
         # request id -> address and the request it was redirected from
         self._requests: OrderedDict[str, tuple[str, str]] = OrderedDict()
 
@@ -344,7 +345,8 @@ class Downloads:
     ) -> None:
         """Take the downloads of the browser behind ``cdp``, which denied them until now."""
         watched = _Watched(cdp, error, source, allowed, forbidden, tell)
-        self._cdp, self._lent = cdp, False
+        self._cdp = cdp
+        self._lent = self._returning = False
         self._requests.clear()
         shutil.rmtree(self._partial, ignore_errors=True)
         ensure_private_dir(self._partial)
@@ -369,8 +371,12 @@ class Downloads:
         await self._cdp.send("Browser.setDownloadBehavior", behavior)
 
     async def reclaim(self) -> None:
+        """Ours again, and until ``resume`` whatever starts is cancelled, without a word."""
         await self._take_downloads()
-        self._lent = False  # after the answer: every event of theirs came before it
+        self._returning = True  # after the answer: every event of theirs came before it
+
+    def resume(self) -> None:
+        self._lent = self._returning = False
 
     async def _take_downloads(self) -> None:
         behavior = {"behavior": "allowAndName", "downloadPath": str(self._partial.resolve())}
@@ -434,9 +440,13 @@ class Downloads:
         return ""
 
     def _will_begin(self, watched: _Watched, event: Any) -> None:
-        if self._lent:
-            return
         guid = str(event["guid"])
+        if self._lent:
+            if self._returning:  # a page on its way to being closed: nothing is kept of it
+                task = asyncio.ensure_future(self._cancel_unseen(watched, guid))
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+            return
         running = self._running[guid] = _Running()
         called = safe_name(str(event.get("suggestedFilename", "")))
         name = inert_name(called)
@@ -451,6 +461,10 @@ class Downloads:
         )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    async def _cancel_unseen(self, watched: _Watched, guid: str) -> None:
+        with contextlib.suppress(watched.error):
+            await watched.cdp.send("Browser.cancelDownload", {"guid": guid})
 
     def _progress(self, event: Any) -> None:
         running = self._running.get(event["guid"])

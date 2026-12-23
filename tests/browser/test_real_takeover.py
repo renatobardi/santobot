@@ -116,12 +116,12 @@ async def test_the_person_goes_anywhere_and_the_agent_is_not_let_in_after(
     await page.goto(web.other("/theirs?code=MARKER"))  # a sign-in that passes elsewhere
     assert await page.title() == "Theirs MARKER"
     await gives_back(session)
-    assert page.url == "about:blank"
+    assert [p.url for p in pages(session)] == ["about:blank"]
     seen = await session.snapshot()
     assert "MARKER" not in f"{seen}" and "handed the browser back" in f"{seen.notes}"
     for move in (session.back, session.forward):  # no way back to where the person was
         assert "MARKER" not in f"{await move()}"
-    assert page.url == "about:blank"
+    assert pages(session)[0].url == "about:blank"
 
 
 async def test_a_page_still_loading_at_the_hand_back_does_not_arrive(
@@ -137,7 +137,7 @@ async def test_a_page_still_loading_at_the_hand_back_does_not_arrive(
     await gives_back(session)
     web.released.set()  # the server answers only now
     await asyncio.sleep(1)
-    assert "MARKER" not in await page.title()
+    assert "MARKER" not in await pages(session)[0].title()
     assert "MARKER" not in f"{await session.snapshot()}"
 
 
