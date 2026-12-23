@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, cast
 
 from santobot.computer.backend import (
@@ -30,6 +30,8 @@ from santobot.computer.backend import (
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _GA_ROOT = 2
 _SW_RESTORE = 9
+_FRAME_HOST = "applicationframehost.exe"
+_CORE_WINDOW = "Windows.UI.Core.CoreWindow"
 _DWMWA_EXTENDED_FRAME_BOUNDS, _DWMWA_CLOAKED = 9, 14
 LAUNCH_ENVIRONMENT = (
     "SystemRoot", "SystemDrive", "windir", "ComSpec", "PATH", "PATHEXT", "TEMP", "TMP",
@@ -86,6 +88,33 @@ def send_keys_sequence(key: str, modifiers: Sequence[str] = ()) -> str:
 
 
 def _process_name(window: int | None) -> str | None:
+    """Exe name of the application ``window`` shows, past the Store apps' frame host."""
+    return hosted_process(_own_process(window), lambda: _inner_windows(window))
+
+
+def _inner_windows(window: int | None) -> list[tuple[str, str | None]]:
+    """(class, process) of the windows inside ``window``."""
+    if sys.platform != "win32" or not window:
+        return []
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")
+    visitor = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, visitor, wintypes.LPARAM]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    found: list[tuple[str, str | None]] = []
+
+    def visit(child: int, _: int) -> bool:
+        kind = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(child, kind, len(kind))
+        found.append((kind.value, _own_process(child)))
+        return True
+
+    user32.EnumChildWindows(window, visitor(visit), 0)
+    return found
+
+
+def _own_process(window: int | None) -> str | None:
     """Exe name of the process that owns ``window``."""
     if sys.platform != "win32" or not window:
         return None
@@ -190,6 +219,30 @@ def resolve_executable(
     return None if mine is None else (mine, False)
 
 
+UNIDENTIFIED = "janela não identificada"
+
+
+def hosted_process(
+    process: str | None, children: Callable[[], Iterable[tuple[str, str | None]]]
+) -> str | None:
+    """The application a window shows, given the process of the window itself.
+
+    Calculator, Settings and other Store apps all live in the frame of one host process: the
+    application is the process of the ``CoreWindow`` inside it. ``None`` if that cannot be told.
+    ``children`` lists (class, process) of the windows inside.
+    """
+    if process is None or process.casefold() != _FRAME_HOST:
+        return process
+    inside = {name for kind, name in children() if kind == _CORE_WINDOW and name}
+    hosted = [name for name in inside if name.casefold() != _FRAME_HOST]
+    return hosted[0] if len(hosted) == 1 else None
+
+
+def owner_of(window: int, process: str | None) -> str | None:
+    """Who is under the pointer: a window of an unknown owner is somebody, never ``None``."""
+    return None if not window else process or UNIDENTIFIED
+
+
 def modifier_releases(held: Callable[[int], bool]) -> list[tuple[int, bool]]:
     """(virtual key, down) events that let go of every modifier ``held`` reports."""
     down = [key for key in _MODIFIER_KEYS if held(key)]
@@ -292,7 +345,8 @@ class WindowsNative:
         user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
         user32.GetAncestor.restype = wintypes.HWND
         window = user32.WindowFromPoint(wintypes.POINT(x, y))
-        return _process_name(user32.GetAncestor(window, _GA_ROOT) if window else None)
+        root = user32.GetAncestor(window, _GA_ROOT) if window else None
+        return owner_of(root or 0, _process_name(root))
 
     def executable(self, name: str) -> tuple[str, bool] | None:
         if sys.platform != "win32":

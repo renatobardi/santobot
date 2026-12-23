@@ -430,3 +430,54 @@ def test_screen_windows() -> None:
         ScreenWindow(None, (0, 0, 5, 5)),
         ScreenWindow("notepad.exe", None),
     ]
+
+
+# --- Store applications share one host process ----------------------------------------------------
+
+HOST, CORE = "ApplicationFrameHost.exe", "Windows.UI.Core.CoreWindow"
+
+
+@pytest.mark.parametrize(
+    ("process", "children", "expected"),
+    [
+        ("notepad.exe", [], "notepad.exe"),
+        (None, [], None),
+        (
+            HOST,
+            [("ApplicationFrameTitleBarWindow", HOST), (CORE, "CalculatorApp.exe")],
+            "CalculatorApp.exe",
+        ),
+        ("applicationframehost.EXE", [(CORE, "SystemSettings.exe")], "SystemSettings.exe"),
+        # When in doubt, nobody: never the host, or one approval would cover every app in it.
+        (HOST, [], None),
+        (HOST, [(CORE, None)], None),
+        (HOST, [(CORE, HOST)], None),
+        (HOST, [("Other", "CalculatorApp.exe")], None),
+        (HOST, [(CORE, "CalculatorApp.exe"), (CORE, "SystemSettings.exe")], None),
+    ],
+)
+def test_the_hosted_application_is_the_one_named(
+    process: str | None, children: list[tuple[str, str | None]], expected: str | None
+) -> None:
+    assert windows.hosted_process(process, lambda: children) == expected
+
+
+def test_what_cannot_be_named_is_never_clicked_listed_or_captured_as_an_app() -> None:
+    native = FakeNative()
+    native.under_pointer = windows.UNIDENTIFIED
+    native.process = None
+    backend = windows.WindowsBackend(native)
+    assert backend.window_owner_at(1, 2) == "janela não identificada"
+    with pytest.raises(ComputerUnavailable):
+        backend.frontmost_app()
+
+
+@pytest.mark.parametrize(
+    ("window", "process", "expected"),
+    [(0, None, None), (7, "a.exe", "a.exe"), (7, None, "janela não identificada")],
+)
+def test_a_window_whose_owner_is_unknown_is_not_nobody(
+    window: int, process: str | None, expected: str | None
+) -> None:
+    """``None`` would let a click through."""
+    assert windows.owner_of(window, process) == expected
