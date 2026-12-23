@@ -365,6 +365,12 @@ def test_santobots_own_command_line_needs_the_person(ws: Path, command: str, mod
         "uv run mypy src/santobot",
         "uv pip show santobot",
         "cmd /c type docs/santobot.md",
+        # the name as an argument of an ordinary program, or a glob that runs nothing
+        "cd /Users/x/Projects/santobot && uv run pytest 2>&1 | tail",
+        "grep -rn santobot src 2>/dev/null",
+        "(cd santobot && ls)",
+        "uv run pytest -k santobot",
+        "rm -rf /tmp/*bot > x",
     ],
 )
 def test_only_mentioning_santobot_is_not_calling_it(ws: Path, command: str, mode: M) -> None:

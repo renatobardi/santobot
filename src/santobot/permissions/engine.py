@@ -18,7 +18,6 @@ from santobot.permissions.rules import (
     Action,
     Rule,
     RuleKind,
-    calls_santobot,
     is_under,
     real_target,
     resolve_in_workspace,
@@ -26,6 +25,7 @@ from santobot.permissions.rules import (
     rule_matches,
     rule_may_be_bypassed,
 )
+from santobot.permissions.selfcall import calls_santobot
 from santobot.permissions.shell import split_commands
 
 _FULL_MODES = (PermissionMode.FULL, PermissionMode.FULL_SANDBOX)
