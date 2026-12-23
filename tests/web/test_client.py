@@ -294,7 +294,7 @@ async def assert_says_how_to_start(santobot: Run, *said: str) -> None:
     for argv in COMMANDS:
         code, out, err = await santobot(*argv)
         assert (code, out) == (2, ""), argv
-        for text in ("santobot serve", *said):
+        for text in ("santobot serve --scripts", "sem `--scripts`", *said):
             assert text in err, argv
 
 
@@ -356,7 +356,7 @@ async def test_the_real_server_and_no_proxy(
         monkeypatch.setenv(name, f"http://127.0.0.1:{free_port()}")
     home = tmp_path / "home"
     monkeypatch.setenv("SANTOBOT_HOME", str(home))
-    task, _ = await start(home, provider_factory=FakeDevin().factory)
+    task, _ = await start(home, provider_factory=FakeDevin().factory, scripts=True)
     assert await santobot("agents") == (0, "Nenhum agente.\n", "")
     await stop(task)
     assert "não está rodando" in (await santobot("agents"))[2]
@@ -368,10 +368,14 @@ def test_the_real_commands_as_processes(tmp_path: Path) -> None:
     home = tmp_path / "home"
     env = {**os.environ, "SANTOBOT_HOME": str(home), "PYTHONUNBUFFERED": "1"}
     command = [sys.executable, "-m", "santobot"]
-    serving = subprocess.Popen([*command, "serve"], stdout=subprocess.PIPE, text=True, env=env)
+    serving = subprocess.Popen(
+        [*command, "serve", "--scripts"], stdout=subprocess.PIPE, text=True, env=env
+    )
     try:
         assert serving.stdout is not None
         assert serving.stdout.readline().startswith("SantoBot em ")
+        assert "Ctrl-C" in serving.stdout.readline()
+        assert "em seu nome" in serving.stdout.readline()
         listed = subprocess.run(
             [*command, "agents"], capture_output=True, text=True, env=env, timeout=30
         )
@@ -382,4 +386,15 @@ def test_the_real_commands_as_processes(tmp_path: Path) -> None:
         serving.kill()
         serving.wait()
     gone = subprocess.run([*command, "agents"], capture_output=True, text=True, env=env, timeout=30)
-    assert gone.returncode == 2 and "santobot serve" in gone.stderr
+    assert gone.returncode == 2 and "santobot serve --scripts" in gone.stderr
+    assert not (home / "cli.json").exists()
+
+
+async def test_a_server_started_without_the_flag(
+    tmp_path: Path, santobot: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("SANTOBOT_HOME", str(home))
+    task, _ = await start(home, provider_factory=FakeDevin().factory)
+    await assert_says_how_to_start(santobot, "não está rodando")
+    await stop(task)

@@ -23,7 +23,7 @@ _MESSAGES = {
 }
 
 
-def create_app(core: Core, *, keys: Keys, port: int) -> FastAPI:
+def create_app(core: Core, *, keys: Keys, port: int, scripts: bool = False) -> FastAPI:
     # On Windows the registry may map these to text/plain, which `nosniff` then blocks.
     mimetypes.add_type("text/javascript", ".js")
     mimetypes.add_type("text/css", ".css")
@@ -55,6 +55,7 @@ def create_app(core: Core, *, keys: Keys, port: int) -> FastAPI:
         Guard,
         keys=keys,
         port=port,
+        scripts=scripts,
         agent_for=core.bridge_tokens.agent_for,
         unauthorized=routes_ui.unauthorized_page,
         shell=routes_ui.shell_page,

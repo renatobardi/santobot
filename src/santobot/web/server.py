@@ -60,6 +60,7 @@ class Running:
     url: str  # opens the UI, once
     token: str
     port: int
+    scripts: bool = False
 
 
 async def serve(
@@ -67,6 +68,7 @@ async def serve(
     *,
     command: Sequence[str] = ("devin",),
     open_browser: bool = False,
+    scripts: bool = False,
     provider_factory: ProviderFactory | None = None,
     ready: Callable[[Running], None] | None = None,
 ) -> None:
@@ -85,17 +87,20 @@ async def serve(
             keys = Keys()
             for secret in (keys.launch, keys.session, keys.csrf, keys.cli):
                 core.audit.add_secret(secret)
-            running = Running(f"http://127.0.0.1:{port}/?token={keys.launch}", keys.launch, port)
+            url = f"http://127.0.0.1:{port}/?token={keys.launch}"
+            running = Running(url, keys.launch, port, scripts)
 
             def started() -> None:
-                url = f"http://127.0.0.1:{port}"
-                credential.write(home, url=url, token=keys.cli)
+                if scripts:
+                    credential.write(home, url=f"http://127.0.0.1:{port}", token=keys.cli)
                 if ready is not None:
                     ready(running)
                 if open_browser:
                     webbrowser.open(running.url)
 
-            server = WebServer(create_app(core, keys=keys, port=port), on_started=started)
+            server = WebServer(
+                create_app(core, keys=keys, port=port, scripts=scripts), on_started=started
+            )
             await core.start()
             serving = asyncio.create_task(server.serve(sockets=[sock]))
             try:

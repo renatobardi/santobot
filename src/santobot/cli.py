@@ -25,7 +25,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command != "serve":
         return client.execute(args)
     with _termination_as_ctrl_c(), contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(serve(args.home or santobot_home(), open_browser=args.open, ready=_announce))
+        home = args.home or santobot_home()
+        asyncio.run(serve(home, open_browser=args.open, scripts=args.scripts, ready=_announce))
     return 0
 
 
@@ -43,6 +44,11 @@ def _parser() -> argparse.ArgumentParser:
         "--home", type=Path, metavar="PASTA", help="onde ficam os dados (padrão: ~/.santobot)"
     )
     serve_.add_argument("--open", action="store_true", help="abre o link no navegador")
+    serve_.add_argument(
+        "--scripts",
+        action="store_true",
+        help="aceita pedidos de scripts desta máquina (santobot run e afins)",
+    )
 
     doctor = commands.add_parser("doctor", help="verifica o que o SantoBot precisa nesta máquina")
     doctor.add_argument(
@@ -94,6 +100,12 @@ def _client_commands(commands: argparse._SubParsersAction[argparse.ArgumentParse
 def _announce(running: Running) -> None:
     print(f"SantoBot em {running.url}", flush=True)
     print("O link vale uma única vez. Ctrl-C encerra o SantoBot.", flush=True)
+    if running.scripts:
+        print(
+            "Atenção: scripts desta máquina podem enviar pedidos em seu nome, e um agente em modo "
+            "Total (perigoso) também.",
+            flush=True,
+        )
 
 
 @contextlib.contextmanager

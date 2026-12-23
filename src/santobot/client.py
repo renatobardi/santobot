@@ -31,7 +31,10 @@ _STATUS = {
     "failed": "falhou",
     "cancelled": "cancelado",
 }
-_START = "Inicie com `santobot serve` e tente de novo (com o mesmo SANTOBOT_HOME, se usar um)."
+_START = (
+    "Ele pode estar parado ou ter sido iniciado sem `--scripts`. Inicie com "
+    "`santobot serve --scripts` e tente de novo (com o mesmo SANTOBOT_HOME, se usar um)."
+)
 Data = dict[str, Any]
 
 

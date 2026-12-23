@@ -50,7 +50,11 @@ tela e a configuração do Devin de cada agente.
 
 ## Uso por scripts
 
-Com o `santobot serve` rodando, outro terminal, um script ou um atalho pode pedir coisas a um agente:
+Desligado por padrão. Só com `santobot serve --scripts` um script desta máquina pode enviar pedidos
+**em seu nome** — e, portanto, um agente em modo "Total (perigoso)" também pode. Deixe a flag fora
+a menos que precise dela.
+
+Com ela, outro terminal, um script ou um atalho pode pedir coisas a um agente:
 `santobot agents`, `santobot run <agente> "<pedido>"`, `santobot status <pedido>`,
 `santobot routine list [<agente>]`, `santobot routine run <id>` e `santobot approvals`. Todos aceitam
 `--json`.
@@ -73,8 +77,8 @@ cancelado ou o SantoBot não pôde atender agora (rotina em execução, entrada 
 `2` uso errado ou SantoBot parado; `130` Ctrl+C.
 
 O pedido entra como seu (origem `cli` na auditoria). A linha de comando não aprova, não muda
-permissões e não cria nem exclui nada. O `serve` grava a credencial em `~/.santobot/cli.json` (só o
-dono lê; no Windows vale a proteção da pasta) e a apaga ao sair; quem tem outro `SANTOBOT_HOME` ou
+permissões e não cria nem exclui nada. O `serve --scripts` grava a credencial em
+`~/.santobot/cli.json` (só o dono lê; no Windows vale a proteção da pasta) e a apaga ao sair; quem tem outro `SANTOBOT_HOME` ou
 usou `--home` precisa definir `SANTOBOT_HOME` também nos scripts.
 
 **Atenção:** um agente que pode rodar comandos sem perguntar (modos totais, ou uma regra que libere

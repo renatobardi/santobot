@@ -14,7 +14,7 @@ import pytest
 from fakes.fake_provider import FakeDevin, FakeProvider
 from santobot.web import quiet, server
 from santobot.web.auth import Keys
-from web import CLI, LAUNCH, SESSION, Reply, Site, eventually, fetch
+from web import CLI, LAUNCH, SESSION, Reply, Site, eventually, fetch, running_site
 from web.test_auth import routes
 from web.test_server import Browser, start, stop
 
@@ -309,7 +309,7 @@ async def test_the_token_is_in_no_response_log_or_audit(
     devin.script = leak
     home = tmp_path / "home"
     with caplog.at_level("DEBUG"):
-        task, running = await start(home, provider_factory=devin.factory)
+        task, running = await start(home, provider_factory=devin.factory, scripts=True)
         headers = {"Authorization": f"Bearer {keys.cli}"}
 
         async def call(method: str, path: str, body: bytes | None = None) -> Reply:
@@ -347,7 +347,7 @@ def credential(home: Path) -> dict[str, str]:
 
 async def test_serve_leaves_a_private_credential_and_takes_it_back(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    task, running = await start(home, provider_factory=FakeDevin().factory)
+    task, running = await start(home, provider_factory=FakeDevin().factory, scripts=True)
     stored = credential(home)
     assert stored["url"] == f"http://127.0.0.1:{running.port}"
     assert len(stored["token"]) >= 43 and stored["token"] not in running.url
@@ -367,8 +367,8 @@ async def test_serve_leaves_a_private_credential_and_takes_it_back(tmp_path: Pat
 
 async def test_stopping_an_older_serve_leaves_the_newer_credential(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    older, _ = await start(home, provider_factory=FakeDevin().factory)
-    newer, running = await start(home, provider_factory=FakeDevin().factory)
+    older, _ = await start(home, provider_factory=FakeDevin().factory, scripts=True)
+    newer, running = await start(home, provider_factory=FakeDevin().factory, scripts=True)
     await stop(older)
     assert credential(home)["url"] == f"http://127.0.0.1:{running.port}"
     await stop(newer)
@@ -377,7 +377,7 @@ async def test_stopping_an_older_serve_leaves_the_newer_credential(tmp_path: Pat
 
 async def test_a_missing_credential_does_not_block_the_stop(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    task, _ = await start(home, provider_factory=FakeDevin().factory)
+    task, _ = await start(home, provider_factory=FakeDevin().factory, scripts=True)
     (home / "cli.json").unlink()
     await stop(task)
 
@@ -390,3 +390,28 @@ async def test_a_missing_thing_is_named(site: Site, ana: None) -> None:
     ):
         reply = await site.raw(method, f"/api/v1{path}", BEARER)
         assert (reply.status, reply.text) == (404, said), path
+
+
+# --- only for who asked for it -------------------------------------------------------------------
+
+
+async def test_without_the_flag_every_request_is_refused_like_an_unknown_token(
+    tmp_path: Path,
+) -> None:
+    async with running_site(tmp_path / "home", scripts=False) as site:
+        site.core.create_agent("Ana")
+        unknown = {"Authorization": "Bearer unknown"}
+        for method, path in sorted(table(site)):
+            address = path.replace("{task_id}", "1").replace("{routine_id}", "1")
+            right = await site.raw(method, address, BEARER, b'{"agent": "ana", "prompt": "x"}')
+            wrong = await site.raw(method, address, unknown)
+            assert (right.status, right.text) == (wrong.status, wrong.text), path
+            assert right.status == 401, (method, path)
+        assert site.core.queue.list("ana") == []
+
+
+async def test_serve_leaves_no_credential_without_the_flag(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    task, running = await start(home, provider_factory=FakeDevin().factory)
+    assert not running.scripts and not (home / "cli.json").exists()
+    await stop(task)
