@@ -133,11 +133,18 @@ class Bridge:
         try:
             reply = self._request(f"/bridge/tools/{name}", {"arguments": arguments}, _CALL_TIMEOUT)
             text, is_error = reply.get("text"), reply.get("is_error")
-            if not isinstance(text, str) or not isinstance(is_error, bool):
+            images = reply.get("images", [])  # base64 PNGs, only sent when there are any
+            if not (
+                isinstance(text, str)
+                and isinstance(is_error, bool)
+                and isinstance(images, list)
+                and all(isinstance(data, str) for data in images)
+            ):
                 raise _CoreError(_UNAVAILABLE)
         except _CoreError as exc:
-            text, is_error = str(exc), True
-        return {"content": [{"type": "text", "text": text}], "isError": is_error}
+            text, is_error, images = str(exc), True, []
+        pictures = [{"type": "image", "data": data, "mimeType": "image/png"} for data in images]
+        return {"content": [{"type": "text", "text": text}, *pictures], "isError": is_error}
 
     def _request(self, path: str, body: JsonDict | None, timeout: float) -> JsonDict:
         """GET ``path``, or POST ``body`` to it, and return the JSON object answered."""

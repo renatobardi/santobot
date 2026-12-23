@@ -28,12 +28,30 @@ class ToolError(Exception):
     """Expected tool failure; the message is shown to the agent."""
 
 
+MAX_IMAGES = 2
+MAX_IMAGE_BYTES = 3 * 1024 * 1024  # a 1280x720 RGB screenshot of pure noise is under 2.8 MB
+
+
+@dataclass(frozen=True)
+class Image:
+    png: bytes
+    path: str  # the file that holds it: what gets recorded instead of the bytes
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    """Text plus pictures, for the few tools that have one; the others just return ``str``."""
+
+    text: str
+    images: tuple[Image, ...] = ()
+
+
 @dataclass(frozen=True)
 class Tool:
     name: str
     description: str
     input_schema: JsonDict
-    handler: Callable[[str, JsonDict], Awaitable[str]]  # (agent_id, arguments) -> text
+    handler: Callable[[str, JsonDict], Awaitable[str | ToolResult]]  # (agent_id, arguments)
     read_only: bool = False
 
 
@@ -65,7 +83,7 @@ class ToolRegistry:
             for tool in self._tools.values()
         ]
 
-    async def call(self, agent_id: str, name: str, arguments: JsonDict) -> str:
+    async def call(self, agent_id: str, name: str, arguments: JsonDict) -> str | ToolResult:
         tool = self._tools.get(name)
         if tool is None:
             raise ToolError(f"unknown tool: {name}")
@@ -73,11 +91,25 @@ class ToolRegistry:
             await self._guard(agent_id, name, arguments)
         _validate(tool.input_schema, arguments)
         try:
-            return await tool.handler(agent_id, arguments)
+            result = await tool.handler(agent_id, arguments)
+            return _limited(result) if isinstance(result, ToolResult) else result
         except ToolError:
             raise
         except Exception as exc:
             raise ToolError("internal error") from exc
+
+
+def _limited(result: ToolResult) -> ToolResult:
+    """Without the pictures that are too many or too big: the text already says where they are."""
+    kept = tuple(i for i in result.images if len(i.png) <= MAX_IMAGE_BYTES)[:MAX_IMAGES]
+    omitted = len(result.images) - len(kept)
+    if not omitted:
+        return result
+    note = (
+        f"{omitted} image(s) not attached (at most {MAX_IMAGES} per result, "
+        f"{MAX_IMAGE_BYTES} bytes each); the files are on disk."
+    )
+    return ToolResult(f"{result.text}\n{note}", kept)
 
 
 def _validate(schema: JsonDict, arguments: JsonDict) -> None:

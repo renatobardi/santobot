@@ -25,6 +25,7 @@ MODES = {
 }
 
 current = {"session": SESSION_ID}
+mcp_servers: list[dict[str, Any]] = []
 lock = threading.Lock()
 cancelled = threading.Event()
 replies: dict[str, queue.Queue[dict[str, Any]]] = {}
@@ -53,10 +54,52 @@ def spawn_grandchild() -> None:
     record({"grandchild": child.pid})
 
 
+def call_mcp_tool(call: dict[str, Any]) -> list[dict[str, Any]]:
+    """Call one tool through the MCP server the client configured, as the real agent does."""
+    (server,) = mcp_servers
+    env = dict(os.environ) | {v["name"]: v["value"] for v in server["env"]}
+    requests = [
+        {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+        {"id": 2, "method": "tools/call", "params": call},
+    ]
+    with subprocess.Popen(
+        [server["command"], *server["args"]],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        env=env,
+    ) as bridge:
+        assert bridge.stdin is not None and bridge.stdout is not None
+        for request in requests:
+            bridge.stdin.write((json.dumps({"jsonrpc": "2.0", **request}) + "\n").encode())
+        bridge.stdin.flush()
+        replies_by_id = {}
+        while 2 not in replies_by_id:  # before stdin is closed, or the answer is dropped
+            answer = json.loads(bridge.stdout.readline())
+            replies_by_id[answer["id"]] = answer
+    result = replies_by_id[2]["result"]
+    record({"mcp_result": result})
+    content: list[dict[str, Any]] = result["content"]
+    return content
+
+
 def run_turn(request_id: int, steps: list[dict[str, Any]]) -> None:
     for step in steps:
         if "update" in step:
             update(step["update"], step.get("session"))
+        elif "mcp_call" in step:
+            content = call_mcp_tool(step["mcp_call"])
+            if not step.get("echo", True):
+                continue
+            # Echoed back the two ways an agent may report it: as blocks, and spelled out as text.
+            blocks = [*content, {"type": "text", "text": json.dumps(content)}]
+            update(
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "mcp",
+                    "status": "completed",
+                    "content": [{"type": "content", "content": block} for block in blocks],
+                }
+            )
         elif "notify" in step:
             send({"method": step["notify"], "params": {}})
         elif "raw" in step:
@@ -93,6 +136,7 @@ def handle(message: dict[str, Any], turns: list[list[dict[str, Any]]]) -> None:
         send({"id": rid, "result": {"protocolVersion": 1, "agentCapabilities": capabilities}})
     elif method == "session/new":
         current["session"] = SESSION_ID
+        mcp_servers[:] = message["params"]["mcpServers"]
         update({"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"})
         send({"id": rid, "result": {"sessionId": SESSION_ID, "modes": MODES}})
     elif method == "session/load":
