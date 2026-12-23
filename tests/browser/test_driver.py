@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import json
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -114,9 +115,13 @@ class FakeCdp(Emitter):
     def __init__(self) -> None:
         super().__init__()
         self.sent: list[tuple[str, Any]] = []
+        self.page: FakePage | None = None
 
     async def send(self, method: str, params: Any = None) -> Any:
         self.sent.append((method, params))
+        if method == "Runtime.evaluate":  # only ``location.href = "..."`` is asked here
+            assert self.page is not None and set(params) == {"expression"}  # and no gesture
+            await self.page._navigate(json.loads(params["expression"].partition(" = ")[2]))
         return {"frameTree": {"frame": {"id": "main"}}}
 
     async def pause(self, url: str, frame: str = "main") -> str:
@@ -131,6 +136,7 @@ class FakePage(Emitter):
         super().__init__()
         self.context = context
         self.cdp = FakeCdp()
+        self.cdp.page = self
         self.fronted = 0
         self.main_frame = Frame(self)
         self.url = "about:blank"
@@ -171,10 +177,6 @@ class FakePage(Emitter):
     @contextlib.asynccontextmanager
     async def expect_navigation(self, wait_until: str = "load") -> AsyncIterator[None]:
         yield
-
-    async def evaluate(self, script: str, url: str) -> None:
-        """Only ``location.href = url`` is asked of a fake page."""
-        await self._navigate(url)
 
     async def title(self) -> str:
         return "Title"

@@ -48,6 +48,7 @@ class Site:
     port: int = 0
     hits: list[str] = field(default_factory=list)  # "<Host header><path>"
     sent: dict[str, str | None] = field(default_factory=dict)  # path -> the cookies it came with
+    clicked: dict[str, str | None] = field(default_factory=dict)  # path -> its Sec-Fetch-User
 
     def ok(self, path: str) -> str:
         return f"http://127.0.0.1:{self.port}{path}"
@@ -70,6 +71,7 @@ def site() -> Iterator[Site]:
         def do_GET(self) -> None:
             state.hits.append(f"{self.headers['Host']}{self.path}")
             state.sent[self.path] = self.headers.get("Cookie")
+            state.clicked[self.path] = self.headers.get("Sec-Fetch-User")
             if self.path == "/never":
                 time.sleep(120)  # a sub-resource that is never answered
                 return
@@ -2361,6 +2363,7 @@ async def test_a_reopened_popup_is_not_taken_for_the_person_going_there(
     await session.goto(site.ok("/popups"))
     await session.click("#approved")
     assert site.sent["/popup?q=1"] == "lax=1"
+    assert site.clicked["/popup?q=1"] is None  # nor that someone clicked their way there
 
 
 async def test_popups_stop_at_the_limit(site: Site, session: BrowserSession) -> None:

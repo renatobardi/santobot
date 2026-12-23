@@ -1111,7 +1111,10 @@ class BrowserSession:
             # From the tab's own blank document, never ``goto``: that is the person going there,
             # and sends SameSite=Strict cookies to an address a page chose. This is cross-site.
             async with tab.page.expect_navigation(wait_until="commit"):
-                await tab.page.evaluate("url => { location.href = url }", url)
+                # Asked over CDP, which unlike Playwright says nobody clicked (Sec-Fetch-User).
+                await tab.cdp.send(
+                    "Runtime.evaluate", {"expression": f"location.href = {json.dumps(url)}"}
+                )
         if tab.blocked is not None:  # a redirect tried to leave the approved sites
             if note in self._notes:
                 self._notes.remove(note)
