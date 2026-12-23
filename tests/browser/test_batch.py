@@ -543,7 +543,6 @@ async def test_the_work_of_a_batch_has_a_time_budget(
         "Stopped before step 3: the batch had worked for 0.1 s. 2 step(s) not run."
     )
     assert "step 2 santo_browser_reload: ok" in text  # a step under way is not cut short
-    assert "snapshot of the selected tab:" in text
 
 
 async def test_waiting_for_the_person_is_not_work(app: App) -> None:
@@ -727,3 +726,33 @@ async def test_a_step_does_not_spend_a_grant_given_for_one_call(app: App) -> Non
     assert app.core.queue.get(task.id).status == "done"
     assert app.world.log == [f"goto {A}", "click #one", "click #two"]
     assert app.core.approvals.pending() == []  # the grant was still there for its call
+
+
+async def test_the_closing_snapshot_is_work_within_the_budget(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app.core.browser.batch_budget_s = 0.1
+    during_reload(monkeypatch, lambda: asyncio.sleep(0.2))
+    result, _ = await (await app.start(OPEN, step("reload")))
+    assert str(result).endswith("no snapshot of the selected tab: the batch had worked for 0.1 s")
+    assert "snapshot" not in [tool for _, tool, _ in app.trail()]
+
+
+async def test_pictures_that_cannot_be_returned_are_counted_and_dropped(app: App) -> None:
+    result, _ = await (await app.start(OPEN, *[step("screenshot")] * 5))
+    assert isinstance(result, ToolResult)
+    assert len(result.images) == 2
+    assert "3 image(s) not attached" in result.text.partition("\n")[0]
+
+
+async def test_the_size_limit_holds_whatever_is_in_the_answer(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def huge(self: FakeSession, selector: str | None = None) -> PageSnapshot:
+        return PageSnapshot(self.url, "Title", "line\n" * 30_000)
+
+    monkeypatch.setattr(FakeSession, "accessibility_tree", huge)
+    text = await app.run(OPEN)
+    assert len(text) <= 60_000
+    assert text.startswith("All 1 steps ran.") and "step 1 santo_browser_open: ok" in text
+    assert text.endswith("…[cut: the answer is at its size limit]")

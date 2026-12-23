@@ -18,7 +18,15 @@ from santobot.browser.driver import held_site, site_of
 from santobot.browser.refs import WAITS
 from santobot.gate import BatchStep, batch_step
 from santobot.redact import redact
-from santobot.tools import Image, JsonDict, Tool, ToolError, ToolRegistry, ToolResult
+from santobot.tools import (
+    MAX_IMAGES,
+    Image,
+    JsonDict,
+    Tool,
+    ToolError,
+    ToolRegistry,
+    ToolResult,
+)
 
 if TYPE_CHECKING:  # it registers this tool: no import back
     from santobot.browser.tools import BrowserManager
@@ -164,6 +172,7 @@ async def _run(
     total = len(steps)
     done: list[_Done] = []
     images: list[Image] = []
+    dropped = 0  # pictures past those a result returns: not held
     summary = f"All {total} steps ran."
     sealed = False
     stopped = None
@@ -174,7 +183,7 @@ async def _run(
             break
         # Looked at between steps only: each has its own deadline, and none is cut short.
         if work.spent():
-            summary = _stopped_before(number, total, f"the batch had worked for {work.budget:g} s")
+            summary = _stopped_before(number, total, _worked(work))
             break
         seen = StepSeen()
         seeing = step_seen.set(seen)
@@ -188,7 +197,10 @@ async def _run(
             held_site.reset(holding)
             step_seen.reset(seeing)
         text = result.text if isinstance(result, ToolResult) else result
-        images += result.images if isinstance(result, ToolResult) else ()
+        if isinstance(result, ToolResult):
+            kept = result.images[: MAX_IMAGES - len(images)]
+            images += kept
+            dropped += len(result.images) - len(kept)
         heading = f"step {number} {tool}: {'failed' if failed else 'ok'}"
         if failed:
             done.append(_Done(heading, _cut(text, _MAX_REASON)))
@@ -209,6 +221,8 @@ async def _run(
     wanted = not stopped and not sealed and steps[len(done) - 1][0] != _SNAPSHOT
     if wanted and (held_back := interrupted()):
         closing = f"no snapshot of the selected tab: {held_back}"
+    elif wanted and work.spent():
+        closing = f"no snapshot of the selected tab: {_worked(work)}"
     elif wanted and manager.leading_away(agent_id):  # looking would ask to follow it
         closing = "no snapshot of the selected tab: the page is leading to another site"
     elif wanted:
@@ -224,6 +238,8 @@ async def _run(
         else:
             closing = f"snapshot of the selected tab:\n{_indented(text)}"
 
+    if dropped:
+        summary += f" {dropped} image(s) not attached (at most {MAX_IMAGES}): they are on disk."
     answer = _assembled(summary, done, closing)
     return ToolResult(answer, tuple(images)) if images else answer
 
@@ -238,6 +254,10 @@ def _led(
         return "" if after == site_of(arguments["url"]) else _ELSEWHERE
     moved = tool not in _NAMING and before is not None and after != before
     return _MOVED if moved else ""
+
+
+def _worked(work: _Clock) -> str:
+    return f"the batch had worked for {work.budget:g} s"
 
 
 def _stopped_before(number: int, total: int, why: str) -> str:
@@ -279,4 +299,7 @@ def _assembled(summary: str, done: list[_Done], closing: str) -> str:
             room -= len(whole) - len(body)
             body = whole
         lines += [entry.heading, body]
-    return "\n".join([*lines, closing] if closing else lines)
+    answer = "\n".join([*lines, closing] if closing else lines)
+    if len(answer) <= _MAX_ANSWER:
+        return answer
+    return f"{_cut(answer, _MAX_ANSWER - len(_CUT) - 1)}\n{_CUT}"
