@@ -587,3 +587,31 @@ async def test_opening_an_address_that_ends_on_another_site_stops_the_batch(app:
     result, _ = await (await app.start(OPEN, step("key", key="Enter")))
     assert str(result).startswith("Stopped after step 1: ")
     assert "key Enter" not in app.world.log
+
+
+async def test_a_retry_of_the_task_does_not_carry_the_old_batch_on(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Devin dies in the middle of a batch: the retry runs under the same task."""
+    calls: list[asyncio.Task[tuple[str | ToolResult, bool]]] = []
+    retried, waiting = asyncio.Event(), asyncio.Event()
+
+    async def script(provider: FakeProvider, prompt: str) -> None:
+        if calls:
+            retried.set()
+            await waiting.wait()
+            return
+        arguments = {"steps": [OPEN, step("reload"), step("key", key="Enter")]}
+        calls.append(asyncio.create_task(app.core.tools.invoke(app.agent, BATCH, arguments)))
+        await asyncio.sleep(0.05)
+        await provider.crash()
+
+    during_reload(monkeypatch, retried.wait)
+    app.devin.script = script
+    app.core.send(app.agent, "vai")
+    await asyncio.wait_for(retried.wait(), 10)
+    result, _ = await calls[0]
+    waiting.set()
+    await app.core.supervisor.wait_idle(app.agent)
+    assert str(result).startswith("Stopped before step 3: the request was cancelled or is over.")
+    assert "key Enter" not in app.world.log

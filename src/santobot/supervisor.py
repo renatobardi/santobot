@@ -155,7 +155,7 @@ class Supervisor:
         return (worker and worker.runtime.effective_mode) or PermissionMode.ASK
 
     def turn(self, agent_id: str) -> int | None:
-        """The task whose turn is under way, unless it is being cancelled."""
+        """A number for the turn under way, unless it is being cancelled."""
         worker = self._workers.get(agent_id)
         return None if worker is None else worker.runtime.turn
 
