@@ -24,7 +24,7 @@ import json
 import re
 import secrets
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
@@ -79,6 +79,8 @@ _GONE = (
 # may have been written into, by a document of that one, whatever its address says.
 _OPAQUE = "://"
 _ANOTHERS = "the blank page was made by another site: it was cleared and nothing of it was read"
+# Told with no address: where the tab was being taken may be the person's doing.
+_REPLACED = "a tab was replaced by a blank one while the browser was handed back"
 _ERROR_PAGE = re.compile("chrome-error:")  # where Chrome goes when a request fails
 _MOVED = "the page moved to another site since the previous step: nothing was done"
 _BACK = (
@@ -384,6 +386,7 @@ class BrowserSession:
         self._returning = False  # it is being taken back: the guards are on again
         self._shown = False  # this run of a hidden browser is visible, for the person
         self._frozen: tuple[str | None, bool] | None = None  # ``site`` and ``leading_away``
+        self._lost = False  # a tab of an approved site was replaced while being taken back
         self._lock = asyncio.Lock()
         self._running: asyncio.Future[PageSnapshot] | None = None  # the action holding the lock
         self._closes = 0  # how many times ``close`` was called: queued actions give up
@@ -856,6 +859,8 @@ class BrowserSession:
             finally:
                 self._returning, self._frozen = False, None
             self._tell(_BACK)
+            if self._lost:
+                self._tell(_REPLACED)
             return sealed
 
     async def dismiss(self) -> None:
@@ -971,13 +976,16 @@ class BrowserSession:
         context, errors = self._browser.context, self._browser.error
         if self.downloads is not None:  # before anything of the agent's can start one
             await _bounded(self.downloads.reclaim())
+        # Those the agent had reason to expect to find again.
+        approved = {tab.id for tab in self._live() if self._frame_allowed(str(tab.page.url))}
+        self._lost = False
         for tab in self._live():
             try:
                 kept = await self._reclaim(tab)
             except (errors, TimeoutError):  # it cannot be made safe
                 kept = False
             if not kept:
-                await self._replace(tab)
+                await self._replace(tab, approved)
         for page in list(context.pages):
             if self._tab_of(page) is None and not page.is_closed():
                 await self._adopt_window(context, page)
@@ -988,7 +996,7 @@ class BrowserSession:
         # Looked at again once nobody else's window is left to move them.
         for tab in self._live():
             if tab.strayed or not (tab.dialogs.open or await self._in_place(tab)):
-                await self._replace(tab)
+                await self._replace(tab, approved)
         self._forms.clear()
         self._unsettled.clear()
         looks = await asyncio.gather(
@@ -1016,7 +1024,7 @@ class BrowserSession:
             return str(frame["securityOrigin"]) == _OPAQUE
         return url.startswith(("http:", "https:")) and tab.refs.in_scope(frame)
 
-    async def _replace(self, tab: Tab) -> None:
+    async def _replace(self, tab: Tab, approved: Collection[str] = ()) -> None:
         """A new blank tab in the place of one that may hold, or remember, where the person
         was: nothing of its document, its history or what it had pending goes on.
         """
@@ -1027,6 +1035,7 @@ class BrowserSession:
         self._tabs = {other.id: other for other in order}
         if self._selected is tab:
             self._selected = fresh
+        self._lost = self._lost or tab.id in approved
         tab.dialogs.closed()
         await self._close_page(tab.page)
 

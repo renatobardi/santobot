@@ -610,3 +610,47 @@ async def test_a_blank_page_of_another_site_downloads_nothing(
         assert "browser.download_refused" in recorded[0], recorded
     finally:
         await session.close()
+
+
+async def test_the_agent_hears_that_an_approved_tab_was_replaced(
+    session: BrowserSession, web: site.Web
+) -> None:
+    web.pages["/"] = "<title>Home</title><button onclick=\"window.open('{other}/pop')\">o</button>"
+    web.pages["/pop"] = "<title>Pop</title>"
+    replaced = "a tab was replaced by a blank one while the browser was handed back"
+    await session.goto(web.ok("/"))
+    await person_takes(session)
+    await gives_back(session)
+    assert replaced not in f"{(await session.snapshot()).notes}"  # nothing happened to it
+
+    await session.goto(web.ok("/"))
+    page = await person_takes(session)
+    async with page.context.expect_page() as popped:
+        await page.click("button")
+    popup = await popped.value
+    await popup.wait_for_load_state()
+    reclaim = session._reclaim
+
+    async def then_it_is_sent_away(tab: Any) -> bool:
+        kept = await reclaim(tab)
+        if tab.page is page:
+            with contextlib.suppress(Error):
+                await popup.evaluate("url => opener.location = url", web.other("/MARKER"))
+            await asyncio.sleep(0.3)
+        return kept
+
+    session._reclaim = then_it_is_sent_away  # type: ignore[method-assign]
+    await gives_back(session)
+    notes = f"{(await session.snapshot()).notes}"
+    assert replaced in notes and "MARKER" not in notes and "localhost" not in notes
+
+
+async def test_nothing_is_said_of_a_tab_the_person_left_elsewhere(
+    session: BrowserSession, web: site.Web
+) -> None:
+    web.pages["/"] = "<title>Home</title>"
+    await session.goto(web.ok("/"))
+    page = await person_takes(session)
+    await page.goto(web.other("/"))  # not approved: blanked, as the person was told
+    await gives_back(session)
+    assert "replaced" not in f"{(await session.snapshot()).notes}"
