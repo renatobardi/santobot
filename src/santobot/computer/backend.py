@@ -22,6 +22,7 @@ BUTTONS = ("left", "right")
 DIRECTIONS = ("up", "down", "left", "right")
 # Bundle id, exe name or desktop entry id: no path, URL, argument or shell syntax can match.
 APP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
+_RELEASE_ATTEMPTS = 3
 MISSING_EXTRA = "Instale o extra de controle do computador: pip install 'santobot[computer]'."
 
 
@@ -240,8 +241,9 @@ def perform_drag(
 ) -> None:
     """Drag along ``path``, asking ``check`` before every step and before the drop.
 
-    ``check`` raises when a point may no longer be touched. The button is then released at the
-    last point that still passes, or at the start: it is never left held.
+    ``check`` raises when a point may no longer be touched. Nothing is pressed unless the start
+    and the first step pass. Later, the button is released at the last point that still passes,
+    or at the start; a release that keeps failing is reported.
     """
 
     def passes(point: tuple[int, int]) -> bool:
@@ -251,7 +253,8 @@ def perform_drag(
             return False
         return True
 
-    check(path[0])
+    for point in path[:2]:  # pressing only to let go where it started would be a click
+        check(point)
     reached = [path[0]]
     try:
         press(path[0])
@@ -267,9 +270,23 @@ def perform_drag(
             if safe != reached[-1]:
                 move(safe)
         finally:
-            release(safe)
+            _release(release, safe)
         raise
-    release(reached[-1])
+    _release(release, reached[-1])
+
+
+def _release(release: Callable[[tuple[int, int]], None], point: tuple[int, int]) -> None:
+    for attempt in range(_RELEASE_ATTEMPTS):
+        try:
+            release(point)
+            return
+        except Exception as error:
+            if attempt == _RELEASE_ATTEMPTS - 1:
+                raise ComputerUnavailable(
+                    "O botão esquerdo do mouse pode ter ficado pressionado: clique uma vez "
+                    "para soltá-lo."
+                ) from error
+            time.sleep(0.05)
 
 
 def launch_environment(env: Mapping[str, str], names: Collection[str]) -> dict[str, str]:
