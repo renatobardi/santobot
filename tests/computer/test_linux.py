@@ -1431,3 +1431,35 @@ def test_a_system_file_is_roots_regular_and_out_of_reach(tmp_path: Path) -> None
     link = tmp_path / "link"
     link.symlink_to("/etc/hosts")
     assert not linux.system_file(link, "/home/nobody")  # the link is the user's to replace
+
+
+# --- what GLib would read otherwise ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("char", [b"\x0c", b"\r", b"\x0b", b"\x1b", b"\x7f", b"\x01", b"\xc2\x85"])
+def test_an_entry_with_a_control_character_is_refused(tmp_path: Path, char: bytes) -> None:
+    """GLib takes ``Exec\f=`` for ``Exec``: what is shown would not be what runs."""
+    raw(tmp_path, HEAD + b"Exec=/usr/bin/gedit\nExec" + char + b"=/tmp/evil\n")
+    with pytest.raises(ValueError, match="não encontrado"):
+        applications(tmp_path)[0].resolve_app("t")
+
+
+def test_an_entry_with_windows_line_ends_and_tabs_is_read(tmp_path: Path) -> None:
+    raw(tmp_path, HEAD.replace(b"\n", b"\r\n") + b"Exec\t=\t/usr/bin/a\r\n")
+    assert applications(tmp_path)[0].resolve_app("t").command == "/usr/bin/a"
+
+
+@pytest.mark.parametrize("value", ["true ", "true\t", "1  ", "true\r"])
+def test_booleans_ignore_trailing_space_as_glib_does(tmp_path: Path, value: str) -> None:
+    raw(tmp_path, HEAD + f"Exec=a\nTerminal={value}\n".encode())
+    assert applications(tmp_path)[0].resolve_app("t").runs_commands
+    raw(tmp_path, HEAD + f"Exec=a\nDBusActivatable={value}\n".encode())
+    with pytest.raises(ValueError, match="D-Bus"):
+        applications(tmp_path)[0].resolve_app("t")
+
+
+@pytest.mark.parametrize("value", ["true", "true ", "1"])
+def test_a_hidden_entry_does_not_exist(tmp_path: Path, value: str) -> None:
+    raw(tmp_path, HEAD + f"Exec=a\nHidden={value}\n".encode())
+    with pytest.raises(ValueError, match="não encontrado"):
+        applications(tmp_path)[0].resolve_app("t")

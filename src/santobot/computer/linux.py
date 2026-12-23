@@ -692,8 +692,12 @@ _NOT_A_SYSTEM_ENTRY = (
 )
 
 
-_TRUE = ("true", "1")
 _ESCAPES = {"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
+
+
+def _true(section: Mapping[str, str], key: str) -> bool:
+    """A boolean as GLib reads it: space after the word does not count."""
+    return section.get(key, "").rstrip(" \t") in ("true", "1")
 
 
 def _unescape(value: str) -> str:
@@ -709,14 +713,17 @@ def _desktop_entry(text: str) -> dict[str, str]:
     """The ``[Desktop Entry]`` group, read the way GLib's key files are: that is what launches.
 
     Keys are case sensitive, an indented line is a line like any other, and only a newline ends
-    one. Anything that two readers could take differently raises ``ValueError``.
+    one. Anything that two readers could take differently raises ``ValueError``: GLib also
+    takes a form feed or a carriage return for space, so no control character but tab and the
+    line ends is accepted.
     """
     groups: dict[str, dict[str, str]] = {}
     group: dict[str, str] | None = None
-    if "\x00" in text:
-        raise ValueError("NUL in entry")
+    text = text.replace("\r\n", "\n")
+    if any(unicodedata.category(c) == "Cc" and c not in "\t\n" for c in text):
+        raise ValueError("control character in entry")
     for line in text.split("\n"):
-        line = line.removesuffix("\r").lstrip(" \t")
+        line = line.lstrip(" \t")
         if not line or line.startswith("#"):
             continue
         if line.startswith("["):
@@ -753,7 +760,7 @@ def _read_entry(path: Path) -> _Entry | None:
         words = shlex.split(exec_line)
     except (OSError, ValueError):
         return None
-    hidden = section.get("Hidden") == "true"
+    hidden = _true(section, "Hidden")
     if section.get("Type") != "Application" or hidden or not words:
         return None
     command = next((w.partition("=")[2] for w in words if w.startswith("--command=")), "")
@@ -768,8 +775,8 @@ def _read_entry(path: Path) -> _Entry | None:
         words[0],
         exec_line,
         text,
-        section.get("Terminal") in _TRUE,
-        section.get("DBusActivatable") in _TRUE,
+        _true(section, "Terminal"),
+        _true(section, "DBusActivatable"),
     )
 
 
