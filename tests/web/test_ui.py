@@ -206,6 +206,25 @@ async def test_the_conversation_shows_a_placeholder_for_each_picture(site: Site)
     assert (await site.get(f"/agents/ana/events/{without.id}/fragment")).status == 204
 
 
+async def test_a_picture_of_a_batch_is_noted_once(site: Site) -> None:
+    site.core.create_agent("Ana")
+    picture = {"path": "/x/a.png", "sha256": "0" * 64, "bytes": 411_200}
+    picture |= {"width": 1280, "height": 720}
+    record = site.core.audit.record
+    step = {"tool": "santo_browser_screenshot", "images": [picture], "batch": {"step": 1, "of": 1}}
+    of_step = record("tool.returned", agent_id="ana", payload=step)
+    whole = record(
+        "tool.returned",
+        agent_id="ana",
+        payload={"tool": "santo_browser_batch", "images": [picture]},
+    )
+
+    line = "[imagem: 1280×720, 412 kB]"  # noqa: RUF001
+    assert (await site.get("/agents/ana")).text.count(line) == 1
+    assert line in (await site.get(f"/agents/ana/events/{of_step.id}/fragment")).text
+    assert (await site.get(f"/agents/ana/events/{whole.id}/fragment")).status == 204
+
+
 @pytest.mark.parametrize(
     ("kind", "payload", "summary"),
     [
@@ -360,6 +379,21 @@ async def test_nothing_is_approved_without_an_explicit_selection(site: Site, for
     await eventually(lambda: bool(site.core.approvals.pending()))
     assert (await site.post("/approvals/decide", form)).status == 422
     assert len(site.core.approvals.pending()) == 1
+    asking.cancel()
+
+
+async def test_an_upload_shows_each_file_where_the_person_decides(site: Site) -> None:
+    site.core.create_agent("Ana")
+    files = [{"path": "/w/report\u202e.pdf", "bytes": 9, "host": "a.example"}]
+    asking = asyncio.create_task(
+        site.core.approvals.request(
+            "ana", origin="tool", rule="r", title="Enviar", detail={"files": files}
+        )
+    )
+    await eventually(lambda: bool(site.core.approvals.pending()))
+    page = (await site.get("/approvals")).text
+    shown = page.partition("<details")[0]  # not folded away
+    assert "/w/report\\u202e.pdf" in shown and "9 bytes" in shown and "a.example" in shown
     asking.cancel()
 
 

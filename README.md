@@ -106,6 +106,47 @@ passo age num site diferente daquele em que o anterior terminou, e só `open`, `
 agente são recusadas. A resposta traz o desfecho de cada passo e um retrato final da aba
 selecionada; no máximo 2 imagens vão anexadas.
 
+**Diálogos do site.** `alert`, `confirm`, `prompt` e "sair da página?" não travam nem são
+respondidos sozinhos: a ação que abriu um volta com o tipo e o texto, e o agente responde com
+`santo_browser_dialog`, citando o id dele (resposta atrasada não cai no diálogo seguinte). Enquanto está aberto, nada mais age naquela aba (as outras seguem). Sem
+resposta em 30 s é recusado; depois de 5 seguidos em um minuto, os próximos também. O de quadro de
+site não aprovado é recusado sem ser lido. "Sair da página?" é aceito quando o próprio agente manda
+navegar, recarregar, voltar ou fechar a aba. Numa página com campo de
+senha, ou ainda não examinada, o texto não é mostrado e `confirm`/`prompt` só podem ser recusados.
+A exceção é o diálogo que abre durante um clique, tecla, preenchimento ou seleção do próprio agente
+numa página examinada sem senha preenchida: um formulário de login vazio não bloqueia o `confirm`
+que o clique abriu.
+
+**Downloads.** Vão para `downloads/` na pasta de trabalho do agente, com nome saneado, sem
+sobrescrever e sem permissão de execução. Site aprovado salva sem perguntar, mesmo nos modos que
+pedem aprovação para escrever (é a exceção documentada): um deny de `Write` recusa, e uma regra ask
+de `Write`, sua ou da organização, pergunta antes de o arquivo entrar na pasta (se o pedido
+terminar sem resposta, ele é descartado; sem pedido em execução nem pergunta, e são no máximo 3
+perguntas por pedido). Além disso, o SantoBot nunca abre, executa nem descompacta. Só
+documentos, imagens, áudio, vídeo, compactados, `csv`, `txt` e afins mantêm o nome; o resto
+(`json`, `md` e sem extensão inclusive) e `.txt` que ferramentas carregam sozinhas
+(`requirements.txt`, `CMakeLists.txt`, `test*.txt`) ganham `.download` no fim. Só de
+página aprovada e de endereço (redirecionamentos incluídos) em site aprovado; `blob:` e `data:` só
+de página aprovada. Um por vez, 100 MB por arquivo e 500 MB na pasta; cada um é auditado com
+endereço, tamanho e SHA-256 (`santo_browser_downloads` lista os últimos). O que ficar 60 s sem avançar é cancelado, e o agente
+cancela o seu com `santo_browser_download_cancel`. Vale também para o que
+você baixar na janela do agente. No macOS e no Windows o arquivo é marcado como vindo da internet;
+no Linux, não.
+
+**Uploads.** `santo_browser_upload` dá até 5 arquivos (20 MB cada, sem pastas) a um campo de arquivo
+ou ao seletor que a página acabou de abrir. Só arquivo que o agente pode ler pelas regras `Read` e
+nunca dados do SantoBot. Enviar é saída de dados: pede sua aprovação em todo modo menos o "Total
+(perigoso)", mesmo com o site liberado, sem "Aprovar sempre"; o pedido mostra caminho, tamanho e
+site. Se o arquivo ou a página mudar enquanto você decide, nada é enviado. Depois de entregue, os
+scripts da página podem lê-lo e mandá-lo para onde quiserem, não só para aquele site. O seletor de
+arquivos nativo nunca abre na janela do agente: o que nenhuma ação dele pediu é cancelado. Vale
+também para quadros de outro site, a partir do momento em que carregam.
+
+Pedidos de localização, câmera, microfone, notificações, área de transferência e afins são sempre
+recusados. WebUSB, WebHID, Web Serial, Web Bluetooth e os seletores de arquivo/pasta do File System
+Access são retirados das páginas, e o acesso a armazenamento de terceiros é negado. No Chrome com
+janela, a flag usada para isso pode exibir um aviso de "flag não suportada".
+
 **Senhas no navegador.** O agente nunca digita em campo de senha. Enquanto um campo de senha de um
 site aprovado está preenchido, a página fica lacrada: nenhuma ferramenta do navegador devolve nada
 dela (nem captura), e o agente só pode esperar o carregamento ou sair; quem termina o login é você.

@@ -318,7 +318,8 @@ def _is_shown(event: Event) -> bool:
     if event.kind == "turn.finished":  # the answer already says so, unless it was cut short
         return event.payload.get("stop_reason") != "end_turn"
     if event.kind == "tool.returned":
-        return "images" in event.payload
+        # A batch carries the pictures of its steps again: each is noted where it was taken.
+        return "images" in event.payload and event.payload["tool"] != "santo_browser_batch"
     return event.kind in _CONVERSATION
 
 

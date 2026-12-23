@@ -26,6 +26,9 @@
               {% for label, key in [("Comando", "command"), ("Caminho", "path"), ("Endereço", "url"), ("Alvo", "target")] if shown.detail.get(key) %}
               <p><span class="muted">{{ label }}:</span> <code class="text">{{ shown.detail[key] | string | reveal }}</code></p>
               {% endfor %}
+              {% for file in shown.detail.get("files", []) %}
+              <p><span class="muted">Arquivo:</span> <code class="text">{{ file.path | string | reveal }}</code> — {{ file.bytes }} bytes, para <code>{{ file.host | string | reveal }}</code></p>
+              {% endfor %}
               <p><span class="muted">Regra:</span> <code>{{ shown.rule | reveal }}</code></p>
               {% if approval.redacted %}
               <p class="notice warn">Este pedido tem segredos ocultados nos registros. Aqui ele aparece inteiro: revise antes de aprovar.</p>

@@ -56,6 +56,8 @@ _STATES = (
     "level",
 )
 
+_CHANGED_INPUT = "the page or its file input changed while waiting: nothing was sent"
+_GONE_CHOOSER = "the file chooser is gone: open it again, or give a ref or selector"
 TYPED_BY_PERSON = "password fields are typed by the person, not by the agent"
 OUTSIDE = "a frame outside the approved sites"
 _THREW = "the element could not be acted on: the page does not let it be"
@@ -132,6 +134,10 @@ _FILLED_NOW = (
     ".some(field => field.value !== '')"
 )
 _HOLDS_SOMETHING = "function () { return this.value !== ''; }"  # all that is asked of one
+# For the frames of a page to keep still long enough to be looked through: one changes process
+# while it loads, and what was listed is then gone.
+_RESURVEY_S = 5.0
+_RESURVEY_PAUSE_S = 0.1
 _YIELD_EVERY = 200  # nodes: a long loop lets the event loop turn, so that the deadline can fire
 # A field with one of these, or of type password, holds what only the person may type and see.
 _AUTOCOMPLETE = frozenset(("current-password", "new-password"))
@@ -155,6 +161,12 @@ _FIELD = "function () {" + _FIELD_OF + " return fieldOf(this); }"
 _VISIBLE = """function () {
   const box = this.getBoundingClientRect();
   return box.width > 0 && box.height > 0 && getComputedStyle(this).visibility === 'visible';
+}"""
+_FILE_KIND = """function () {
+  if (!(this instanceof HTMLInputElement) || this.type !== 'file') return 'other';
+  if (this.matches(':disabled')) return 'disabled';
+  if (this.webkitdirectory) return 'folder';
+  return this.multiple ? 'many' : 'one';
 }"""
 _CHECKED = """function () {
   if (this.matches('input[type=checkbox], input[type=radio]')) return this.checked;
@@ -343,7 +355,7 @@ def _nearest(node_id: int, parents: dict[int, int], known: dict[int, _T], defaul
     return answer
 
 
-async def _frames(cdp: Any) -> dict[str, tuple[Any, dict[str, Any]]]:
+async def frames_of(cdp: Any) -> dict[str, tuple[Any, dict[str, Any]]]:
     """Frame id -> (session, CDP frame) for every frame living in the session's process."""
     pending = [(await cdp.send("Page.getFrameTree"))["frameTree"]]
     frames = {}
@@ -366,8 +378,19 @@ async def _require_small_process(session: Any) -> None:
         raise RefError(_TOO_LARGE)
 
 
+@dataclass(frozen=True)
+class FileInput:
+    """A file input and the document that owns it."""
+
+    target: _Target
+    url: str  # the document's, or its origin if it has no address of its own
+    multiple: bool
+
+
 class References:
     """The latest snapshot's elements; numbers are never reused within a session."""
+
+    resurvey_s = _RESURVEY_S
 
     def __init__(
         self, allowed: Callable[[str], bool], numbers: Iterator[int] | None = None
@@ -378,6 +401,10 @@ class References:
         self._main: Any = None  # the session of the top page's process
         # (loader, backend node) of every password field seen; a new document has a new loader.
         self._secrets: set[tuple[str, int]] = set()
+        self.has_password_field = False  # whether the last look through the page found one
+        # Documents that came since the tab was made, and how many had when it was looked at.
+        self._documents = 0
+        self._looked_at = -1
         # (loader, "id" or "name", value) of those: a field put in the place of one is one.
         self._names: set[tuple[str, str, str]] = set()
         self._doubtful = False  # a press may have landed elsewhere since the last snapshot
@@ -392,17 +419,31 @@ class References:
     def saw_password(self) -> bool:
         return bool(self._secrets)
 
-    def _in_scope(self, frame: dict[str, Any]) -> bool:
+    def in_scope(self, frame: dict[str, Any]) -> bool:
         # The origin is what counts: about:blank and srcdoc inherit it, sandboxed and
         # data: documents have none. The URL is checked too, for path deny rules.
         url = frame["url"]
         web = url.startswith(("http:", "https:"))
         return self._allowed(frame["securityOrigin"]) and (not web or self._allowed(url))
 
+    def new_document(self) -> None:
+        """A frame got one, which nothing has looked through."""
+        self._documents += 1
+
+    def may_hold_password(self, acting: bool) -> bool:
+        """Whether what the page says now may repeat a password.
+
+        ``acting``: during a click, key, fill or selection of the agent's, which began right after
+        a look that found no password filled in. Only then, and only on the document that look
+        saw, is a password field known to be empty still.
+        """
+        looked = self._looked_at == self._documents
+        return not (acting and looked) and (self.has_password_field or not looked)
+
     async def document_in_scope(self, cdp: Any, frame: str) -> bool:
         """Whether ``frame``, of the session's process, holds a document in scope."""
-        found = (await _frames(cdp)).get(frame)
-        return found is not None and self._in_scope(found[1])
+        found = (await frames_of(cdp)).get(frame)
+        return found is not None and self.in_scope(found[1])
 
     async def snapshot(self, context: Any, page: Any, cdp: Any, selector: str | None) -> str:
         """Render the tree and replace the reference table with its elements."""
@@ -411,7 +452,7 @@ class References:
         sessions, self._sessions = self._sessions, []
         await _detach(sessions)
         self._main = cdp
-        frames = await _frames(cdp)
+        frames = await frames_of(cdp)
         main = next(iter(frames))  # the root comes first
         selected = None if selector is None else await self._subtree(cdp, selector)
         remote = False  # out-of-process frames are only looked for if there is an iframe
@@ -423,7 +464,7 @@ class References:
             """Stack entries for a frame's document, empty if it is not to be read."""
             session, frame = frames[frame_id]
             tree = await session.send("Accessibility.getFullAXTree", {"frameId": frame_id})
-            now = (await _frames(session)).get(frame_id)
+            now = (await frames_of(session)).get(frame_id)
             if now is None or now[1]["loaderId"] != frame["loaderId"]:
                 return []  # it navigated while being read
             nodes = {node["nodeId"]: node for node in tree["nodes"]}
@@ -452,7 +493,7 @@ class References:
                 if child not in frames and not remote:
                     remote = True
                     frames |= await self._remote_frames(context, page, self._sessions)
-                if child in frames and self._in_scope(frames[child][1]):
+                if child in frames and self.in_scope(frames[child][1]):
                     content = await document(child, depth + 1, True)
                     if content:
                         line, children = "- iframe", content
@@ -529,7 +570,7 @@ class References:
             except Exception:  # noqa: S112 - same process as its parent, or detached
                 continue
             sessions.append(session)
-            frames |= await _frames(session)
+            frames |= await frames_of(session)
         return frames
 
     async def _resolve(self, ref: str) -> tuple[_Target, str, int, dict[str, Any]]:
@@ -538,11 +579,11 @@ class References:
         if target is None:
             raise _stale(ref)
         try:
-            found = (await _frames(target.cdp)).get(target.frame)
+            found = (await frames_of(target.cdp)).get(target.frame)
             if found is None or found[1]["loaderId"] != target.loader:
                 raise _stale(ref)
             # A frame may have lost its scope since; the top page was checked by the caller.
-            if found[1].get("parentId") and not self._in_scope(found[1]):
+            if found[1].get("parentId") and not self.in_scope(found[1]):
                 raise _stale(ref)
             partial = await target.cdp.send(
                 "Accessibility.getPartialAXTree",
@@ -616,7 +657,7 @@ class References:
         while cdp is not main:  # out-of-process frames measure from their own corner
             root = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]
             for parent in (main, *sessions):
-                if parent is not cdp and root["parentId"] in await _frames(parent):
+                if parent is not cdp and root["parentId"] in await frames_of(parent):
                     break
             owner = await parent.send("DOM.getFrameOwner", {"frameId": root["id"]})
             node = {"backendNodeId": owner["backendNodeId"]}
@@ -631,9 +672,28 @@ class References:
         Returns whether one of them is filled in, which is all that is asked of its value.
         """
         async with self._dom:
-            return await self._look_through(context, page, cdp)
+            loop = asyncio.get_running_loop()
+            end = loop.time() + self.resurvey_s
+            while True:
+                try:
+                    filled = await self._look_through(context, page, cdp)
+                    if filled is not None:
+                        return filled
+                except RefError:  # too large to be looked through: it may hold one
+                    self.has_password_field, self._looked_at = True, -1
+                    raise
+                except TimeoutError:
+                    raise
+                except Exception:  # a frame went away, or to another process, meanwhile
+                    if page.is_closed():
+                        raise
+                if loop.time() >= end:  # never clean: what a password field holds is not known
+                    self.has_password_field, self._looked_at = True, -1
+                    return True
+                await asyncio.sleep(_RESURVEY_PAUSE_S)
 
-    async def _look_through(self, context: Any, page: Any, cdp: Any) -> bool:
+    async def _look_through(self, context: Any, page: Any, cdp: Any) -> bool | None:
+        """``survey`` once; ``None`` if the frames in scope changed while it was made."""
         sessions: list[Any] = []
         try:
             frames = await self._every_frame(context, page, cdp, sessions)
@@ -642,11 +702,12 @@ class References:
             for frame, (session, _) in frames.items():
                 roots.setdefault(session, frame)
             await self._require_small(frames, main)
-            filled = False
+            filled = found = False
+            came = self._documents  # a document that comes during the look is not looked at
             seen = 0
             for session, root in roots.items():
                 if not any(
-                    owner is session and (frame == main or self._in_scope(info))
+                    owner is session and (frame == main or self.in_scope(info))
                     for frame, (owner, info) in frames.items()
                 ):
                     continue  # another site's process: nothing in it is ours to look at
@@ -664,18 +725,33 @@ class References:
                     frame = _nearest(node["nodeId"], parents, documents, root)
                     if frame not in frames:
                         continue
-                    if frame != main and not self._in_scope(frames[frame][1]):
+                    if frame != main and not self.in_scope(frames[frame][1]):
                         continue  # nothing is read from it
                     if node.get("localName") != "input":
                         continue
                     loader = frames[frame][1]["loaderId"]
-                    if not filled and self._note(loader, node):
-                        filled = await self._is_filled(session, frame, loader, node)
-                    else:
-                        self._note(loader, node)
+                    if self._note(loader, node):
+                        found = True
+                        filled = filled or await self._is_filled(session, frame, loader, node)
+            if not filled:  # a frame that moved meanwhile may have been passed over
+                after = await self._every_frame(context, page, cdp, sessions)
+                if self._documents_in_scope(after) != self._documents_in_scope(frames):
+                    return None
+            self.has_password_field, self._looked_at = found, came
             return filled
         finally:
             await _detach(sessions)
+
+    def _documents_in_scope(
+        self, frames: dict[str, tuple[Any, dict[str, Any]]]
+    ) -> set[tuple[str, str]]:
+        """Frame and document of each one that is looked into."""
+        main = next(iter(frames))
+        return {
+            (frame, info["loaderId"])
+            for frame, (_, info) in frames.items()
+            if frame == main or self.in_scope(info)
+        }
 
     async def _require_small(
         self, frames: dict[str, tuple[Any, dict[str, Any]]], main: str
@@ -683,7 +759,7 @@ class References:
         """Counted first: asking for the nodes of a huge page is what takes the memory."""
         total = 0
         for frame, (session, info) in frames.items():
-            if frame != main and not self._in_scope(info):
+            if frame != main and not self.in_scope(info):
                 continue
             total += await self._evaluate_in(session, frame, _COUNT)
             if total > _MAX_NODES:
@@ -705,7 +781,7 @@ class References:
         self, context: Any, page: Any, cdp: Any, sessions: list[Any]
     ) -> dict[str, tuple[Any, dict[str, Any]]]:
         """Every frame of the page as CDP reports it, processes of their own included."""
-        frames = await _frames(cdp)
+        frames = await frames_of(cdp)
         if len(page.frames) > 1:
             frames |= await self._remote_frames(context, page, sessions)
         return frames
@@ -727,7 +803,7 @@ class References:
 
     async def filled_now(self, cdp: Any) -> bool:
         """Whether a password field of the top document holds something, cheaply."""
-        frame = next(iter(await _frames(cdp)))
+        frame = next(iter(await frames_of(cdp)))
         return await self._evaluate_in(cdp, frame, _FILLED_NOW) is True
 
     async def _evaluate_in(self, cdp: Any, frame: str, expression: str) -> Any:
@@ -765,7 +841,7 @@ class References:
         """
         if self._doubtful:
             raise RefError(_DOUBT)
-        frames = await _frames(cdp)
+        frames = await frames_of(cdp)
         sessions: list[Any] = []
         frame = next(iter(frames))
         try:
@@ -777,7 +853,7 @@ class References:
                 frame = node.get("frameId", "")
                 if frame not in frames:
                     frames |= await self._remote_frames(context, page, sessions)
-                if frame not in frames or not self._in_scope(frames[frame][1]):
+                if frame not in frames or not self.in_scope(frames[frame][1]):
                     raise RefError(f"the focus is in {OUTSIDE}")
             if element is None:
                 raise RefError("nothing on the page has the focus: click an element first")
@@ -831,7 +907,7 @@ class References:
         meddles can at most point at another of its elements, and that one is then checked and
         acted on.
         """
-        frame, (_, info) = next(iter((await _frames(cdp)).items()))
+        frame, (_, info) = next(iter((await frames_of(cdp)).items()))
         world = await _world(cdp, frame)
         name = f"santo-{secrets.token_hex(16)}"
         listen = (
@@ -908,7 +984,7 @@ class References:
         await self._require_heard(target, element, _HEARD_PRESS, name, (main, top))
 
     async def _top_loader(self, main: Any) -> str:
-        return str(next(iter((await _frames(main)).values()))[1]["loaderId"])
+        return str(next(iter((await frames_of(main)).values()))[1]["loaderId"])
 
     async def _require_heard(
         self,
@@ -941,7 +1017,7 @@ class References:
         try:
             if await self._top_loader(main) != loader:
                 return True
-            found = (await _frames(target.cdp)).get(target.frame)
+            found = (await frames_of(target.cdp)).get(target.frame)
         except Exception:  # nothing can be asked any more
             return False
         return found is not None and found[1]["loaderId"] != target.loader
@@ -1003,6 +1079,72 @@ class References:
         await self._press(target, pressed, world, name, main)
         if await self._call(target, box, _CHECKED) is not checked:
             raise RefError(f"clicking {name} did not change it")
+
+    async def file_input(self, ref: str) -> FileInput:
+        target, element, _, _ = await self._resolve(ref)
+        return await self._file_input(target, element)
+
+    async def file_input_of(self, cdp: Any, element: Any) -> FileInput:
+        """By a Playwright element of the top document, which may be the input's label."""
+        target, found, _ = await self._adopt(cdp, element)
+        field = await self._field(target, found)
+        node = (await cdp.send("DOM.describeNode", {"objectId": field}))["node"]
+        return await self._file_input(replace(target, node=node["backendNodeId"]), field)
+
+    async def file_input_at(self, cdp: Any, frame: str, node: int) -> FileInput:
+        """By the node of a file chooser the page opened."""
+        found = (await frames_of(cdp)).get(frame)
+        if found is None:
+            raise RefError(_GONE_CHOOSER)
+        target = _Target(cdp, frame, found[1]["loaderId"], node, "", "")
+        try:
+            element = await self._object(target, node, await _world(cdp, frame))
+        except Exception as error:
+            raise RefError(_GONE_CHOOSER) from error
+        return await self._file_input(target, element)
+
+    async def _file_input(self, target: _Target, element: str) -> FileInput:
+        found = (await frames_of(target.cdp)).get(target.frame)
+        if found is None or not self.in_scope(found[1]):
+            raise RefError(f"the input is in {OUTSIDE}")
+        kind = await self._call(target, element, _FILE_KIND)
+        if kind == "folder":
+            raise RefError("the input takes a folder: folders are not uploaded")
+        if kind not in ("one", "many"):
+            raise RefError("the element is not a file input that can be given a file")
+        info = found[1]
+        url = info["url"]
+        if not url.startswith(("http:", "https:")):
+            url = info["securityOrigin"]
+        return FileInput(target, url, kind == "many")
+
+    async def set_files(
+        self, wanted: FileInput, paths: list[str], sending: Callable[[], None]
+    ) -> None:
+        """Give ``paths`` to the input, if it is still the one of the same document.
+
+        ``sending`` is called right before: from then on the page may have the files, as its
+        scripts run before Chrome answers.
+        """
+        target = wanted.target
+        try:
+            found = (await frames_of(target.cdp)).get(target.frame)
+            if found is None or found[1]["loaderId"] != target.loader:
+                raise RefError(_CHANGED_INPUT)
+            element = await self._object(
+                target, target.node, await _world(target.cdp, target.frame)
+            )
+            if not await self._call(target, element, "function () { return this.isConnected; }"):
+                raise RefError(_CHANGED_INPUT)
+            if (await self._file_input(target, element)).url != wanted.url:
+                raise RefError(_CHANGED_INPUT)
+        except RefError:
+            raise
+        except Exception as error:  # the node or its frame no longer exists
+            raise RefError(_CHANGED_INPUT) from error
+        sending()
+        given = {"files": paths, "backendNodeId": target.node}
+        await target.cdp.send("DOM.setFileInputFiles", given)
 
     async def type(self, ref: str, text: str) -> None:
         """Replace the content of a text field or editable element."""

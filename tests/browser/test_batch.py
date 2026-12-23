@@ -67,6 +67,20 @@ class App:
         self.core.send(self.agent, "vai")
         return await started
 
+    async def during_turn(self, call: Callable[[], Awaitable[Any]]) -> Any:
+        """``call`` while a turn of the agent is running, as the bridge takes calls."""
+        done: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+
+        async def script(provider: FakeProvider, prompt: str) -> None:
+            async with asyncio.timeout(20):
+                done.set_result(await call())
+
+        self.devin.script = script
+        self.core.send(self.agent, "vai")
+        result = await done
+        await self.core.supervisor.wait_idle(self.agent)
+        return result
+
     async def run(self, *steps: Any) -> str:
         result, is_error = await (await self.start(*steps))
         await self.core.supervisor.wait_idle(self.agent)
@@ -778,3 +792,8 @@ async def test_the_size_limit_holds_whatever_is_in_the_answer(
     assert len(text) <= 60_000
     assert text.startswith("All 1 steps ran.") and "step 1 santo_browser_open: ok" in text
     assert text.endswith("…[cut: the answer is at its size limit]")
+
+
+async def test_the_description_has_no_word_left_over(app: App) -> None:
+    (tool,) = [t for t in app.core.tools.list() if t.name == BATCH]
+    assert "refused. refused." not in tool.description

@@ -89,6 +89,14 @@ class Gate(Protocol):
         """Whether policy lets the action through without asking. Never asks anybody."""
         ...
 
+    def unattended(self, agent_id: str) -> bool:
+        """Whether the agent is in full mode: what always asks a person then does not."""
+        ...
+
+    def asks_by_rule(self, agent_id: str, action: Action) -> bool:
+        """Whether a rule of the agent or of the organisation says to ask about the action."""
+        ...
+
 
 def build_agent_policy(
     agents: AgentStore,
@@ -203,6 +211,20 @@ class PolicyGate:
             return self._decide(agent_id, action).effect is Effect.ALLOW
         except ToolError:  # unreadable policy
             return False
+
+    def asks_by_rule(self, agent_id: str, action: Action) -> bool:
+        try:
+            decision = self._decide(agent_id, action)
+        except ToolError:  # unreadable policy: ask, which refuses
+            return True
+        return decision.effect is Effect.ASK and (decision.rule is not None or decision.org)
+
+    def unattended(self, agent_id: str) -> bool:
+        try:
+            allows = self._org_policy().allows_full
+        except Exception:  # unreadable policy
+            return False
+        return allows and self._mode_of(agent_id) is PermissionMode.FULL
 
     async def require_tool(
         self, agent_id: str, tool: str, *, title: str, detail: Mapping[str, Any]

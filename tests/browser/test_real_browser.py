@@ -2696,6 +2696,42 @@ async def test_the_session_says_whether_its_window_is_still_there(
     assert not session.alive
 
 
+# --- what a site may not have -----------------------------------------------------------
+
+
+# What asking answers once refused. Camera and microphone have no answer of their own here: on a
+# machine where the system holds back the devices, the request never settles at all.
+def _media(constraints: str) -> str:
+    return (
+        f"Promise.race([navigator.mediaDevices.getUserMedia({constraints})"
+        ".then(() => 'granted', error => 'refused'),"
+        " new Promise(done => setTimeout(() => done('refused'), 3000))])"
+    )
+
+
+_ASKS = {
+    "geolocation": "new Promise(done => navigator.geolocation.getCurrentPosition("
+    "() => done('granted'), error => done(error.code == 1 ? 'refused' : 'other'), "
+    "{timeout: 3000}))",
+    "camera": _media("{video: true}"),
+    "microphone": _media("{audio: true}"),
+    "notifications": "Notification.requestPermission().then(answer => "
+    "answer == 'denied' ? 'refused' : answer)",
+    "clipboard-read": "navigator.clipboard.readText()"
+    ".then(() => 'granted', error => error.name == 'NotAllowedError' ? 'refused' : error.name)",
+    "clipboard-write": "navigator.clipboard.writeText('x')"
+    ".then(() => 'granted', error => error.name == 'NotAllowedError' ? 'refused' : error.name)",
+}
+
+
+@pytest.mark.parametrize("name", _ASKS)
+async def test_a_site_permission_is_refused(site: Site, session: BrowserSession, name: str) -> None:
+    await session.goto(site.ok("/"))
+    state = f"navigator.permissions.query({{name: '{name}'}}).then(found => found.state)"
+    assert await session._page.evaluate(state) == "denied"
+    assert await session._page.evaluate(_ASKS[name]) == "refused"
+
+
 # A page that leads elsewhere must not get the rest of a batch.
 
 
@@ -2784,3 +2820,49 @@ async def test_a_step_that_leads_to_another_site_is_the_last(
     assert f"Stopped after step {len(steps)}: " in text and "1 step(s) not run" in text
     assert ("may not have happened" in text) is not visited
     assert "snapshot of the selected tab" in text  # where it is now can be read
+
+
+# Interfaces to the machine a site does not get: absent, in the page, its frames and its workers.
+_ABSENT = {
+    "WebUSB": "'usb' in navigator",
+    "WebHID": "'hid' in navigator",
+    "Web Serial": "'serial' in navigator",
+    "Web Bluetooth": "'bluetooth' in navigator",
+    "open file picker": "'showOpenFilePicker' in self",
+    "save file picker": "'showSaveFilePicker' in self",
+    "directory picker": "'showDirectoryPicker' in self",
+    "dropped file handles": "typeof DataTransferItem == 'function'"
+    " && 'getAsFileSystemHandle' in DataTransferItem.prototype",
+}
+
+
+async def test_the_machines_interfaces_are_not_offered_to_a_site(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/frames"))
+    asks = "(() => [" + ", ".join(_ABSENT.values()) + "])()"
+    new_frame = (
+        "(() => { const f = document.createElement('iframe'); document.body.appendChild(f);"
+        " return ['usb' in f.contentWindow.navigator,"
+        " 'showOpenFilePicker' in f.contentWindow]; })()"
+    )
+    worker = (
+        "new Promise(done => { const code = \"postMessage(['usb' in navigator,"
+        " 'serial' in navigator, 'hid' in navigator])\";"
+        " new Worker(URL.createObjectURL(new Blob([code]))).onmessage = e => done(e.data) })"
+    )
+    for frame in session._page.frames:
+        assert dict(zip(_ABSENT, await frame.evaluate(asks), strict=True)) == dict.fromkeys(
+            _ABSENT, False
+        )
+    assert await session._page.evaluate(new_frame) == [False, False]
+    assert await session._page.evaluate(worker) == [False, False, False]
+
+
+async def test_a_frame_of_another_site_gets_no_storage_access(
+    site: Site, session: BrowserSession
+) -> None:
+    await session.goto(site.ok("/frames"))
+    other = next(f for f in session._page.frames if f.url.startswith(site.other("")))
+    ask = "document.requestStorageAccess().then(() => 'granted', error => error.name)"
+    assert await other.evaluate(ask) == "NotAllowedError"  # evaluated as after a click
