@@ -130,7 +130,7 @@ def test_the_trigger_migration_keeps_routines_runs_and_the_id_counter(tmp_path: 
     old.close()
 
     new = Database.open(tmp_path / "s.db")
-    assert new.schema_version() == 6
+    assert new.schema_version() == 7
     assert [row["name"] for row in new.query("SELECT name FROM routines")] == ["kept"]
     [run] = new.query("SELECT routine_id, status, chain, origin FROM routine_runs")
     assert tuple(run) == (1, "done", 0, None)

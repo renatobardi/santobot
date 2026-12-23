@@ -32,6 +32,8 @@ _EDIT_MODES = (PermissionMode.ACCEPT_EDITS, PermissionMode.SMART)
 _EDITS = "Editar arquivos na pasta de trabalho"
 # Writing here can turn an edit into code execution or more permissions.
 _PROTECTED_DIRS = frozenset({".git", ".devin"})
+# Scheduling its own return is something the agent may do on its own from "smart" upwards.
+_SMART_TOOLS = frozenset(f"mcp__santobot__santo_followup_{name}" for name in ("create", "cancel"))
 # After one of these, what a later command reaches can no longer be checked in advance.
 _PATH_REDIRECTORS = frozenset({"cd", "pushd", "popd", "ln", "cp", "mv", "export"})
 _CONTENT_READERS = frozenset({"cat", "head", "tail", "wc", "grep", "rg"})
@@ -278,6 +280,9 @@ def decide(
         return allowed
     if agent.mode in _EDIT_MODES and _is_workspace_edit(action, workspace):
         return Decision(Effect.ALLOW, "Edição dentro da pasta de trabalho liberada pelo modo.")
+    smart = agent.mode is PermissionMode.SMART and action.kind is RuleKind.MCP
+    if smart and action.target in _SMART_TOOLS:
+        return Decision(Effect.ALLOW, "Retorno do próprio agente liberado pelo modo.")
     return Decision(Effect.ASK, "Precisa da sua aprovação.")
 
 

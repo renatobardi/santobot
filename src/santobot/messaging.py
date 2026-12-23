@@ -242,6 +242,25 @@ class Messaging:
         )
         return Message(row_id, from_agent, to_agent, body, depth, task_id, reply_to, created_at)
 
+    def turn_origin(self, agent_id: str) -> dict[str, Any] | None:
+        """What something scheduled now must carry from the running turn; None without one.
+
+        The sender keeps the wake rule on it, and depth, root and follow-up count keep the limits.
+        """
+        row = self._db.query_opt(
+            "SELECT id, source FROM tasks WHERE agent_id = ? AND status = 'running'", (agent_id,)
+        )
+        if row is None:
+            return None
+        wake = self._wake_event(row["id"]) or {}
+        origin: dict[str, Any] = {key: wake[key] for key in ("depth", "followup") if key in wake}
+        origin["root"] = wake.get("root", row["id"])
+        kind, _, name = row["source"].partition(":")
+        sender = name if kind == "agent" else wake.get("by")
+        if sender and sender != _HUMAN:
+            origin["by"] = sender
+        return origin
+
     def may_run(self, task: Task) -> str | None:
         """Why a queued turn must not start any more, or None. Checked when it is claimed."""
         blocked = "message.blocked"
@@ -475,7 +494,8 @@ class Messaging:
             raise refuse(_TOO_DEEP)
         if self._wakes("root", root) >= MAX_TURNS_PER_ROOT:
             raise refuse(_TOO_MANY_PER_ROOT)
-        return {"trigger_task": turn, "depth": depth, "root": root}
+        carried = {"followup": origin["followup"]} if "followup" in origin else {}
+        return {"trigger_task": turn, "depth": depth, "root": root, **carried}
 
     def _escalation(self, sender_id: str, target_id: str) -> str | None:
         """Why waking ``target`` would give ``sender`` more power than it has, or None."""

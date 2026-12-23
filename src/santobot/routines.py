@@ -56,7 +56,7 @@ _EVENT_PRINT_EDITS = (
     "Disparada por acontecimento, a execução avulsa é sempre somente leitura: marque a opção."
 )
 # What a fired routine inherits from whoever woke it, for the wake rule and its limits.
-_WAKE_FIELDS = ("by", "depth", "root")
+_WAKE_FIELDS = ("by", "depth", "root", "followup")
 # Compared when there is no token to compare with, so that every refusal does the same work.
 _NO_TOKEN = "0" * 64
 _DEVIN_KINDS = frozenset(
@@ -109,6 +109,8 @@ class Routine:
     token_hash: str | None = field(default=None, repr=False)
     # Only set on the object `create` returns for a webhook: shown once, never stored.
     token: str | None = field(default=None, repr=False, compare=False)
+    # None: the person's routine. Otherwise the agent's own follow-up; see migration 0007.
+    origin: str | None = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +157,7 @@ class RoutineStore:
         read_only: bool | None = None,
         timeout_s: int = 600,
         event_filter: str = "",
+        origin: dict[str, Any] | None = None,
     ) -> Routine:
         if schedule_kind == "webhook":
             schedule_expr = ""
@@ -188,8 +191,8 @@ class RoutineStore:
         token = secrets.token_urlsafe(32) if schedule_kind == "webhook" else None
         routine_id = self._db.execute(
             "INSERT INTO routines(agent_id, name, prompt, schedule_kind, schedule_expr, runner, "
-            "read_only, timeout_s, next_run_at, created_at, token_hash, event_filter) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "read_only, timeout_s, next_run_at, created_at, token_hash, event_filter, origin) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 agent_id,
                 name.strip(),
@@ -203,10 +206,31 @@ class RoutineStore:
                 to_iso(self._now()),
                 token and _hash(token),
                 event_filter if schedule_kind in EVENT_KINDS else "",
+                origin and json.dumps(origin),
             ),
         ).lastrowid
         assert routine_id is not None  # an INSERT always sets it
         return replace(self.get(routine_id), token=token)
+
+    def pending_followups(self, agent_id: str) -> builtins.list[Routine]:
+        """The agent's own follow-ups still to fire, soonest first."""
+        rows = self._db.query(
+            "SELECT * FROM routines WHERE agent_id = ? AND origin IS NOT NULL AND enabled = 1 "
+            "ORDER BY next_run_at, id",
+            (agent_id,),
+        )
+        return [_routine(row) for row in rows]
+
+    def now(self) -> datetime:
+        return self._now()
+
+    def once_at(self, expr: str) -> datetime | None:
+        """The instant of a one-shot written as ``expr``; None if it has passed."""
+        return next_run("once", expr, after=self._now(), tz=self._tz)
+
+    def local_time(self, at: datetime) -> str:
+        """As a one-shot is written."""
+        return at.astimezone(self._tz).strftime("%Y-%m-%dT%H:%M")
 
     def webhook(self, routine_id: int, token: str) -> Routine | None:
         """The routine this token may fire, if any; the caller learns nothing more."""
@@ -590,12 +614,23 @@ class Scheduler:
             return False
         if agent.queue_paused:  # a print run would not go through the queue that is paused
             return self._skip(routine, cause, "o agente está pausado")
+        if routine.origin is not None and not agent.proactive:
+            return self._skip(routine, cause, "a proatividade do agente está desligada")
         editing = routine.runner == "print" and not routine.read_only
         if editing and routine.schedule_kind in EVENT_KINDS:  # stored before it was refused
             return self._skip(routine, cause, _EVENT_PRINT_EDITS)
         if self._busy(routine):
             return self._skip(routine, cause)
         self._store.mark_fired(routine.id)
+        if routine.origin is not None:  # words of the agent, not of the person
+            cause = {"origin": "followup", **json.loads(routine.origin)}
+            scheduled = self._store.local_time(datetime.fromisoformat(routine.created_at))
+            framed = _untrusted("de um retorno agendado por você", routine.prompt)
+            routine = replace(
+                routine,
+                prompt=f"[Retorno que você mesmo agendou em {scheduled}: não é um pedido do "
+                f"usuário.]\n\n{framed}",
+            )
         if context:
             routine = replace(routine, prompt=f"{routine.prompt}\n\n{context}")
         inherited = {key: cause[key] for key in _WAKE_FIELDS if key in cause} if cause else {}
