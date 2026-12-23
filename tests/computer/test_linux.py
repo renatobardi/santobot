@@ -800,3 +800,15 @@ def test_terminals_and_the_like_are_always_asked_about() -> None:
         <= linux.LinuxBackend.always_ask
     )
     assert all(name == name.casefold() for name in linux.LinuxBackend.always_ask)
+
+
+def test_every_file_an_entry_runs_is_reported(tmp_path: Path) -> None:
+    path = entry(
+        tmp_path / "system", "x", "Name=X\nExec=/opt/x/bin --config=/home/a/c.ini /srv/data %U"
+    )
+    resolved = applications(tmp_path)[0].resolve_app("x")
+    assert resolved.files == (str(path), "/opt/x/bin", "/home/a/c.ini", "/srv/data")
+    entry(tmp_path / "system", "y", "Name=Y\nExec=why")
+    assert applications(tmp_path)[0].resolve_app("y").files[1:] == (
+        os.path.join("/usr/bin", "why"),
+    )

@@ -74,6 +74,7 @@ class Resolved:
     handle: object = None  # the backend's own reference to it
     ask_reason: str | None = None  # why no rule may release launching it
     command: str = ""  # what that runs, where the system keeps it apart from the path
+    files: tuple[str, ...] = ()  # none of these may live where an agent writes
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "path", clean_name(self.path))

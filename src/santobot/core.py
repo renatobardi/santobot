@@ -339,7 +339,10 @@ def build_core(
     browser = BrowserManager(agents=agents, gate=gate, forbidden_ports=(panel_port,))
     register_browser_tools(tools, browser)
     computer = ComputerController(
-        gate=gate, audit=audit, shots_dir=ensure_private_dir(home / "screenshots")
+        gate=gate,
+        audit=audit,
+        shots_dir=ensure_private_dir(home / "screenshots"),
+        forbidden=lambda: [home, *(agent.workspace for agent in agents.list())],
     )
     register_computer_tools(tools, computer)
 

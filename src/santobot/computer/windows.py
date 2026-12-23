@@ -150,8 +150,8 @@ def resolve_executable(
     registered: Callable[[str], str | None],
     directories: Sequence[str],
     isfile: Callable[[str], bool],
-) -> str | None:
-    """Full path of the program ``name``: what is installed for the machine comes first.
+) -> tuple[str, bool] | None:
+    """Full path of the program ``name`` and whether only an administrator could put it there.
 
     Never the current directory or ``PATH``, where a file dropped by anyone would be found.
     ``registered`` reads the "App Paths" entry of a registry hive.
@@ -164,11 +164,12 @@ def resolve_executable(
         return path if local and same and isfile(path) else None
 
     if found := app_path("HKLM"):
-        return found
+        return found, True
     for directory in directories:
         if isfile(path := ntpath.join(directory, name)):
-            return path
-    return app_path("HKCU")
+            return path, True
+    mine = app_path("HKCU")
+    return None if mine is None else (mine, False)
 
 
 class WindowsNative:
@@ -236,7 +237,7 @@ class WindowsNative:
         window = user32.WindowFromPoint(wintypes.POINT(x, y))
         return _process_name(user32.GetAncestor(window, _GA_ROOT) if window else None)
 
-    def executable(self, name: str) -> str | None:
+    def executable(self, name: str) -> tuple[str, bool] | None:
         if sys.platform != "win32":
             return None
         import winreg
@@ -351,10 +352,15 @@ class WindowsBackend:
 
     def resolve_app(self, identifier: str) -> Resolved:
         _require_exe_name(identifier)
-        path = self._native.executable(identifier)
-        if path is None:
+        found = self._native.executable(identifier)
+        if found is None:
             raise ValueError(f"app não encontrado: {identifier}")
-        return Resolved(_app(ntpath.basename(path)), path=path)
+        path, trusted = found
+        reason = None
+        if not trusted:
+            reason = "Só o registro do seu usuário aponta este programa: confira o caminho."
+        app = _app(ntpath.basename(path))
+        return Resolved(app, path=path, ask_reason=reason, files=(path,))
 
     def launch_app(self, resolved: Resolved) -> None:
         try:

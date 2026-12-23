@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,6 +25,7 @@ class FakeNative:
         self.installed = {"com.apple.notes": notes}
         self.opened: dict[str, tuple[str, str, str]] = {}
         self.launched: list[str] = []
+        self.links: dict[str, str] = {}  # symbolic links
         self.files: dict[str, tuple[str, ...]] = {}
         self.frame: tuple[int, int, int, int] = (0, 25, 1470, 861)  # menu bar and Dock out
 
@@ -41,6 +43,12 @@ class FakeNative:
 
     def path_of(self, url: str) -> str:
         return url.removeprefix("file://")
+
+    def real_path(self, path: str) -> str:
+        return self.links.get(path, path)
+
+    def home(self) -> str:
+        return "/Users/me"
 
     def launch(self, url: str) -> None:
         self.launched.append(url)
@@ -496,16 +504,20 @@ def test_focus_needs_a_running_app() -> None:
         backend.running_app("com.apple.Notes")
     with pytest.raises(ValueError, match="não encontrado"):
         backend.resolve_app("com.apple.Nope")
-    native.opened = {"com.apple.notes": ("Notes", "com.apple.Notes", "file:///running")}
+    native.opened = {
+        "com.apple.notes": ("Notes", "com.apple.Notes", "file:///Applications/Running.app")
+    }
     notes = backend.running_app("com.apple.Notes")
     assert notes.app == AppInfo("Notes", "com.apple.Notes")
     backend.focus_app(notes)
-    assert native.launched == ["file:///running"]
+    assert native.launched == ["file:///Applications/Running.app"]
 
 
 def test_an_app_that_quit_is_not_started_by_focusing() -> None:
     backend, native = make()
-    native.opened = {"com.apple.notes": ("Notes", "com.apple.Notes", "file:///running")}
+    native.opened = {
+        "com.apple.notes": ("Notes", "com.apple.Notes", "file:///Applications/Running.app")
+    }
     notes = backend.running_app("com.apple.Notes")
     native.opened = {}
     with pytest.raises(ComputerUnavailable):
@@ -570,3 +582,68 @@ def test_terminals_and_the_like_are_always_asked_about() -> None:
         <= macos.MacBackend.always_ask
     )
     assert all(name == name.casefold() for name in macos.MacBackend.always_ask)
+
+
+def installed_at(path: str, link: str | None = None) -> tuple[macos.MacBackend, FakeNative]:
+    backend, native = make()
+    found = ("Tool", "com.example.tool", f"file://{path}")
+    native.installed = native.opened = {"com.example.tool": found}
+    if link is not None:
+        native.links = {path: link}
+    return backend, native
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/Applications/Tool.app",
+        "/Applications/Utilities/Tool.app",
+        "/System/Applications/Tool.app",
+        "/System/Library/CoreServices/Tool.app",
+    ],
+)
+def test_apps_of_the_standard_folders(path: str) -> None:
+    backend, _ = installed_at(path)
+    resolved = backend.resolve_app("com.example.tool")
+    assert resolved.ask_reason is None and resolved.files == (path,)
+
+
+def test_safari_lives_in_a_sealed_system_volume() -> None:
+    backend, _ = installed_at("/Applications/Tool.app", "/System/Cryptexes/App/Tool.app")
+    assert backend.resolve_app("com.example.tool").ask_reason is None
+
+
+@pytest.mark.parametrize(
+    ("path", "link"),
+    [
+        ("/Users/me/Applications/Tool.app", None),
+        ("/Applications/Tool.app", "/Users/me/Applications/Tool.app"),
+    ],
+)
+def test_apps_of_the_users_own_folder_always_ask(path: str, link: str | None) -> None:
+    backend, _ = installed_at(path, link)
+    assert backend.resolve_app("com.example.tool").ask_reason is not None
+    assert backend.running_app("com.example.tool").ask_reason is not None
+
+
+@pytest.mark.parametrize(
+    ("path", "link"),
+    [
+        ("/Users/me/Downloads/Tool.app", None),
+        ("/private/tmp/Tool.app", None),
+        ("/Applications/Tool.app", "/Users/me/project/Tool.app"),
+        ("/Applications/../Users/me/Tool.app", None),
+        ("/ApplicationsX/Tool.app", None),
+    ],
+)
+def test_apps_elsewhere_are_not_launched(path: str, link: str | None) -> None:
+    backend, _ = installed_at(path, link)
+    for find in (backend.resolve_app, backend.running_app):
+        with pytest.raises(ValueError, match="pastas padrão"):
+            find("com.example.tool")
+
+
+def test_native_folder_lookups() -> None:
+    native = object.__new__(macos.PyObjCNative)
+    assert native.home() == os.path.expanduser("~")
+    assert native.real_path(__file__) == os.path.realpath(__file__)

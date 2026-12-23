@@ -47,7 +47,7 @@ from santobot.computer.backend import (
 )
 from santobot.computer.capture import capture_png, png_size, screen_scale, to_screen
 from santobot.gate import Gate
-from santobot.permissions.rules import Action, RuleKind
+from santobot.permissions.rules import Action, RuleKind, is_under
 from santobot.redact import redact
 from santobot.tools import JsonDict, Tool, ToolError, ToolRegistry
 
@@ -100,7 +100,10 @@ class ComputerController:
         shots_dir: Path,
         backend_factory: Callable[[], InputBackend] = load_backend,
         capture: Callable[..., bytes] = capture_png,
+        forbidden: Callable[[], Sequence[Path]] = tuple,
     ) -> None:
+        """``forbidden`` lists the folders agents write in: nothing there is ever launched."""
+        self._forbidden = forbidden
         self._gate = gate
         self._audit = audit
         self._shots_dir = shots_dir
@@ -216,6 +219,8 @@ class ComputerController:
         detail["caminho"] = resolved.path
         if resolved.command:
             detail["comando"] = resolved.command
+        if len(resolved.files) > 1:
+            detail["programa"] = clean_name(resolved.files[1])
         await self._require(
             agent_id,
             backend,
@@ -233,7 +238,19 @@ class ComputerController:
         backend = self._load()
         resolved = self._lookup(backend.running_app, arguments["app"])
         app = resolved.app
-        await self._approve(agent_id, backend, app, "santo_app_focus", {})
+        detail = {"caminho": resolved.path}
+        if resolved.ask_reason:  # not released by the session approval either
+            await self._require(
+                agent_id,
+                backend,
+                app,
+                _app_action(app),
+                title=f"Trazer o app {app.name} para a frente",
+                detail={"app": app.name, "action": "santo_app_focus", **detail},
+                ask_reason=resolved.ask_reason,
+            )
+        else:
+            await self._approve(agent_id, backend, app, "santo_app_focus", detail)
         focus = functools.partial(backend.focus_app, resolved)
         await self._switch(agent_id, "santo_app_focus", app.target, focus)
         return f"Asked the system to bring {app.name} to the front."
@@ -242,9 +259,13 @@ class ComputerController:
         if not APP_ID.fullmatch(identifier):
             raise ToolError("identificador de app inválido: não use caminho, URL nem argumentos")
         try:
-            return find(identifier)
+            resolved = find(identifier)
         except (ComputerUnavailable, ValueError) as error:
             raise ToolError(str(error)) from error
+        for file in resolved.files:
+            if any(is_under(file, folder, folder) for folder in self._forbidden()):
+                raise ToolError("o app está numa pasta de um agente ou do SantoBot: não é aberto")
+        return resolved
 
     async def _switch(
         self, agent_id: str, tool: str, target: str, post: Callable[[], None]

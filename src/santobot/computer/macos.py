@@ -5,6 +5,8 @@ Every system call goes through ``PyObjCNative``, so tests inject a fake and noth
 
 from __future__ import annotations
 
+import os
+import posixpath
 import re
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -33,6 +35,13 @@ ACCESSIBILITY_HELP = (
 # CoreGraphics constants (checked against Quartz by the tests).
 _MOUSE = {"left": (1, 2, 0), "right": (3, 4, 1)}  # down event, up event, button number
 _MOVED, _DRAGGED = 5, 6
+# Where applications are launched from. Safari is a link into the sealed cryptexes.
+_APP_DIRS = (
+    "/Applications",
+    "/System/Applications",
+    "/System/Library/CoreServices",
+    "/System/Cryptexes",
+)
 _BUNDLE_ID = re.compile(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
 # Wheel notches as (vertical, horizontal): positive is up and left.
 _WHEEL = {"up": (1, 0), "down": (-1, 0), "left": (0, 1), "right": (0, -1)}
@@ -167,6 +176,12 @@ class PyObjCNative:
         urls = (apps[0].bundleURL(), apps[0].executableURL())
         return tuple(str(u.lastPathComponent()).removesuffix(".app") for u in urls if u is not None)
 
+    def real_path(self, path: str) -> str:
+        return os.path.realpath(path)
+
+    def home(self) -> str:
+        return os.path.expanduser("~")
+
     def path_of(self, url: Any) -> str:
         return str(url.path())
 
@@ -244,6 +259,10 @@ class PyObjCNative:
 def _contains(bounds: tuple[int, int, int, int], x: int, y: int) -> bool:
     left, top, width, height = bounds
     return left <= x < left + width and top <= y < top + height
+
+
+def _inside(path: str, folder: str) -> bool:
+    return path.casefold().startswith(folder.casefold() + "/")
 
 
 def _chunks(text: str) -> Iterator[str]:
@@ -345,7 +364,27 @@ class MacBackend:
         if found is None:
             raise ValueError(f"app não {state}: {identifier}")
         name, bundle_id, url = found
-        return Resolved(self._app(name, bundle_id), path=self._native.path_of(url), handle=url)
+        path = self._native.path_of(url)
+        real = self._native.real_path(path)
+        return Resolved(
+            self._app(name, bundle_id),
+            path=path,
+            handle=url,
+            ask_reason=self._location(path, real),
+            files=(real,),
+        )
+
+    def _location(self, path: str, real: str) -> str | None:
+        """Why a person has to look at where this bundle is; raises if it is never launched."""
+        own = posixpath.join(self._native.home(), "Applications")
+        reason = None
+        for place in map(posixpath.normpath, (path, real)):
+            if any(_inside(place, folder) for folder in _APP_DIRS):
+                continue
+            if not _inside(place, own):
+                raise ValueError("o app está fora das pastas padrão de aplicativos")
+            reason = "O app está na sua pasta Aplicativos, que pode ser alterada: confira."
+        return reason
 
     def move(self, x: int, y: int) -> None:
         self._require_accessibility()

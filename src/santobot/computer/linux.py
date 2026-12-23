@@ -11,6 +11,7 @@ import contextlib
 import ctypes
 import functools
 import os
+import posixpath
 import shlex
 import shutil
 import subprocess
@@ -447,6 +448,14 @@ def _run(argv: list[str]) -> int:
     ).returncode
 
 
+def _files_of(entry: _Entry, program: str) -> tuple[str, ...]:
+    """The entry, its program and every path its command line names."""
+    words = shlex.split(entry.exec_line)
+    named = [w if w.startswith("/") else w.partition("=")[2] for w in words]
+    paths = [str(entry.path), program, *(path for path in named if path.startswith("/"))]
+    return tuple(dict.fromkeys(filter(None, paths)))
+
+
 def user_writable(path: Path, home: str) -> bool:
     """Whether the user, and so an agent with a shell, can put something else at ``path``."""
     mine = Path(home).resolve()
@@ -687,7 +696,7 @@ class LinuxBackend:
         entry = self._entry(identifier)
         entry_id = entry.path.stem
         program = entry.executable
-        if not os.path.isabs(program):
+        if not posixpath.isabs(program):
             program = self._which(program) or ""
         reason = None
         if self._writable(entry.path) or (program and self._writable(Path(program))):
@@ -699,6 +708,7 @@ class LinuxBackend:
             handle=(entry.path, entry.text),
             ask_reason=reason,
             command=entry.exec_line,
+            files=_files_of(entry, program),
         )
 
     def launch_app(self, resolved: Resolved) -> None:

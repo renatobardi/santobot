@@ -22,6 +22,7 @@ class FakeNative:
             (9, "notepad.exe", "a.txt - Notepad"),
         ]
         self.may_activate = True
+        self.trusted = True
 
     def window_process_name_at(self, x: int, y: int) -> str | None:
         return self.under_pointer
@@ -44,8 +45,9 @@ class FakeNative:
     def wheel(self, delta: int, *, horizontal: bool) -> None:
         self.calls.append(("wheel", delta, horizontal))
 
-    def executable(self, name: str) -> str | None:
-        return self.installed.get(name.casefold())
+    def executable(self, name: str) -> tuple[str, bool] | None:
+        path = self.installed.get(name.casefold())
+        return None if path is None else (path, self.trusted)
 
     def start(self, path: str) -> None:
         self.calls.append(("start", path))
@@ -268,7 +270,7 @@ def test_a_window_handle_reused_by_another_process_is_not_focused() -> None:
 
 def resolve(
     name: str, *, machine: str | None = None, user: str | None = None, files: Sequence[str] = ()
-) -> str | None:
+) -> tuple[str, bool] | None:
     registered = {"HKLM": machine, "HKCU": user}
     return windows.resolve_executable(
         name,
@@ -282,12 +284,21 @@ def test_resolves_app_paths_and_system_directories_only() -> None:
     system = r"C:\Windows\System32\app.exe"
     installed = r"C:\Program Files\App\app.exe"
     mine = r"C:\Users\me\app.exe"
-    assert resolve("app.exe", files=[system]) == system
-    assert resolve("app.exe", machine=f'"{installed}"', files=[system, installed]) == installed
-    # What the user (or an agent) may write never shadows the system.
-    assert resolve("app.exe", user=mine, files=[system, mine]) == system
-    assert resolve("app.exe", user=mine, files=[mine]) == mine
+    assert resolve("app.exe", files=[system]) == (system, True)
+    machine = resolve("app.exe", machine=f'"{installed}"', files=[system, installed])
+    assert machine == (installed, True)
+    # What the user (or an agent) may write never shadows the system, and needs a person.
+    assert resolve("app.exe", user=mine, files=[system, mine]) == (system, True)
+    assert resolve("app.exe", user=mine, files=[mine]) == (mine, False)
     assert resolve("app.exe") is None
+
+
+def test_an_entry_of_the_current_user_only_is_always_asked() -> None:
+    native = FakeNative()
+    native.trusted = False
+    resolved = windows.WindowsBackend(native).resolve_app("notepad.exe")
+    assert resolved.ask_reason is not None
+    assert resolved.files == (resolved.path,)
 
 
 @pytest.mark.parametrize(

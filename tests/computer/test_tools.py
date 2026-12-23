@@ -209,6 +209,7 @@ class Rig:
             shots_dir=self.shots,
             backend_factory=lambda: self.backend,
             capture=self.capture,
+            forbidden=lambda: (tmp_path / "workspace", tmp_path / "santobot"),
         )
         self.registry = ToolRegistry()
         register_computer_tools(self.registry, self.controller)
@@ -1134,3 +1135,37 @@ async def test_a_source_the_user_can_write_is_always_asked(rig: Rig) -> None:
     await rig.call("santo_app_open", {"app": "com.apple.Notes"})
     assert rig.gate.asked_always == [True]
     assert rig.gate.calls[0][3]["aviso"] == "entrada de uma pasta sua"
+
+
+# --- where a launched file may live ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("folder", ["workspace", "santobot"])
+@pytest.mark.parametrize("name", APP_TOOLS)
+async def test_nothing_inside_a_workspace_or_santobot_is_launched(
+    rig: Rig, tmp_path: Path, name: str, folder: str
+) -> None:
+    planted = str(tmp_path / folder / "bin" / "tool")
+    rig.backend.resolved = {"files": ("/Applications/Notes.app", planted)}
+    with pytest.raises(ToolError):
+        await rig.call(name, {"app": "com.apple.Notes"})
+    assert rig.backend.events == []
+
+
+async def test_the_focus_prompt_shows_the_path_too(rig: Rig) -> None:
+    await rig.call("santo_app_focus", {"app": "com.apple.Notes"})
+    assert rig.gate.calls[0][3]["caminho"] == "/Applications/Notes.app"
+
+
+async def test_focus_of_an_app_from_a_user_folder_is_always_asked(rig: Rig) -> None:
+    await rig.call("santo_app_focus", {"app": "com.apple.Notes"})
+    rig.backend.resolved = {"ask_reason": "pasta sua"}
+    await rig.call("santo_app_focus", {"app": "com.apple.Notes"})
+    assert rig.gate.asked_always == [False, True]
+    assert rig.gate.calls[1][3]["aviso"] == "pasta sua"
+
+
+async def test_the_prompt_names_the_program_behind_the_entry(rig: Rig) -> None:
+    rig.backend.resolved = {"files": ("/usr/share/applications/n.desktop", "/usr/bin/notes")}
+    await rig.call("santo_app_open", {"app": "com.apple.Notes"})
+    assert rig.gate.calls[0][3]["programa"] == "/usr/bin/notes"
