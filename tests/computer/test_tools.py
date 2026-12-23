@@ -21,6 +21,7 @@ from santobot.computer.backend import (
     Resolved,
     ScreenWindow,
     WindowInfo,
+    perform_drag,
     validate_key,
 )
 from santobot.computer.capture import WindowView, capture_png, png_size
@@ -1806,3 +1807,35 @@ async def test_a_takeover_does_not_wait_for_ever(rig: Rig) -> None:
     assert await rig.controller.settle("bot") is False
     release.set()
     await asyncio.gather(call, return_exceptions=True)
+
+
+async def test_a_takeover_that_stops_a_drag_releases_the_button(rig: Rig) -> None:
+    """The drag of the real backends, which all go through ``perform_drag``."""
+    taken: list[bool] = []
+    events: list[str] = []
+    rig.controller.held = lambda agent_id: bool(taken)
+
+    def moved(point: tuple[int, int]) -> None:
+        events.append("move")
+        taken.append(True)  # the person takes the browser over halfway
+
+    def drag(
+        path: Sequence[tuple[int, int]],
+        duration: float,
+        check: Callable[[tuple[int, int]], None],
+    ) -> None:
+        perform_drag(
+            path,
+            0.0,
+            check=check,
+            press=lambda point: events.append("press"),
+            move=moved,
+            release=lambda point: events.append("release"),
+        )
+
+    rig.backend.drag = drag  # type: ignore[method-assign]
+    arguments = {"x": 10, "y": 10, "to_x": 100, "to_y": 100}
+    with pytest.raises(ToolError):
+        await rig.call("santo_screen_drag", arguments)
+    assert events[:2] == ["press", "move"] and events[-1] == "release"
+    assert events.count("move") <= 2  # the one under way, and the way back to where it began
