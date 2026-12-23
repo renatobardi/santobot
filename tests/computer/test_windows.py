@@ -355,3 +355,7 @@ def test_drag_stops_where_the_check_refuses() -> None:
     with pytest.raises(LookupError):
         windows.WindowsBackend(FakeNative()).drag([(1, 1), (2, 2), (3, 3)], 0.0, check)
     assert (3, 3) in posted
+
+
+def test_where_lookups_run() -> None:
+    assert windows.WindowsBackend.threaded_lookups is False

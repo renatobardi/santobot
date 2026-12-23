@@ -315,6 +315,7 @@ def _require_exe_name(identifier: str) -> None:
 
 
 class WindowsBackend:
+    threaded_lookups = False
     always_ask = _ALWAYS_ASK
 
     def __init__(self, native: Any = None) -> None:

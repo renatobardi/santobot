@@ -53,6 +53,7 @@ POINTED = INPUTS[3:]
 
 
 class FakeBackend:
+    threaded_lookups = False
     always_ask = frozenset({"com.apple.terminal", "python"})
 
     def __init__(self) -> None:
@@ -1259,3 +1260,27 @@ async def test_a_drag_is_checked_again_at_every_step(rig: Rig, change: str) -> N
     assert "Terminal" not in str(error.value)
     assert len(reached) == 3  # it stopped there
     assert [event[0] for event in rig.audit.events] == ["computer.action", "computer.refused"]
+
+
+@pytest.mark.parametrize("threaded", [True, False])
+async def test_slow_lookups_run_outside_the_event_loop(rig: Rig, threaded: bool) -> None:
+    seen: dict[str, bool] = {}
+    loop_thread = threading.get_ident()
+    fake = rig.backend
+    fake.threaded_lookups = threaded
+
+    def spying(name: str) -> None:
+        inner = getattr(fake, name)
+
+        def call(*args: Any) -> Any:
+            seen[name] = threading.get_ident() != loop_thread
+            return inner(*args)
+
+        setattr(fake, name, call)
+
+    for name in ("frontmost_app", "window_owner_at", "list_windows", "resolve_app"):
+        spying(name)
+    await rig.call("santo_screen_click", {"x": 1, "y": 2})
+    await rig.call("santo_window_list", {})
+    await rig.call("santo_app_open", {"app": "com.apple.Notes"})
+    assert seen == dict.fromkeys(seen, threaded) and len(seen) == 4

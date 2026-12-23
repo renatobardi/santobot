@@ -14,6 +14,7 @@ import os
 import posixpath
 import shlex
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -56,6 +57,7 @@ _ErrorHandler = ctypes.CFUNCTYPE(_int, ctypes.c_void_p, ctypes.c_void_p)
 _X11: dict[str, tuple[Any, list[Any]]] = {
     "XOpenDisplay": (_Display, [ctypes.c_char_p]),
     "XSetErrorHandler": (ctypes.c_void_p, [_ErrorHandler]),
+    "XSetIOErrorHandler": (ctypes.c_void_p, [ctypes.c_void_p]),
     "XDefaultRootWindow": (_Window, [_Display]),
     "XDefaultScreen": (_int, [_Display]),
     "XDisplayWidth": (_int, [_Display, _int]),
@@ -91,6 +93,15 @@ _FROM_PAGER = 2  # window managers honour activation requests that say so
 _XKB_CORE_KEYBOARD = 0x100
 _LOCK_MASK = 2
 _MAX_DESCENDANTS = 64
+_MAX_ENTRY_BYTES = 512 * 1024
+_DISPLAY_LOST = "A conexão com o servidor X11 caiu: reinicie o SantoBot."
+
+# Module level, so that Xlib never holds a callback that was freed.
+_IOErrorHandler = ctypes.CFUNCTYPE(_int, ctypes.c_void_p)
+_IOExitHandler = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+_lost: set[int] = set()  # displays whose connection is gone
+_on_io_error = _IOErrorHandler(lambda display: 0)
+_on_io_exit = _IOExitHandler(lambda display, data: _lost.add(display))
 
 
 class _ClientMessage(ctypes.Structure):
@@ -142,9 +153,17 @@ class X11Native:
         # Xlib's default handler ends the process, and windows vanish between two calls.
         self._ignore_errors = _ErrorHandler(lambda display, event: 0)
         self._x11.XSetErrorHandler(self._ignore_errors)
+        self._x11.XSetIOErrorHandler(_on_io_error)
         self._display = self._x11.XOpenDisplay(env["DISPLAY"].encode())
         if not self._display:
             raise ComputerUnavailable("Não foi possível conectar ao servidor X11.")
+        _lost.discard(self._display)
+        # libX11 1.7 and later: without it a lost connection ends the process.
+        with contextlib.suppress(AttributeError):
+            set_exit_handler = self._x11.XSetIOErrorExitHandler
+            set_exit_handler.restype = None
+            set_exit_handler.argtypes = [_Display, _IOExitHandler, ctypes.c_void_p]
+            set_exit_handler(self._display, _on_io_exit, None)
         unused = [_int(), _int(), _int(), _int()]
         if not self._xtst.XTestQueryExtension(self._display, *map(ctypes.byref, unused)):
             raise ComputerUnavailable("O servidor X11 não tem a extensão XTEST.")
@@ -155,8 +174,14 @@ class X11Native:
     def _locked(self) -> Iterator[Any]:
         with self._lock:
             # Again each time: the handler is global and screen capture installs its own.
+            self._check_alive()
             self._x11.XSetErrorHandler(self._ignore_errors)
             yield self._display
+            self._check_alive()
+
+    def _check_alive(self) -> None:
+        if self._display in _lost:
+            raise ComputerUnavailable(_DISPLAY_LOST)
 
     def screen_size(self) -> tuple[int, int]:
         with self._locked() as display:
@@ -286,7 +311,9 @@ class X11Native:
             if not self._x11.XQueryTree(display, window, *references) or not data.value:
                 return []
             try:
-                return ctypes.cast(data, ctypes.POINTER(_Window))[: count.value]
+                # Any program may create windows by the thousand.
+                shown = min(count.value, _MAX_DESCENDANTS)
+                return ctypes.cast(data, ctypes.POINTER(_Window))[:shown]
             finally:
                 self._x11.XFree(data)
 
@@ -300,7 +327,7 @@ class X11Native:
                 client = candidate
                 break
             if len(pending) < _MAX_DESCENDANTS:
-                pending += self._children(candidate)
+                pending += self._children(candidate)[: _MAX_DESCENDANTS - len(pending)]
         return next(iter(self._numbers(client, "_NET_WM_PID")), None)
 
     def process_name(self, pid: int | None) -> str | None:
@@ -466,10 +493,22 @@ def user_writable(path: Path, home: str) -> bool:
     )
 
 
+def _read_text(path: Path) -> str:
+    """A small regular file: a pipe named like an entry must not block."""
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(descriptor, "rb") as file:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError("not a regular file")
+        data = file.read(_MAX_ENTRY_BYTES + 1)
+    if len(data) > _MAX_ENTRY_BYTES:
+        raise ValueError("file too large")
+    return data.decode("utf-8", "replace")
+
+
 def _read_entry(path: Path) -> _Entry | None:
     parser = configparser.RawConfigParser(strict=False, delimiters=("=",))
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = _read_text(path)
         parser.read_string(text)
         section = parser["Desktop Entry"]
         words = shlex.split(section.get("exec", ""))
@@ -494,6 +533,7 @@ def _read_entry(path: Path) -> _Entry | None:
 
 
 class LinuxBackend:
+    threaded_lookups = True  # X11 round trips and every desktop entry
     always_ask = _ALWAYS_ASK
 
     def __init__(

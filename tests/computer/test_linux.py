@@ -6,6 +6,7 @@ import ctypes
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
@@ -825,3 +826,73 @@ def test_drag_stops_where_the_check_refuses() -> None:
     with pytest.raises(LookupError):
         make()[0].drag([(1, 1), (2, 2), (3, 3)], 0.0, check)
     assert (3, 3) in posted
+
+
+# --- local programs must not stall or end the process ---------------------------------------------
+
+
+def test_the_walk_over_a_windows_children_is_bounded(tmp_path: Path) -> None:
+    server = Server()
+    native = server.native(tmp_path)
+    server.children = {40: list(range(1000, 11000)), 1000: list(range(20000, 30000))}
+    assert native.pid_of(40) is None
+    assert len(server.named("XGetWindowProperty")) <= 65  # the candidates and one pid
+    assert len(server.named("XQueryTree")) <= 64
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no FIFOs")
+def test_a_pipe_named_like_an_entry_does_not_block(tmp_path: Path) -> None:
+    pipe = tmp_path / "system" / "applications" / "trap.desktop"
+    pipe.parent.mkdir(parents=True)
+    os.mkfifo(pipe)
+    done: list[object] = []
+    reader = threading.Thread(target=lambda: done.append(linux._read_entry(pipe)), daemon=True)
+    reader.start()
+    reader.join(2)
+    blocked = reader.is_alive()
+    if blocked:  # free the thread before failing
+        os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+    assert not blocked and done == [None]
+
+
+def test_an_oversized_entry_is_ignored(tmp_path: Path) -> None:
+    padding = "Comment=" + "x" * (1024 * 1024)
+    entry(tmp_path / "system", "big", f"Name=Big\nExec=big\n{padding}")
+    with pytest.raises(ValueError, match="não encontrado"):
+        applications(tmp_path)[0].resolve_app("big")
+
+
+def test_a_dying_x_server_raises_instead_of_exiting(tmp_path: Path) -> None:
+    server = Server()
+    handlers: list[Any] = []
+    server.x11.results["XSetIOErrorExitHandler"] = lambda display, handler, data: handlers.append(
+        handler
+    )
+    server.x11.results["XSync"] = lambda display, discard: handlers[0](display, None)
+    native = server.native(tmp_path)
+    assert server.named("XSetIOErrorHandler")  # the default one prints and calls exit()
+    with pytest.raises(ComputerUnavailable, match="caiu"):
+        native.motion(1, 2)
+    server.calls.clear()
+    with pytest.raises(ComputerUnavailable, match="caiu"):
+        native.screen_size()
+    assert not server.named("XDisplayWidth")  # the dead connection is not used again
+    linux._lost.clear()
+
+
+def test_an_old_libx11_without_the_exit_handler_still_loads(tmp_path: Path) -> None:
+    server = Server()
+    original = Library.__getattr__
+
+    class Old(Library):
+        def __getattr__(self, name: str) -> Function:
+            if name == "XSetIOErrorExitHandler":
+                raise AttributeError(name)
+            return original(self, name)
+
+    server.x11.__class__ = Old
+    assert server.native(tmp_path).screen_size() == (1920, 1080)
+
+
+def test_where_lookups_run() -> None:
+    assert linux.LinuxBackend.threaded_lookups is True

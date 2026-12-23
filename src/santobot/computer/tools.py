@@ -31,6 +31,7 @@ import os
 import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
+from typing import TypeVar
 
 from santobot.audit import Audit
 from santobot.computer.backend import (
@@ -52,6 +53,7 @@ from santobot.permissions.rules import Action, RuleKind, is_under
 from santobot.redact import redact
 from santobot.tools import JsonDict, Tool, ToolError, ToolRegistry
 
+_T = TypeVar("_T")
 _Handler = Callable[[str, JsonDict], Awaitable[str]]
 _MAX_TEXT = 2000
 _PREVIEW = 200
@@ -252,8 +254,8 @@ class ComputerController:
         return f"Dragged from ({x}, {y}) to ({to_x}, {to_y})."
 
     async def _verify(self, backend: InputBackend, app: AppInfo, point: tuple[int, int]) -> None:
-        self._require_front(backend, app)
-        self._require_owner(backend, app, point, strict=True)
+        await self._require_front(backend, app)
+        await self._require_owner(backend, app, point, strict=True)
 
     def refused(self, agent_id: str, tool: str, why: str) -> None:
         self._audit.record(
@@ -273,7 +275,7 @@ class ComputerController:
     async def _open(self, agent_id: str, identifier: str) -> str:
         backend = self._load()
         asked = _asked_action(RuleKind.OPEN, identifier)
-        resolved, problem = self._lookup(agent_id, asked, backend.resolve_app)
+        resolved, problem = await self._lookup(agent_id, backend, asked, backend.resolve_app)
         if resolved is None:
             await self._require(
                 agent_id,
@@ -309,7 +311,7 @@ class ComputerController:
     async def _focus(self, agent_id: str, identifier: str) -> str:
         backend = self._load()
         asked = _asked_action(RuleKind.APP, identifier)
-        resolved, problem = self._lookup(agent_id, asked, backend.running_app)
+        resolved, problem = await self._lookup(agent_id, backend, asked, backend.running_app)
         if resolved is None:
             if identifier not in self._approved.get(agent_id, set()):
                 await self._require(
@@ -339,8 +341,12 @@ class ComputerController:
         await self._switch(agent_id, "santo_app_focus", app.target, focus)
         return f"Asked the system to bring {app.name} to the front."
 
-    def _lookup(
-        self, agent_id: str, asked: Action, find: Callable[[str], Resolved]
+    async def _lookup(
+        self,
+        agent_id: str,
+        backend: InputBackend,
+        asked: Action,
+        find: Callable[[str], Resolved],
     ) -> tuple[Resolved | None, str]:
         """What ``asked`` names, or why it cannot be used.
 
@@ -350,7 +356,7 @@ class ComputerController:
         if self._gate.denies(agent_id, asked):
             raise ToolError("bloqueado por regra")
         try:
-            resolved = find(asked.target)
+            resolved = await self._ask_backend(backend, functools.partial(find, asked.target))
         except (ComputerUnavailable, ValueError) as error:
             return None, str(error)
         for file in resolved.files:
@@ -375,7 +381,7 @@ class ComputerController:
         """Windows of approved applications only; nobody is asked about the others."""
         backend = self._load()
         try:
-            windows = backend.list_windows()
+            windows = await self._ask_backend(backend, backend.list_windows)
         except ComputerUnavailable as error:
             raise ToolError(str(error)) from error
         approved = self._approved.get(agent_id, set())
@@ -431,10 +437,10 @@ class ComputerController:
     async def _authorize(
         self, agent_id: str, backend: InputBackend, tool: str, detail: JsonDict
     ) -> AppInfo:
-        app = self._frontmost(backend)
+        app = await self._frontmost(backend)
         await self._approve(agent_id, backend, app, tool, detail)
         # An approval can take minutes: never act on an app other than the one approved.
-        self._require_front(backend, app)
+        await self._require_front(backend, app)
         return app
 
     async def _approve(
@@ -474,17 +480,23 @@ class ComputerController:
             agent_id, action, title=title, detail=detail, ask_always=bool(warnings)
         )
 
-    def _require_front(self, backend: InputBackend, app: AppInfo) -> None:
-        now = self._frontmost(backend)
+    async def _ask_backend(self, backend: InputBackend, call: Callable[[], _T]) -> _T:
+        """A lookup, in a thread where the backend says it may take long."""
+        if backend.threaded_lookups:
+            return await asyncio.to_thread(call)
+        return call()  # macOS: AppKit is only kept up to date on the loop's thread
+
+    async def _require_front(self, backend: InputBackend, app: AppInfo) -> None:
+        now = await self._frontmost(backend)
         if now != app:  # the other one is not named: the agent has no approval for it
             raise _Refused(
                 f"o app em primeiro plano mudou; traga {app.name} para frente e tente de novo",
                 f"o app em primeiro plano mudou de {app.name} para {now.name}",
             )
 
-    def _frontmost(self, backend: InputBackend) -> AppInfo:
+    async def _frontmost(self, backend: InputBackend) -> AppInfo:
         try:
-            return backend.frontmost_app()
+            return await self._ask_backend(backend, backend.frontmost_app)
         except ComputerUnavailable as error:
             raise ToolError(str(error)) from error
 
@@ -527,20 +539,20 @@ class ComputerController:
         record: tuple[str, JsonDict] | None = None,
     ) -> None:
         async with self._input_lock:
-            self._require_front(backend, app)  # again: waiting for the lock takes time
+            await self._require_front(backend, app)  # again: waiting for the lock takes time
             try:
                 for point in points:
-                    self._require_owner(backend, app, point, strict=strict)
+                    await self._require_owner(backend, app, point, strict=strict)
                 if record is not None:
                     self._record(*record)
                 await self._post(post)
             except (ComputerUnavailable, ValueError) as error:
                 raise ToolError(str(error)) from error
 
-    def _require_owner(
+    async def _require_owner(
         self, backend: InputBackend, app: AppInfo, point: tuple[int, int], *, strict: bool
     ) -> None:
-        owner = backend.window_owner_at(*point)
+        owner = await self._ask_backend(backend, functools.partial(backend.window_owner_at, *point))
         owner = None if owner is None else clean_name(owner)
         refusal = f"o ponto {point} não é de uma janela de {app.name}"
         if owner is None:

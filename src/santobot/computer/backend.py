@@ -92,6 +92,8 @@ class InputBackend(Protocol):
     # Casefolded names of applications that run commands (terminals, launchers, session
     # enders...): only a person releases them, whatever the mode or the rules.
     always_ask: frozenset[str]
+    # Whether lookups may take long, and so must not run on the event loop.
+    threaded_lookups: bool
 
     def frontmost_app(self) -> AppInfo: ...
     def accessibility_granted(self) -> bool: ...
