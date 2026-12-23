@@ -18,6 +18,7 @@ from santobot.computer.backend import (
     SPECIAL_KEYS,
     AppInfo,
     ComputerUnavailable,
+    ElementSource,
     Resolved,
     ScreenWindow,
     WindowInfo,
@@ -364,6 +365,7 @@ class MacBackend:
     exact_capture = False
     threaded_lookups = False
     always_ask = _ALWAYS_ASK
+    elements: ElementSource | None = None
 
     def __init__(self, native: Any = None) -> None:
         self._native: Any = native if native is not None else PyObjCNative()

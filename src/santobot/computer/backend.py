@@ -34,6 +34,10 @@ class LaunchRefused(ValueError):
     """The application is there and is never launched: nobody is asked. The message says why."""
 
 
+class ElementGone(Exception):
+    """An element of the accessibility tree that is no longer there, or cannot be read."""
+
+
 def clean_name(text: str) -> str:
     """A name the system reports, with whatever could forge a line or hide text escaped."""
     return "".join(
@@ -142,6 +146,40 @@ class WindowInfo:
     title: str
 
 
+@dataclass(frozen=True)
+class Element:
+    """One node of an accessibility tree. Every string in it is the application's: untrusted."""
+
+    role: str
+    name: str = ""
+    value: str = ""  # never read when ``secure``
+    states: tuple[str, ...] = ()
+    bounds: tuple[int, int, int, int] | None = None  # left, top, width, height, as clicks take
+    secure: bool = False  # marked by the system as a password field
+    actionable: bool = False
+    owner: int | None = None  # the process it belongs to
+
+
+class ElementSource(Protocol):
+    """The accessibility API of the system.
+
+    ``target`` is quick and runs where the other lookups do; everything else may hang with the
+    application, and runs in threads of its own. ``read`` raises ``ElementGone`` for what it
+    cannot read, and ``ComputerUnavailable`` when the application does not answer.
+    """
+
+    def target(self) -> object:
+        """The application in front, as the system refers to it."""
+        ...
+
+    def root(self, target: object) -> object: ...
+    def read(self, handle: object) -> Element: ...
+    def children(self, handle: object, limit: int) -> Sequence[object]: ...
+    def focused(self, root: object) -> object | None: ...
+    def same(self, one: object, other: object) -> bool: ...
+    def focus(self, handle: object) -> None: ...
+
+
 class InputBackend(Protocol):
     # Casefolded names of applications that run commands (terminals, launchers, session
     # enders...): only a person releases them, whatever the mode or the rules.
@@ -150,6 +188,8 @@ class InputBackend(Protocol):
     threaded_lookups: bool
     # Whether a screen grab has exactly the size ``screen_size`` says (no scaling in between).
     exact_capture: bool
+    # ``None`` where the accessibility tree cannot be read.
+    elements: ElementSource | None
 
     def frontmost_app(self) -> AppInfo: ...
     def accessibility_granted(self) -> bool: ...

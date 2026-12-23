@@ -16,6 +16,7 @@ from santobot.computer import tools
 from santobot.computer.backend import (
     AppInfo,
     ComputerUnavailable,
+    ElementSource,
     LaunchRefused,
     Resolved,
     ScreenWindow,
@@ -35,6 +36,7 @@ NEEDS_AX = "Conceda Acessibilidade ao SantoBot"
 NOT_HERE = "^não foi possível agir no app em primeiro plano$"
 NAMES = [
     "santo_screen_capture",
+    "santo_screen_elements",
     "santo_screen_click",
     "santo_screen_type",
     "santo_screen_key",
@@ -61,6 +63,7 @@ class FakeBackend:
     exact_capture = False
     threaded_lookups = False
     always_ask = frozenset({"com.apple.terminal", "python"})
+    elements: ElementSource | None = None
 
     def __init__(self) -> None:
         self.app = EDITOR
