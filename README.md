@@ -223,13 +223,20 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
   pedido mostra o caminho (no Linux, também a linha `Exec=`) e é esse que abre. Toda recusa volta
   ao agente com a mesma frase, para não revelar o que há na máquina; o motivo fica na auditoria.
 - **De onde se abre**: macOS, só `/Applications`, `/System/Applications`,
-  `/System/Library/CoreServices` e, sempre perguntando, `~/Applications`; Windows, *App Paths* do
-  registro da máquina, `System32` e `%SystemRoot%`, e o que só o registro do usuário aponta sempre
-  pergunta; Linux, entradas `.desktop`, e a que está (ou roda algo que está) numa pasta que você
-  pode alterar sempre pergunta. Nada dentro da pasta de um agente ou de `~/.santobot` é aberto.
+  `/System/Library/CoreServices`, os *cryptexes* do sistema (Safari) e, sempre perguntando,
+  `~/Applications`. Um app que a sua conta pode alterar sem senha (a maioria dos arrastados para
+  `/Applications`) também sempre pergunta. Windows: só o que está, seguidos links e junções, em
+  `%SystemRoot%` ou *Program Files* dispensa a pergunta. Linux: entradas `.desktop`; a que está (ou
+  roda algo que está) numa pasta que você pode alterar, ou abaixo de uma, sempre pergunta; entradas
+  `DBusActivatable` não são abertas e `Terminal=true` sempre pergunta. Nada dentro da pasta de um
+  agente ou de `~/.santobot` é aberto. O que mudou entre a aprovação e a abertura não é aberto (no
+  macOS a assinatura de código **não** é conferida).
 - **Ambiente do app aberto**: só uma lista fixa de variáveis (`LAUNCH_ENVIRONMENT` de cada
   backend: casa, usuário, `PATH`, idioma, sessão gráfica); nenhuma chave ou `SANTOBOT_*`.
-- **Arrasto**: o app da frente e o dono de cada ponto são conferidos de novo a cada passo.
+- **Arrasto**: o app da frente e o dono de cada ponto são conferidos de novo a cada passo, e o
+  botão só é pressionado se o começo e o primeiro passo passarem.
+- **Digitação**: em pedaços de 32 caracteres (cada quebra de linha sozinha), conferindo o app da
+  frente antes de cada um; se mudar, para e diz quantos caracteres foram.
 - **Sempre perguntam**, em qualquer modo e apesar de regras allow, com o aviso "equivale a dar um
   shell": terminais e shells, editores de script e automação, lançadores (inclusive Finder e
   Explorer), ajustes do sistema, cofres de senha e o que encerra a sessão (`logoff.exe`,
@@ -239,7 +246,8 @@ Ferramentas `santo_screen_capture`, `_click`, `_type`, `_key`, `_scroll`, `_move
 - **Captura**: mostra só as janelas do app em primeiro plano (recorte na união delas; o que for de
   outro app, ou de ninguém, fica preto). Se não der para saber onde estão as janelas, ou se elas
   mudarem durante a captura, é recusada. As coordenadas das outras ferramentas são pixels dessa
-  imagem. Janelas translúcidas, cantos arredondados e desfoque podem deixar ver algo de trás.
+  imagem. Sombras de janela ficam de fora e janela transparente sobre outro app só mostra a área que
+  declara opaca (senão fica preta); cantos arredondados e desfoque ainda podem deixar ver algo.
 - **Listar janelas**: só de apps liberados; títulos passam pela redação de segredos.
 - **macOS**: exige Acessibilidade e Gravação de Tela. **Linux**: só X11 (libX11, libXtst/XTEST, `gio` para abrir apps); **Wayland não é
   suportado**; a captura cobre a tela X inteira, com todos os monitores.
