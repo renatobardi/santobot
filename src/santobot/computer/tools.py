@@ -454,7 +454,8 @@ class ComputerController:
                 if not (0 <= x < screen[0] and 0 <= y < screen[1]):
                     raise ToolError("o elemento está fora da tela: role até ele e leia de novo")
                 _refuse_corner(x, y, *screen)
-                await self._require_owner(backend, app, (x, y), strict=False)
+                # The application chose the position: its owner must be known.
+                await self._require_owner(backend, app, (x, y), strict=True)
                 await self._require_front(backend, app)
                 record = {"tool": "santo_screen_click", "app": app.target, **detail}
                 self._record(agent_id, {**record, "x": x, "y": y})

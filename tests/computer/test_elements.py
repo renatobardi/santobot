@@ -778,3 +778,11 @@ async def test_a_target_of_another_app_is_never_read(
         await screen.call(name, arguments)
     assert screen.ui.read_nodes == []
     assert screen.backend.events == []
+
+
+async def test_click_by_reference_needs_a_known_window_owner(screen: Screen) -> None:
+    ref = await screen.ref_of("Salvar")
+    screen.backend.owner = None
+    with pytest.raises(ToolError, match="não é de uma janela"):
+        await screen.call("santo_screen_click", {"ref": ref})
+    assert screen.backend.events == []
