@@ -51,6 +51,7 @@ _UNCONFIRMED = "não foi possível confirmar quem fez este pedido"
 _TOO_DEEP = "limite de encadeamento entre agentes atingido"
 _TOO_MANY = "limite de mensagens/tarefas por turn atingido"
 _TOO_MANY_PER_ROOT = "limite total de turns entre agentes para este pedido atingido"
+_PROACTIVITY_OFF = "a proatividade do agente está desligada"
 # Audit events that record the turn an agent message or work item created.
 _WAKE_KINDS = "('message.sent', 'work_item.created', 'work_item.delegated', 'routine.fired')"
 
@@ -277,6 +278,8 @@ class Messaging:
                 wake = self._wake_event(task.id)
                 if wake is None:
                     reason = _UNCONFIRMED
+                elif wake.get("origin") == "followup" and self._proactivity_off(task.agent_id):
+                    reason = _PROACTIVITY_OFF
                 else:
                     sender = wake.get("by")
             elif task.source.startswith("channel:"):
@@ -295,6 +298,10 @@ class Messaging:
                 payload={"to": task.agent_id, "reason": reason},
             )
         return reason
+
+    def _proactivity_off(self, agent_id: str) -> bool:
+        agent = self._agents.find(agent_id)
+        return agent is not None and not agent.proactive
 
     # --- channels ------------------------------------------------------------------------
 

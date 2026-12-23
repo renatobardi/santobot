@@ -313,6 +313,31 @@ async def test_a_follow_up_keeps_who_asked_for_it(box: Box) -> None:
     assert box.messaging.may_run(task) is not None
 
 
+async def test_a_queued_follow_up_does_not_start_with_proactivity_off(box: Box) -> None:
+    await box.create()
+    [followup] = box.followups()
+    after = box.routine("after", "", name="depois", event_filter="any")
+    await box.fire()
+    [task] = box.enqueued
+    box.agents.set_proactive("ana", False)
+
+    reason = box.messaging.may_run(task)
+    assert reason is not None and "proatividade" in reason
+    [blocked] = box.audit.list(kind="routine.blocked")
+    assert (blocked.task_id, blocked.payload["reason"]) == (task.id, reason)
+    box.idle("ana")
+    box.scheduler.handle_task_finished(box.queue.finish(box.run_next().id, status="failed"))
+    assert [t.source for t in box.enqueued] == [f"routine:{followup.id}"]
+    assert box.statuses(after) == []
+
+
+async def test_the_persons_routine_runs_with_proactivity_off(box: Box) -> None:
+    box.routine("once", SOON)
+    await box.fire()
+    box.agents.set_proactive("ana", False)
+    assert box.messaging.may_run(box.enqueued[0]) is None
+
+
 # --- through the whole app ---------------------------------------------------------------------
 
 
