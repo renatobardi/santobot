@@ -54,9 +54,11 @@ _MAX_FILTER = 200
 # How many follow-ups one request (the wake root) may fire, however they are spread.
 MAX_FOLLOWUPS_PER_ROOT = 20
 FOLLOWUP_CEILING = f"limite de {MAX_FOLLOWUPS_PER_ROOT} retornos para este pedido atingido"
-# Text from outside must never drive edits that nobody approves.
-_EVENT_PRINT_EDITS = (
-    "Disparada por acontecimento, a execução avulsa é sempre somente leitura: marque a opção."
+# The prompt of an event carries text from outside, and a print run, even a read-only one, can
+# still load any address: nobody would see it send the workspace out.
+_EVENT_PRINT = (
+    "Rotina disparada por acontecimento só roda na fila do agente: o texto vem de fora, "
+    "e a execução avulsa não se isola da rede."
 )
 # What a fired routine inherits from whoever woke it, for the wake rule and its limits.
 _WAKE_FIELDS = ("by", "depth", "root", "root_by", "followup")
@@ -195,8 +197,8 @@ class RoutineStore:
             raise ValueError("somente leitura só vale para rotinas Print")
         if read_only is None:
             read_only = runner == "print"
-        if schedule_kind in EVENT_KINDS and runner == "print" and not read_only:
-            raise ScheduleError(_EVENT_PRINT_EDITS)
+        if schedule_kind in EVENT_KINDS and runner == "print":
+            raise ScheduleError(_EVENT_PRINT)
         if timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
         if not self._db.query_opt("SELECT 1 FROM agents WHERE id = ?", (agent_id,)):
@@ -697,9 +699,8 @@ class Scheduler:
             root = json.loads(routine.origin).get("root")
             if self._store.followup_firings(root) >= MAX_FOLLOWUPS_PER_ROOT:
                 return self._skip(routine, cause, FOLLOWUP_CEILING)
-        editing = routine.runner == "print" and not routine.read_only
-        if editing and routine.schedule_kind in EVENT_KINDS:  # stored before it was refused
-            return self._skip(routine, cause, _EVENT_PRINT_EDITS)
+        if routine.runner == "print" and routine.schedule_kind in EVENT_KINDS:
+            return self._skip(routine, cause, _EVENT_PRINT)  # stored before it was refused
         if self._busy(routine):
             return self._skip(routine, cause)
         self._store.mark_fired(routine.id)
