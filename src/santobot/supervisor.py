@@ -154,6 +154,11 @@ class Supervisor:
         worker = self._workers.get(agent_id)
         return (worker and worker.runtime.effective_mode) or PermissionMode.ASK
 
+    def sees_no_images(self, agent_id: str) -> bool:
+        """What the session in use says; ``False`` while there is none to say."""
+        worker = self._workers.get(agent_id)
+        return worker is not None and worker.runtime.sees_no_images
+
     def mode_requested(self, agent_id: str, mode: PermissionMode) -> None:
         """Call it after changing the agent's mode: less power applies at once, not next turn."""
         if worker := self._workers.get(agent_id):

@@ -234,6 +234,17 @@ class AgentRuntime:
         """``None`` while no session is open."""
         return self._effective
 
+    @property
+    def sees_no_images(self) -> bool:
+        """Whether the open session, of the model the agent has now, says it takes no picture."""
+        return (
+            self._sees_images is False
+            and self._provider is not None
+            and self._provider.alive
+            and self._setup is not None
+            and self._setup[1] == self._deps.agents.get(self._id).model
+        )
+
     # --- turns ---------------------------------------------------------------------------
 
     async def run_turn(self, task: Task) -> TurnResult:

@@ -453,3 +453,35 @@ async def test_a_crop_that_cannot_be_kept_is_said(site: Site, fake: Screen, tmp_
     reply = await send(site, shot)
     assert reply.status == 422 and "não é uma pasta comum" in reply.text
     assert site.core.screen.pending and site.core.queue.list("ana") == []
+
+
+async def blind_then_closed(site: Site) -> None:
+    """A session said it sees no images, and it is over."""
+    site.devin.model_in_use = ("fast", False)
+    site.core.send("ana", "oi")
+    await site.core.supervisor.wait_idle("ana")
+    site.devin.last.closed = True
+
+
+async def test_what_an_earlier_session_saw_only_warns(site: Site, fake: Screen) -> None:
+    await blind_then_closed(site)
+    assert (await site.post(COUNTDOWN, hx=True)).status == 204
+    reply = await site.post(BASE, hx=True)
+    assert reply.status == 200 and "Na última sessão" in reply.text
+    site.devin.model_in_use = ("fast", True)  # it was out of date
+    shot = re.search(r'data-picture="([^"]+)"', reply.text)
+    assert shot and (await send(site, shot[1])).status == 200
+    await site.core.supervisor.wait_idle("ana")
+    assert len(site.devin.last.images) == 1
+    assert "Na última sessão" not in (await site.post(BASE, hx=True)).text
+
+
+async def test_a_session_of_the_old_model_does_not_refuse_the_new_one(
+    site: Site, fake: Screen
+) -> None:
+    site.devin.model_in_use = ("fast", False)
+    site.core.send("ana", "oi")
+    await site.core.supervisor.wait_idle("ana")  # the session stays open
+    site.core.agents.set_model("ana", "other")
+    reply = await site.post(BASE, hx=True)
+    assert reply.status == 200 and "Na última sessão" not in reply.text

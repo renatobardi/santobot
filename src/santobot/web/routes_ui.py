@@ -432,10 +432,15 @@ Number = Annotated[int, Form()]
 
 def _refuse_the_blind(core: Core, agent: Agent) -> None:
     """Say before sending what is already known: that no picture would be seen."""
+    if core.supervisor.sees_no_images(agent.id):
+        raise Refused(NO_IMAGES)
+
+
+def _saw_no_images(core: Core, agent: Agent) -> bool:
+    """What an earlier session said of this model. It may be out of date: only worth a warning."""
     applied = core.audit.list(agent_id=agent.id, kind="model.applied", limit=10_000)
     last = applied[-1].payload if applied else None
-    if last and last["requested"] == agent.model and last["sees_images"] is False:
-        raise Refused(NO_IMAGES)
+    return bool(last and last["requested"] == agent.model and last["sees_images"] is False)
 
 
 def _cut(core: Core, agent_id: str, capture_id: str, rect: dict[str, int]) -> bytes:
@@ -469,7 +474,8 @@ async def start_countdown(core: CoreDep, agent_id: str) -> Response:
 
 @router.post("/agents/{agent_id}/screen")
 async def capture_screen(request: Request, core: CoreDep, agent_id: str) -> Response:
-    _refuse_the_blind(core, _agent(core, agent_id))
+    agent = _agent(core, agent_id)
+    _refuse_the_blind(core, agent)
     try:
         capture = await core.screen.capture(agent_id)
     except ScreenError as exc:
@@ -478,7 +484,15 @@ async def capture_screen(request: Request, core: CoreDep, agent_id: str) -> Resp
         core.screen.drop(capture.id)
         raise NotFound("Este agente não existe.")
     core.audit.record("screen.captured", agent_id=agent_id)
-    return _screen_view(request, core, agent_id, stage="mark", capture_id=capture.id, seconds=TTL_S)
+    return _screen_view(
+        request,
+        core,
+        agent_id,
+        stage="mark",
+        capture_id=capture.id,
+        seconds=TTL_S,
+        doubt=_saw_no_images(core, agent),
+    )
 
 
 @router.get("/agents/{agent_id}/screen/{capture_id}")
