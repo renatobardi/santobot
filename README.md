@@ -468,9 +468,16 @@ Não verificado:
   perfil do usuário. Não há sandbox.
 - **Linux em máquina real** (inclusive o sandbox fora do macOS): passa no CI, nunca rodou com o
   Devin de verdade.
-- **Controle de tela em tela real** (macOS, Windows e Linux/X11): eventos de mouse/teclado, janela
-  sob o ponteiro, listar, abrir e trocar de app e a leitura de elementos (inclusive o
-  reconhecimento de campos de senha) foram testados só com backends e bibliotecas falsas.
+- **Controle de tela em tela real.** No **macOS**, conferido à mão em 2026-12-23 (macOS 27.2.1, Chrome
+  159, TextEdit, com um agente roteirizado no lugar do Devin): abrir o app, trazê-lo para a frente,
+  capturar só a janela dele, ler elementos, clicar, digitar, rolar e arrastar; app rejeitado não abre;
+  a trava de 5 s recusa a aprovação. **Não** conferido lá: listar janelas, reconhecer campos de senha
+  e outros apps. Com o navegador do painel em tela cheia o app controlado parece perder a frente; o
+  SantoBot então recusa agir (visto duas vezes, causa não confirmada). **Windows e Linux/X11**: só
+  backends e bibliotecas falsas.
+- **Navegador visível.** No mesmo teste, a janela do agente abriu, não tomou a frente quando ele abriu
+  outra aba, e a pessoa a assumiu e devolveu. Login, download e envio de arquivo com a janela visível
+  ainda não foram conferidos à mão, só nos testes com Chrome headless.
 - A **tabela de política da organização do Devin** não é exposta pelo CLI; o SantoBot aplica só o
   arquivo de política próprio e o que o Devin recusar em tempo de execução. Consequência: uma regra
   **ask de comando** que exista só na política do Devin (nuvem) é respondida automaticamente em modo
