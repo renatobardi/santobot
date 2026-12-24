@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from santobot.permissions import shell
 from santobot.permissions.categories import CATEGORIES, CATEGORY_SAMPLES, category_allows
 from santobot.permissions.modes import PermissionMode
 from santobot.permissions.policy import OrgPolicy
@@ -26,7 +27,7 @@ from santobot.permissions.rules import (
     rule_may_be_bypassed,
 )
 from santobot.permissions.selfcall import calls_santobot
-from santobot.permissions.shell import split_commands
+from santobot.permissions.shell import attached_values, split_as_posix, split_commands
 
 _FULL_MODES = (PermissionMode.FULL, PermissionMode.FULL_SANDBOX)
 _EDIT_MODES = (PermissionMode.ACCEPT_EDITS, PermissionMode.SMART)
@@ -40,7 +41,6 @@ _PATH_REDIRECTORS = frozenset({"cd", "pushd", "popd", "ln", "cp", "mv", "export"
 _CONTENT_READERS = frozenset({"cat", "head", "tail", "wc", "grep", "rg"})
 # These show at most the names of the files below a directory, never their contents.
 _NAME_READERS = frozenset({"ls", "pwd", "echo", "which", "stat", "du", "tree"})
-_MAX_PATH = 4096
 
 
 class Effect(StrEnum):
@@ -78,6 +78,7 @@ class TableRow:
     source: str
 
 
+_POWERSHELL_JOINS = re.compile("[`\u2018-\u201e]")  # its escape and its curly quotes
 _POWERSHELL_VARIABLE = re.compile(r"\$env:(\w+)", re.IGNORECASE)
 
 
@@ -91,20 +92,21 @@ def _shell_arguments(line: str, workspace: Path) -> set[str]:
     # A backslash is an escape in a POSIX shell and part of a path in cmd and PowerShell.
     words = {
         word
-        for text in (unquoted.replace("\\", ""), unquoted)
+        for text in (unquoted.replace("\\", ""), unquoted, _POWERSHELL_JOINS.sub("", unquoted))
         for word in re.split(r"[\s;&|<>()`]+", text)
     }
-    for part in split_commands(line) or []:
+    for part in split_as_posix(line) or []:
         words.update(shlex.split(part))
     # A comma makes a list of files in PowerShell.
     words |= {piece for word in words for piece in re.split(r"[=:,]", word)}
-    options = [w for w in words if re.match(r"-[^-]", w) and len(w) <= _MAX_PATH]
-    words |= {word[i:] for word in options for i in range(2, len(word))}  # attached: -f/etc/x
+    words |= {value for word in words for value in attached_values(word)}
     words |= {
         os.path.expanduser(os.path.expandvars(_POWERSHELL_VARIABLE.sub(_env, word)))
         for word in words
     }
-    for word in [w for w in words if glob.has_magic(w)]:
+    if shell._WINDOWS:  # in PowerShell "[!s]" is "!" or "s", not anything but "s"
+        words |= {re.sub(r"\[(?=[!^])", "[[", word) for word in words}
+    for word in [w for w in words if glob.has_magic(w) and not shell.is_remote(w)]:
         words.update(glob.glob(word, root_dir=workspace, include_hidden=True))  # not recursive
     return {word for word in words if word}
 

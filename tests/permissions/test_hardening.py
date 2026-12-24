@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -93,7 +95,11 @@ def test_git_is_not_free_when_the_repository_may_be_above(ws: Path, command: str
 
 
 @pytest.mark.parametrize("command", GIT_READS)
-def test_git_is_free_in_the_workspace_repository(ws: Path, command: str) -> None:
+@pytest.mark.parametrize("windows", [False, True])
+def test_git_is_free_in_the_workspace_repository(
+    ws: Path, command: str, windows: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("santobot.permissions.shell._WINDOWS", windows)
     git_init(ws)
     agent = AgentPolicy(M.ASK, ws, frozenset({"shell_read"}))
     assert run(command, agent).effect is Effect.ALLOW
@@ -184,7 +190,11 @@ RUNS_RM = [
 
 
 @pytest.mark.parametrize("command", RUNS_RM)
-def test_denied_program_inside_another_command_asks(ws: Path, command: str) -> None:
+@pytest.mark.parametrize("windows", [False, True])
+def test_denied_program_inside_another_command_asks(
+    ws: Path, command: str, windows: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("santobot.permissions.shell._WINDOWS", windows)
     allows = r("Exec(*)", "Exec(find)", "Exec(git)", "Exec(echo)")
     for mode in M:
         d = run(command, AgentPolicy(mode, ws, allow=allows, deny=r("Exec(rm)")))
@@ -374,7 +384,153 @@ def test_no_home_no_check(home: Path, ws: Path) -> None:
     assert effect(K.READ, f"{home}/santobot.db", AgentPolicy(M.FULL, ws)) is Effect.ALLOW
 
 
-@pytest.mark.parametrize("line", ["cat a.txt,secret.txt", "cat a.txt,'secret.txt'"])
-def test_a_denied_file_in_a_powershell_list_is_refused(line: str, ws: Path) -> None:
+# What PowerShell reads as the denied thing: a list, its escape, its quotes, "!" in brackets
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "cat a.txt,secret.txt",
+        "cat a.txt,'secret.txt'",
+        "cat sec`ret.txt",
+        "cat sec\u2019\u2019ret.txt",
+        "cat [!s]ecret.txt",
+    ],
+)
+def test_a_denied_file_spelled_for_powershell_is_refused(
+    line: str, ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("santobot.permissions.shell._WINDOWS", True)
+    (ws / "secret.txt").touch()
     agent = AgentPolicy(M.FULL, ws, deny=r("Read(secret.txt)"))
     assert run(line, agent).effect is Effect.DENY
+
+
+@pytest.mark.parametrize(
+    "line", ["n`pm publish", "n\u2019\u2019pm publish", "np\u201c\u201dm publish"]
+)
+def test_a_denied_command_spelled_for_powershell_is_not_allowed(line: str, ws: Path) -> None:
+    agent = AgentPolicy(M.FULL, ws, deny=r("Exec(npm publish)"))
+    assert run(line, agent).effect is not Effect.ALLOW
+
+
+@pytest.mark.parametrize(
+    "line", [". santobot agents", "&{santobot agents}", "santo\u2019\u2019bot agents"]
+)
+def test_santobot_called_through_powershell_asks(
+    line: str, ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("santobot.permissions.shell._WINDOWS", True)
+    assert run(line, AgentPolicy(M.FULL, ws)).effect is Effect.ASK
+
+
+# Second review: the decision itself, on the whole line, where PowerShell may be the shell
+
+
+@pytest.fixture
+def windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("santobot.permissions.shell._WINDOWS", True)
+
+
+READS = frozenset({"shell_read", "build_test"})
+
+
+@pytest.mark.usefixtures("windows")
+@pytest.mark.parametrize(
+    "line",
+    [
+        "cat paths.txt | ls | cat",  # the paths come through the pipe
+        "cat paths.txt |& cat",
+        "cat paths.txt |\nls",
+        "echo x -OutVariable b.txt",  # its value names what is written
+        "echo x -ov env:PATH",
+        "pwd -pi x",
+        "git log -OutV b.txt",
+        "cat '[!l]ink/secret.txt'",  # "!" or "l" there, and not "all but l" as here
+        "npm run build -- --script-shell=calc",  # a .ps1 loses the first "--"
+        "git log -x=a.b",
+    ],
+)
+def test_powershell_line_is_asked_about(line: str, ws: Path) -> None:
+    git_init(ws)
+    allows = r("Exec(echo)", "Exec(pwd)", "Exec(git log)")
+    assert run(line, AgentPolicy(M.ASK, ws, READS, allow=allows)).effect is Effect.ASK
+
+
+@pytest.mark.usefixtures("windows")
+@pytest.mark.parametrize(
+    "line", ["cat a.txt | grep x", "ls -Recurse", "echo ok", "git log -5", "npm run build"]
+)
+def test_powershell_line_that_only_reads_is_free(line: str, ws: Path) -> None:
+    git_init(ws)
+    agent = AgentPolicy(M.ASK, ws, READS, allow=r("Exec(echo)"))
+    assert run(line, agent).effect is Effect.ALLOW
+
+
+@pytest.mark.usefixtures("windows")
+@pytest.mark.parametrize("target", ["\\\\host\\share\\x", "//host/share/x", "\\\\?\\UNC\\host\\x"])
+def test_deciding_never_touches_another_machine(
+    target: str, ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    looked: list[str] = []
+    resolve = Path.resolve
+
+    def noted(self: Path, strict: bool = False) -> Path:
+        looked.append(str(self))
+        return resolve(self, strict)
+
+    monkeypatch.setattr(Path, "resolve", noted)
+    agent = AgentPolicy(
+        M.FULL, ws, READS, deny=r("Read(/nowhere/x)"), santobot_home=ws.parent / "h"
+    )
+    assert run(f"cat {target}", agent).effect is Effect.ASK
+    assert effect(K.READ, target, agent) is Effect.ASK
+    # Without its backslashes, as bash reads it, it is a name in the workspace.
+    assert not [path for path in looked if re.search(r"[\\/]host[\\/]", path)]
+
+
+def test_a_file_named_like_an_option_is_not_given_by_a_wildcard(ws: Path) -> None:
+    agent = AgentPolicy(M.ASK, ws, READS)
+    (ws / "a.txt").touch()
+    assert run("rg x *", agent).effect is Effect.ALLOW
+    (ws / "--pre=sh").touch()
+    assert run("rg x *", agent).effect is Effect.ASK
+    assert run("rg x ./*", agent).effect is Effect.ALLOW
+
+
+@pytest.mark.parametrize("option", ["--output=/tmp/x", "--output /tmp/x", "--outp=x"])
+def test_a_rule_for_reading_git_does_not_let_it_write(option: str, ws: Path) -> None:
+    for rule in ("git log", "git diff", "git show"):
+        agent = AgentPolicy(M.ASK, ws, allow=r(f"Exec({rule})"))
+        assert run(f"{rule} -5 --output-indicator-new=x", agent).effect is Effect.ALLOW
+        assert run(f"{rule} {option}", agent).effect is Effect.ASK
+        written = AgentPolicy(M.ASK, ws, allow=r(f"Exec({rule} {option})"))
+        assert run(f"{rule} {option}", written).effect is Effect.ALLOW
+
+
+def test_what_only_powershell_reads_so_is_not_refused_elsewhere(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("santobot.permissions.shell._WINDOWS", False)
+    (ws / ".env").touch()
+    agent = AgentPolicy(M.FULL, ws, deny=r("Read(.env)"))
+    assert run("ls [!.]*", agent).effect is not Effect.DENY
+    copied = run("find . -name x -exec cp {} santobot +", AgentPolicy(M.FULL, ws))
+    assert copied.effect is Effect.ALLOW
+
+
+@pytest.mark.parametrize("windows", [False, True])
+@pytest.mark.parametrize("odd", ["[!", "a/", "a", "*", "-[", "a[!"])
+def test_a_long_odd_line_is_decided_quickly(
+    odd: str, windows: bool, ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("santobot.permissions.shell._WINDOWS", windows)
+    started = time.monotonic()
+    run("cat -" + odd * (4000 // len(odd)), AgentPolicy(M.ASK, ws, READS))
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("option", ["-f", "-rf", "-iiiiiiiiiiiiiiiiiiiiif", "-@", "-0"])
+def test_a_denied_file_attached_to_an_option_is_refused(option: str, ws: Path) -> None:
+    agent = AgentPolicy(M.FULL, ws, deny=r("Read(/nowhere/secret)"))
+    assert run(f"grep {option}/nowhere/secret x", agent).effect is Effect.DENY

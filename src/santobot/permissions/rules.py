@@ -14,10 +14,10 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from fnmatch import fnmatchcase
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 
-from santobot.permissions.shell import assignment_count, split_commands
+from santobot.permissions.shell import assignment_count, is_remote, split_as_posix, split_commands
 
 
 class RuleKind(StrEnum):
@@ -148,10 +148,18 @@ def _hides_location(path: Path) -> bool:
     return any(part.casefold() in _HIDING_DIRS for part in path.parts)
 
 
+def _on_another_machine(target: str, workspace: Path | None) -> bool:
+    """Whether only looking at it would already reach a machine that is not the workspace's."""
+    if not is_remote(target):
+        return False
+    share = PureWindowsPath(target).drive.casefold()
+    return workspace is None or share != PureWindowsPath(workspace).drive.casefold()
+
+
 def real_target(target: str, workspace: Path | None) -> Path | None:
     """Real location of a file an action names, or ``None`` if it cannot be known."""
     path = _absolute(target, workspace)
-    if path is None or _hides_location(path):
+    if path is None or _hides_location(path) or _on_another_machine(target, workspace):
         return None
     real = _resolved(path)
     return None if real is None or _hides_location(real) else real
@@ -263,6 +271,8 @@ def _path_may_reach(pattern: str, target: str, workspace: Path | None) -> bool:
 
 def _path_blocks(pattern: str, target: str, workspace: Path | None) -> bool:
     path, real = _absolute(target, workspace), real_target(target, workspace)
+    if path is not None and _on_another_machine(target, workspace):
+        real = _lexical(path)  # only its name is compared; no mode releases it without asking
     if path is None or real is None:
         return True
     targets = [unicodedata.normalize("NFC", p.as_posix()) for p in (_lexical(path), real)]
@@ -321,12 +331,25 @@ def _command_blocks(wanted: list[str], command: str) -> bool:
     )
 
 
+def _writes_from_git(wanted: list[str], words: list[str]) -> bool:
+    """Whether a rule to read the history is used to write a file, which it does not say."""
+    if wanted[:1] != ["git"] or wanted[1:2] not in (["log"], ["diff"], ["show"]):
+        return False
+    names = (word.split("=", 1)[0] for word in words[len(wanted) :])
+    return any("--output".startswith(name) and len(name) > 3 for name in names)
+
+
 def _names_program(wanted: list[str], line: str) -> bool:
     """The words of a rule, in order and whole, anywhere in the line, even inside quotes."""
     words = wanted[assignment_count(wanted) :] or wanted
     words = [words[0].rsplit("/", 1)[-1], *words[1:]]
     # Quotes and escapes may join letters ("r''m") or separate them ("-S'rm x'", "a\\nrm").
-    for text in (re.sub(r"['\"\\]", "", line), re.sub(r"['\"]|\\.", " ", line, flags=re.S)):
+    # PowerShell also has curly quotes, and escapes with a backtick.
+    for text in (
+        re.sub(r"['\"\\]", "", line),
+        re.sub(r"['\"]|\\.", " ", line, flags=re.S),
+        re.sub("['\"`\u2018-\u201e]", "", line),
+    ):
         position = 0
         for word in words:
             found = re.compile(rf"(?<![\w-]){re.escape(word)}(?![\w-])").search(
@@ -344,7 +367,7 @@ def _exec_blocks(pattern: str, line: str) -> bool:
     if pattern == "*":
         return True
     wanted = [t.casefold() for t in _exec_pattern(pattern)]
-    parts = split_commands(line)
+    parts = split_as_posix(line)  # what only PowerShell reads in it is asked about, not refused
     if any(_command_blocks(wanted, command) for command in [line, *(parts or [])]):
         return True
     programs = []
@@ -404,7 +427,8 @@ def rule_matches(rule: Rule, action: Action, *, workspace: Path | None = None) -
             parts = split_commands(target)
             if parts is None or len(parts) != 1:
                 return False
-            return _starts_with(shlex.split(parts[0]), _exec_pattern(pattern))
+            wanted, words = _exec_pattern(pattern), shlex.split(parts[0])
+            return _starts_with(words, wanted) and not _writes_from_git(wanted, words)
         case RuleKind.FETCH | RuleKind.BROWSER:
             host = _host(target)
             return host is not None and _domain_matches(pattern, host)

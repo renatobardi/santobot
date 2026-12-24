@@ -66,6 +66,7 @@ def test_split(line: str, parts: list[str], monkeypatch: pytest.MonkeyPatch) -> 
         "echo 'unbalanced",
         'echo "unbalanced',
         "echo \\",
+        "echo a\\ ; b",
         "r\\\nm x",
         "ls\rrm x",
         "ls\u00a0x",
@@ -163,26 +164,39 @@ def test_windows_paths_are_read_as_paths(tmp_path: Path) -> None:
     assert not is_workspace_confined(f"cat {tmp_path.parent}\\other.txt", tmp_path)
 
 
-# How PowerShell itself splits these was checked with its own parser (7.x).
+# How PowerShell reads these was checked with its own parser (7.x).
 @pytest.mark.parametrize(
     "line",
     [
         "cat a\\;Remove-Item x",  # its backslash escapes nothing
         "cat a\\|Remove-Item x",
-        "cat a\\&Remove-Item x",
         'echo "\\" ; Remove-Item x #"',
         "echo ' \u2019 ; Remove-Item x ; \u2018 '",  # curly quotes are quotes there
         'echo " \u201d ; Remove-Item x ; \u201c "',
-        "echo \u201aa\u201b",
-        "echo \u201ea\u201d",
-        "ls \u2013FollowSymlink",  # and so are dashes
-        "ls \u2014FollowSymlink",
-        "ls \u2015FollowSymlink",
+        "ls \u2013FollowSymlink",  # and long dashes, dashes
         "echo @'\na'b\n'@; Remove-Item x; 'c'",
-        'echo @"\na"b\n"@; Remove-Item x; "c"',
+        "echo --% '|Remove-Item x #'",  # nothing after it is quoted by '
+        "echo '--%' x",
+        'echo "a"#"\nRemove-Item x\n#"',  # a comment, right after a quote or a comma
+        'echo a,#"\nb\nRemove-Item x\n#"',
+        'git log "HEAD"--output=x',  # two arguments
+        'git log "a\\" --output=x "b"',
+        "git log a\\ --output=x",
+        "git log 'HEAD\" --output=x \"--'",  # 5.1 does not escape the inner quotes
+        "git log 'a b\\' ' --output=x '",  # nor the last backslash
+        "git log --grep '' --output=x",  # and drops an empty argument
+        "go build -toolexec.x",  # an option and its value, to a program
+        "l\\s",  # a script in the workspace
+        "'ls' x",
+        "cat a,..\\secret.txt",  # a list of files
+        "cat a,~/.ssh/id_rsa",
+        "ls @HOME",  # the value of a variable
+        "cat $HOME",
+        "cat [!l]ink",  # "!" or "l", and not "all but l"
+        "yarn test 'a&calc'",  # a batch file gets it without the quotes
     ],
 )
-def test_powershell_reads_it_otherwise(line: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_windows_shells_would_not_agree(line: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(shell, "_WINDOWS", True)
     assert split_commands(line) is None
 
@@ -192,12 +206,13 @@ def test_powershell_reads_it_otherwise(line: str, monkeypatch: pytest.MonkeyPatc
     [
         ("cat src\\a.txt; pwd", ["cat src\\a.txt", "pwd"]),
         ('cat "C:\\ws\\a b.txt"', ['cat "C:\\ws\\a b.txt"']),
-        ("grep 'a|b' \"c;d\"", ["grep 'a|b' \"c;d\""]),
+        ("git log -5 --format=%h HEAD~2", ["git log -5 --format=%h HEAD~2"]),
+        ('git commit -m "fix(x): a, b"', ['git commit -m "fix(x): a, b"']),
+        ("cat ação.txt | grep 'a b' && ls *.py", ["cat ação.txt", "grep 'a b'", "ls *.py"]),
+        ("python -m pytest tests/a.py -k x", ["python -m pytest tests/a.py -k x"]),
     ],
 )
-def test_both_shells_of_windows_agree(
-    line: str, parts: list[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_windows_shells_agree(line: str, parts: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(shell, "_WINDOWS", True)
     assert split_commands(line) == parts
 
@@ -205,27 +220,15 @@ def test_both_shells_of_windows_agree(
 @pytest.mark.parametrize(
     "line",
     [
-        "cat a,..\\secret.txt",  # a list of files
-        "cat 'a','..\\secret.txt'",
-        "cat a,\\\\server\\share\\f",
-        "cat a,/secret.txt",
         "cat env:API_KEY",  # not only files are read by path
         "cat -Path:env:API_KEY",
-        "cat a,env:API_KEY",
         "ls env:",
         "ls HKCU:\\Software",
+        "cat C:secret.txt",
     ],
 )
-def test_powershell_paths_that_leave_the_workspace(
+def test_powershell_stores_are_not_the_workspace(
     line: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(shell, "_WINDOWS", True)
     assert not is_workspace_confined(line, tmp_path)
-
-
-def test_powershell_paths_inside_the_workspace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(shell, "_WINDOWS", True)
-    assert is_workspace_confined("cat a.txt,src/b.txt", tmp_path)
-    assert is_workspace_confined("cat src\\a.txt", tmp_path)
