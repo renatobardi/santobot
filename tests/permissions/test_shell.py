@@ -232,3 +232,11 @@ def test_powershell_stores_are_not_the_workspace(
 ) -> None:
     monkeypatch.setattr(shell, "_WINDOWS", True)
     assert not is_workspace_confined(line, tmp_path)
+
+
+def test_only_values_that_can_name_a_file_are_looked_up() -> None:
+    # Each is looked up on the disk, and no name there is longer than 255.
+    values = shell.attached_values("-" + "a" * 3000)
+    assert max(map(len, values)) == 255
+    path = "a" * 255 + "/secret"
+    assert path in shell.attached_values("-" + "f" * 3000 + path)

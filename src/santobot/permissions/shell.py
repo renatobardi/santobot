@@ -59,6 +59,7 @@ _LETTERS = re.compile("-[laAhrRtS1dFn]+")  # of the bash programs with the same 
 _PIPED_INTO_CMDLET = re.compile(r"\|[\s&]*(ls|cat)\b", re.IGNORECASE)
 _REMOTE = re.compile(r"[\\/]{2}")
 _MAX_PATH = 4096
+_MAX_NAME = 255
 _PATH_MARK = re.compile(r"[/\\~.]")
 _DRIVE = re.compile(r"^[A-Za-z]:(?=[\\/])")
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*\+?=")
@@ -206,7 +207,11 @@ def attached_values(word: str) -> list[str]:
         return []
     # The value starts after one of the letters, or is a path after any other mark. Not every
     # end of the word: each is looked up on the disk, and a line may be made of thousands.
-    starts = {*range(2, letters.end() + 1), *(m.start() for m in [_PATH_MARK.search(word)] if m)}
+    first = max(2, letters.end() - _MAX_NAME)
+    starts = {
+        *range(first, letters.end() + 1),
+        *(m.start() for m in [_PATH_MARK.search(word)] if m),
+    }
     return [word[start:] for start in sorted(starts) if word[start:]]
 
 
