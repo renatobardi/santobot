@@ -7,7 +7,7 @@ memória; conversa com eles, agenda rotinas, deixa que troquem mensagens e deleg
 auditado em SQLite, com aprovação humana onde a política pede.
 
 > Estado: primeira implementação completa das fases 0–6 (issues #1–#32). Validado em macOS com o
-> Devin CLI real. Linux passa em tipos e testes no CI, mas **não foi exercitado em máquina real**.
+> Devin CLI real. Linux passa em tipos e testes no CI, mas **nunca rodou com o Devin de verdade**.
 > **Windows passa em tipos e testes no CI, mas nunca rodou em máquina real com o Devin**
 > ([#43](https://github.com/renatobardi/santobot/issues/43)) — veja [Limitações](#limitações-conhecidas).
 
@@ -462,22 +462,22 @@ Só entram dependências MIT/BSD/Apache/PSF (por isso não há `pyautogui`, `htt
 Não verificado:
 
 - **Windows em máquina real.** A suíte passa no CI do Windows, mas o SantoBot nunca rodou lá com o
-  Devin ([#43](https://github.com/renatobardi/santobot/issues/43)). Não se sabe qual shell o Devin
-  usa no Windows; por isso cada comando é lido como POSIX e como cmd/PowerShell, e pergunta-se na
-  dúvida. Arquivos privados (config, prompts) não têm modo restrito: a proteção é a da pasta do
-  perfil do usuário. Não há sandbox.
-- **Linux em máquina real** (inclusive o sandbox fora do macOS): passa no CI, nunca rodou com o
-  Devin de verdade.
+  Devin. Pela documentação, o Devin usa o PowerShell por padrão e o agente pode escolher o bash; por
+  isso cada comando é lido das duas formas e pergunta-se na dúvida. Arquivos privados (config,
+  prompts) não têm modo restrito: a proteção é a da pasta do perfil do usuário. Não há sandbox.
+- **Linux com o Devin** (inclusive o sandbox fora do macOS): nunca rodou com o Devin de verdade.
 - **Controle de tela em tela real.** No **macOS**, conferido à mão em 2026-12-23 (macOS 27.2.1, Chrome
   159, TextEdit, com um agente roteirizado no lugar do Devin): abrir o app, trazê-lo para a frente,
   capturar só a janela dele, ler elementos, clicar, digitar, rolar e arrastar; app rejeitado não abre;
   a trava de 5 s recusa a aprovação. **Não** conferido lá: listar janelas, reconhecer campos de senha
   e outros apps. Com o navegador do painel em tela cheia o app controlado parece perder a frente; o
-  SantoBot então recusa agir (visto duas vezes, causa não confirmada). **Windows e Linux/X11**: só
-  backends e bibliotecas falsas.
+  SantoBot então recusa agir (visto duas vezes, causa não confirmada). No **Linux**, conferido
+  em 2026-12-24 com eventos reais num servidor X (Debian 13 arm64 em contêiner, Xvfb, Openbox,
+  Mousepad e Galculator): capturar, clicar, digitar com acentos, rolar, arrastar, abrir, recusar,
+  listar janelas e trocar de app; outros ambientes gráficos não. **Windows**: só bibliotecas falsas.
 - **Navegador visível.** No mesmo teste, a janela do agente abriu, não tomou a frente quando ele abriu
   outra aba, e a pessoa a assumiu e devolveu. Login, download e envio de arquivo com a janela visível
-  ainda não foram conferidos à mão, só nos testes com Chrome headless.
+  rodaram no mesmo contêiner Linux, com a pessoa simulada por programa; à mão, ainda não.
 - A **tabela de política da organização do Devin** não é exposta pelo CLI; o SantoBot aplica só o
   arquivo de política próprio e o que o Devin recusar em tempo de execução. Consequência: uma regra
   **ask de comando** que exista só na política do Devin (nuvem) é respondida automaticamente em modo

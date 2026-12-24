@@ -1140,10 +1140,13 @@ class LinuxBackend:
 
     def running_app(self, identifier: str) -> Resolved:
         _require_identifier(identifier)
-        window = self._window_of(identifier)
-        if window is None:
-            raise ValueError(f"o app não está aberto: {identifier}")
-        return Resolved(self._running(identifier), handle=window)
+        # What opened it may have been the id of its entry, not the name of its program.
+        entry = self._entries().get(identifier)
+        for process in (identifier, *((entry.program, entry.command) if entry else ())):
+            window = self._window_of(process) if process else None
+            if window is not None:
+                return Resolved(self._running(process), handle=window)
+        raise ValueError(f"o app não está aberto: {identifier}")
 
     def focus_app(self, resolved: Resolved) -> None:
         window = cast("int", resolved.handle)

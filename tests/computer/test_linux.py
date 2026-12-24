@@ -830,6 +830,19 @@ def test_focus_a_running_app() -> None:
     assert native.events == [("activate", 60)]
 
 
+def test_focus_by_the_id_that_opened_it(tmp_path: Path) -> None:
+    entry(tmp_path / "system", "org.gnome.gedit", "Name=Text Editor\nExec=/usr/bin/gedit %U")
+    entry(tmp_path / "system", "org.gimp.GIMP", "Name=GIMP\nExec=/usr/bin/gimp %U")
+    entry(tmp_path / "system", "wrapped", "Name=Wrapped\nExec=/usr/bin/bash -c gedit")
+    backend, _ = applications(tmp_path)
+    by_id, by_name = backend.running_app("org.gnome.gedit"), backend.running_app("gedit")
+    # The same application either way: its rules and its approval are the program's.
+    assert (by_id.app, by_id.handle) == (by_name.app, by_name.handle)
+    for closed in ("org.gimp.GIMP", "wrapped"):
+        with pytest.raises(ValueError, match="não está aberto"):
+            backend.running_app(closed)
+
+
 @pytest.mark.parametrize("identifier", ["/usr/bin/x", "a b", "-x", ""])
 def test_backend_validates_identifiers_too(identifier: str) -> None:
     backend, _ = make()
