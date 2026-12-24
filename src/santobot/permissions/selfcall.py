@@ -13,6 +13,8 @@ import shlex
 from collections.abc import Iterator
 from fnmatch import fnmatchcase
 
+from santobot.permissions import shell
+
 _SEPARATORS = "();<>|&\n`"
 # Words that come before the program without being it.
 _KEYWORDS = frozenset(
@@ -33,6 +35,7 @@ _KEYWORDS = frozenset(
         "command",
         "builtin",
         "coproc",
+        ".",
     ]
 )
 _ASSIGNMENT_OR_NUMBER = re.compile(r"[A-Za-z_]\w*\+?=(?!=).*|[0-9.]+[smhd]?")
@@ -107,6 +110,10 @@ def calls_santobot(line: str) -> bool:
     # cmd and the backticks of PowerShell, which may sit inside a name.
     readings = {line, line.replace("\\", "/")}
     readings |= {reading.replace("^", "").replace("`", "") for reading in readings}
+    # And PowerShell's curly quotes, which may sit there too, and its script blocks.
+    readings |= {re.sub("[\u2018-\u201e]", "", reading) for reading in readings}
+    if shell._WINDOWS:
+        readings |= {re.sub("[{}]", ";", reading) for reading in readings}
     return any(map(_line_runs, readings))
 
 

@@ -141,7 +141,8 @@ def test_shell_read_rejects(tmp_path: Path, command: str) -> None:
         "tsc --noEmit -p .",
     ],
 )
-def test_build_test_allows(tmp_path: Path, command: str) -> None:
+def test_build_test_allows(tmp_path: Path, command: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("santobot.permissions.shell._WINDOWS", False)
     assert run("build_test", command, tmp_path)
 
 
@@ -207,3 +208,25 @@ def test_unknown_category(tmp_path: Path) -> None:
 )
 def test_build_test_rejects_file_rewrites(tmp_path: Path, command: str) -> None:
     assert not run("build_test", command, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls -Recurse -FollowSymlink src",
+        "ls -Fol src",
+        "cat a.txt -OutVariable b.txt",  # its value names what is written
+        "echo x -ov env:PATH",
+        "pwd -PipelineVariable x",
+        "cat paths.txt | ls | cat",  # the paths come through the pipe
+        "cat paths.txt |& cat",
+        "cat paths.txt |\nls",
+    ],
+)
+def test_powershell_commands_that_do_more_than_read(
+    command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("santobot.permissions.shell._WINDOWS", True)
+    for harmless in ("ls -la src", "ls -Recurse -Force", "cat a.txt | grep x", "cat a.txt; ls"):
+        assert run("shell_read", harmless, tmp_path), harmless
+    assert not run("shell_read", command, tmp_path)

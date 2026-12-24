@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from santobot.permissions import shell
 from santobot.permissions.rules import Action, RuleKind, resolve_in_workspace
 from santobot.permissions.shell import is_workspace_confined, split_commands
 
@@ -250,8 +251,10 @@ def _safe_build_args(program: str, args: list[str]) -> bool:
         case "make":
             return all(re.fullmatch(r"-j\d*|-k|-s", arg) for arg in args)
         case "npm" | "pnpm" | "yarn":
-            own = args[: args.index("--")] if "--" in args else args
-            return not any(arg.startswith("-") or "=" in arg for arg in own)
+            # On Windows it may be a PowerShell script, which loses the first "--".
+            split = "--" in args and not shell._WINDOWS
+            own = args[: args.index("--")] if split else args
+            return not any((arg.startswith("-") and arg != "--") or "=" in arg for arg in own)
         case "cargo":
             return not _has_long_option(args, ("--config",)) and not any(
                 flag.startswith("-Z") for flag in flags

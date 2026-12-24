@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from santobot.permissions import shell
 from santobot.permissions.shell import is_workspace_confined, split_commands
 
 
@@ -23,7 +24,8 @@ from santobot.permissions.shell import is_workspace_confined, split_commands
         ("ls;", ["ls"]),
     ],
 )
-def test_split(line: str, parts: list[str]) -> None:
+def test_split(line: str, parts: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shell, "_WINDOWS", False)
     assert split_commands(line) == parts
 
 
@@ -64,6 +66,7 @@ def test_split(line: str, parts: list[str]) -> None:
         "echo 'unbalanced",
         'echo "unbalanced',
         "echo \\",
+        "echo a\\ ; b",
         "r\\\nm x",
         "ls\rrm x",
         "ls\u00a0x",
@@ -133,7 +136,7 @@ def test_never_globs_outside_or_recursively(
     assert not is_workspace_confined(command, tmp_path)
 
 
-# --- Windows: which shell Devin uses there is not known, so its syntaxes all count ------------
+# --- Windows: Devin runs PowerShell, or the shell the agent picks, so both readings count -------
 
 
 @pytest.mark.parametrize(
@@ -146,8 +149,6 @@ def test_never_globs_outside_or_recursively(
 def test_windows_spellings_are_not_confined(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
-    from santobot.permissions import shell
-
     monkeypatch.setattr(shell, "_WINDOWS", False)
     assert shell.is_workspace_confined(command, tmp_path)  # on POSIX these are odd file names
     monkeypatch.setattr(shell, "_WINDOWS", True)
@@ -161,3 +162,81 @@ def test_windows_paths_are_read_as_paths(tmp_path: Path) -> None:
     assert is_workspace_confined(f"cat {tmp_path}\\sub\\a.txt", tmp_path)
     assert not is_workspace_confined(r"cat C:\Windows\win.ini", tmp_path)
     assert not is_workspace_confined(f"cat {tmp_path.parent}\\other.txt", tmp_path)
+
+
+# How PowerShell reads these was checked with its own parser (7.x).
+@pytest.mark.parametrize(
+    "line",
+    [
+        "cat a\\;Remove-Item x",  # its backslash escapes nothing
+        "cat a\\|Remove-Item x",
+        'echo "\\" ; Remove-Item x #"',
+        "echo ' \u2019 ; Remove-Item x ; \u2018 '",  # curly quotes are quotes there
+        'echo " \u201d ; Remove-Item x ; \u201c "',
+        "ls \u2013FollowSymlink",  # and long dashes, dashes
+        "echo @'\na'b\n'@; Remove-Item x; 'c'",
+        "echo --% '|Remove-Item x #'",  # nothing after it is quoted by '
+        "echo '--%' x",
+        'echo "a"#"\nRemove-Item x\n#"',  # a comment, right after a quote or a comma
+        'echo a,#"\nb\nRemove-Item x\n#"',
+        'git log "HEAD"--output=x',  # two arguments
+        'git log "a\\" --output=x "b"',
+        "git log a\\ --output=x",
+        "git log 'HEAD\" --output=x \"--'",  # 5.1 does not escape the inner quotes
+        "git log 'a b\\' ' --output=x '",  # nor the last backslash
+        "git log --grep '' --output=x",  # and drops an empty argument
+        "go build -toolexec.x",  # an option and its value, to a program
+        "l\\s",  # a script in the workspace
+        "'ls' x",
+        "cat a,..\\secret.txt",  # a list of files
+        "cat a,~/.ssh/id_rsa",
+        "ls @HOME",  # the value of a variable
+        "cat $HOME",
+        "cat [!l]ink",  # "!" or "l", and not "all but l"
+        "yarn test 'a&calc'",  # a batch file gets it without the quotes
+    ],
+)
+def test_windows_shells_would_not_agree(line: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shell, "_WINDOWS", True)
+    assert split_commands(line) is None
+
+
+@pytest.mark.parametrize(
+    ("line", "parts"),
+    [
+        ("cat src\\a.txt; pwd", ["cat src\\a.txt", "pwd"]),
+        ('cat "C:\\ws\\a b.txt"', ['cat "C:\\ws\\a b.txt"']),
+        ("git log -5 --format=%h HEAD~2", ["git log -5 --format=%h HEAD~2"]),
+        ('git commit -m "fix(x): a, b"', ['git commit -m "fix(x): a, b"']),
+        ("cat ação.txt | grep 'a b' && ls *.py", ["cat ação.txt", "grep 'a b'", "ls *.py"]),
+        ("python -m pytest tests/a.py -k x", ["python -m pytest tests/a.py -k x"]),
+    ],
+)
+def test_windows_shells_agree(line: str, parts: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shell, "_WINDOWS", True)
+    assert split_commands(line) == parts
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "cat env:API_KEY",  # not only files are read by path
+        "cat -Path:env:API_KEY",
+        "ls env:",
+        "ls HKCU:\\Software",
+        "cat C:secret.txt",
+    ],
+)
+def test_powershell_stores_are_not_the_workspace(
+    line: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(shell, "_WINDOWS", True)
+    assert not is_workspace_confined(line, tmp_path)
+
+
+def test_only_values_that_can_name_a_file_are_looked_up() -> None:
+    # Each is looked up on the disk, and no name there is longer than 255.
+    values = shell.attached_values("-" + "a" * 3000)
+    assert max(map(len, values)) == 255
+    path = "a" * 255 + "/secret"
+    assert path in shell.attached_values("-" + "f" * 3000 + path)
