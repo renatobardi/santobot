@@ -207,3 +207,11 @@ def test_unknown_category(tmp_path: Path) -> None:
 )
 def test_build_test_rejects_file_rewrites(tmp_path: Path, command: str) -> None:
     assert not run("build_test", command, tmp_path)
+
+
+@pytest.mark.parametrize("option", ["-FollowSymlink", "-followsymlink", "-Fol", "-FollowSymlink:1"])
+def test_powershell_listing_that_follows_links_is_not_only_a_read(
+    option: str, tmp_path: Path
+) -> None:
+    assert run("shell_read", "ls -Recurse src", tmp_path)
+    assert not run("shell_read", f"ls -Recurse {option} src", tmp_path)

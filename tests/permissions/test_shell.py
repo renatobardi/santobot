@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from santobot.permissions import shell
 from santobot.permissions.shell import is_workspace_confined, split_commands
 
 
@@ -23,7 +24,8 @@ from santobot.permissions.shell import is_workspace_confined, split_commands
         ("ls;", ["ls"]),
     ],
 )
-def test_split(line: str, parts: list[str]) -> None:
+def test_split(line: str, parts: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shell, "_WINDOWS", False)
     assert split_commands(line) == parts
 
 
@@ -133,7 +135,7 @@ def test_never_globs_outside_or_recursively(
     assert not is_workspace_confined(command, tmp_path)
 
 
-# --- Windows: which shell Devin uses there is not known, so its syntaxes all count ------------
+# --- Windows: Devin runs PowerShell, or the shell the agent picks, so both readings count -------
 
 
 @pytest.mark.parametrize(
@@ -146,8 +148,6 @@ def test_never_globs_outside_or_recursively(
 def test_windows_spellings_are_not_confined(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
-    from santobot.permissions import shell
-
     monkeypatch.setattr(shell, "_WINDOWS", False)
     assert shell.is_workspace_confined(command, tmp_path)  # on POSIX these are odd file names
     monkeypatch.setattr(shell, "_WINDOWS", True)
@@ -161,3 +161,71 @@ def test_windows_paths_are_read_as_paths(tmp_path: Path) -> None:
     assert is_workspace_confined(f"cat {tmp_path}\\sub\\a.txt", tmp_path)
     assert not is_workspace_confined(r"cat C:\Windows\win.ini", tmp_path)
     assert not is_workspace_confined(f"cat {tmp_path.parent}\\other.txt", tmp_path)
+
+
+# How PowerShell itself splits these was checked with its own parser (7.x).
+@pytest.mark.parametrize(
+    "line",
+    [
+        "cat a\\;Remove-Item x",  # its backslash escapes nothing
+        "cat a\\|Remove-Item x",
+        "cat a\\&Remove-Item x",
+        'echo "\\" ; Remove-Item x #"',
+        "echo ' \u2019 ; Remove-Item x ; \u2018 '",  # curly quotes are quotes there
+        'echo " \u201d ; Remove-Item x ; \u201c "',
+        "echo \u201aa\u201b",
+        "echo \u201ea\u201d",
+        "ls \u2013FollowSymlink",  # and so are dashes
+        "ls \u2014FollowSymlink",
+        "ls \u2015FollowSymlink",
+        "echo @'\na'b\n'@; Remove-Item x; 'c'",
+        'echo @"\na"b\n"@; Remove-Item x; "c"',
+    ],
+)
+def test_powershell_reads_it_otherwise(line: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shell, "_WINDOWS", True)
+    assert split_commands(line) is None
+
+
+@pytest.mark.parametrize(
+    ("line", "parts"),
+    [
+        ("cat src\\a.txt; pwd", ["cat src\\a.txt", "pwd"]),
+        ('cat "C:\\ws\\a b.txt"', ['cat "C:\\ws\\a b.txt"']),
+        ("grep 'a|b' \"c;d\"", ["grep 'a|b' \"c;d\""]),
+    ],
+)
+def test_both_shells_of_windows_agree(
+    line: str, parts: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(shell, "_WINDOWS", True)
+    assert split_commands(line) == parts
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "cat a,..\\secret.txt",  # a list of files
+        "cat 'a','..\\secret.txt'",
+        "cat a,\\\\server\\share\\f",
+        "cat a,/secret.txt",
+        "cat env:API_KEY",  # not only files are read by path
+        "cat -Path:env:API_KEY",
+        "cat a,env:API_KEY",
+        "ls env:",
+        "ls HKCU:\\Software",
+    ],
+)
+def test_powershell_paths_that_leave_the_workspace(
+    line: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(shell, "_WINDOWS", True)
+    assert not is_workspace_confined(line, tmp_path)
+
+
+def test_powershell_paths_inside_the_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(shell, "_WINDOWS", True)
+    assert is_workspace_confined("cat a.txt,src/b.txt", tmp_path)
+    assert is_workspace_confined("cat src\\a.txt", tmp_path)

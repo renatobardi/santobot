@@ -96,7 +96,8 @@ def _shell_arguments(line: str, workspace: Path) -> set[str]:
     }
     for part in split_commands(line) or []:
         words.update(shlex.split(part))
-    words |= {piece for word in words for piece in re.split(r"[=:]", word)}
+    # A comma makes a list of files in PowerShell.
+    words |= {piece for word in words for piece in re.split(r"[=:,]", word)}
     options = [w for w in words if re.match(r"-[^-]", w) and len(w) <= _MAX_PATH]
     words |= {word[i:] for word in options for i in range(2, len(word))}  # attached: -f/etc/x
     words |= {

@@ -12,9 +12,15 @@ import re
 import shlex
 from pathlib import Path
 
-# There the shell may be cmd or PowerShell, where "\\" is part of a path and %NAME% a variable.
+# There Devin runs PowerShell unless the agent asks for bash (its changelog, 2026.5.26 and
+# 3000.10.21), so a line has to be harmless as either reads it. In PowerShell "\\" is part of a
+# path and escapes nothing. cmd, where %NAME% is a variable, is not among its shells.
 _WINDOWS = os.name == "nt"
 _CMD_VARIABLE = re.compile(r"%[^%\s]+%")
+# PowerShell takes curly quotes for quotes and long dashes for dashes; @' and @" open a text that
+# only the same mark at the start of a line closes.
+_POWERSHELL_ONLY = re.compile("[\u2018-\u201b\u201c-\u201e\u2013-\u2015]|@['\"]")
+_DRIVE = re.compile(r"^[A-Za-z]:(?=[\\/])")
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*\+?=")
 _SEPARATORS = ";&|\n"
 _UNREADABLE = "`<>(){}"
@@ -57,7 +63,7 @@ def assignment_count(tokens: list[str]) -> int:
     return count
 
 
-def _scan(command: str) -> list[str] | None:
+def _scan(command: str, *, backslash_escapes: bool = True) -> list[str] | None:
     if any(c not in "\t\n" and not c.isprintable() for c in command):
         return None
     parts: list[str] = []
@@ -70,7 +76,7 @@ def _scan(command: str) -> list[str] | None:
         if quote == "'":
             if char == "'":
                 quote = ""
-        elif char == "\\":
+        elif char == "\\" and backslash_escapes:
             if following in ("", "\n"):
                 return None
             current += char + following
@@ -106,6 +112,10 @@ def split_commands(command: str) -> list[str] | None:
     parts = _scan(command)
     if not parts:
         return None
+    if _WINDOWS and (
+        _POWERSHELL_ONLY.search(command) or _scan(command, backslash_escapes=False) != parts
+    ):
+        return None
     for part in parts:
         tokens = shlex.split(part)
         words = tokens[assignment_count(tokens) :]
@@ -123,6 +133,18 @@ def _path_candidates(token: str) -> list[str]:
     if token.startswith("-") and not token.startswith("--"):
         candidates += [token[i:] for i in range(2, len(token))]  # attached value: -f/etc/x
     return candidates
+
+
+def _leaves_in_powershell(token: str) -> bool:
+    """Whether PowerShell may read something other than workspace files at an argument.
+
+    A comma makes a list of paths, and a path may start with the name of a store that is not the
+    disk, such as ``env:`` or ``HKCU:``.
+    """
+    pieces = [re.sub(r"['\"]", "", piece) for piece in token.split(",")]
+    return any(":" in _DRIVE.sub("", piece, count=1) for piece in pieces) or any(
+        piece.startswith(("/", "\\")) or ".." in re.split(r"[\\/]", piece) for piece in pieces
+    )
 
 
 def _stays_inside(candidate: str, root: Path) -> bool:
@@ -150,6 +172,8 @@ def is_workspace_confined(simple_command: str, workspace: Path) -> bool:
                 return False  # cmd puts anything there
             # As cmd and PowerShell split it: backslashes stay. Both readings must hold.
             literal = shlex.split(simple_command, posix=False)
+            if any(map(_leaves_in_powershell, literal)):
+                return False
             readings.append([token.strip("'\"") for token in literal])
         return all(
             _stays_inside(candidate, root)

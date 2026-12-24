@@ -199,6 +199,9 @@ def _is_read_command(tokens: list[str], workspace: Path) -> bool:
         return not any(
             a in _UNSAFE_FIND or re.fullmatch(r"-[HPEXdsx]*L[HLPEXdsx]*", a) for a in args
         )
+    # PowerShell's ls, whose options may be shortened and are read in any case.
+    if program == "ls" and any(a.casefold().startswith("-fol") for a in args):
+        return False
     long_options, letters = _UNSAFE_OPTIONS.get(program, ((), ""))
     short = "".join(a[1:] for a in args if a.startswith("-") and not a.startswith("--"))
     return not _has_long_option(args, long_options) and not set(short) & set(letters)

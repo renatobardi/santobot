@@ -372,3 +372,9 @@ def test_santobot_home_opens_only_to_an_explicit_agent_rule(home: Path, ws: Path
 
 def test_no_home_no_check(home: Path, ws: Path) -> None:
     assert effect(K.READ, f"{home}/santobot.db", AgentPolicy(M.FULL, ws)) is Effect.ALLOW
+
+
+@pytest.mark.parametrize("line", ["cat a.txt,secret.txt", "cat a.txt,'secret.txt'"])
+def test_a_denied_file_in_a_powershell_list_is_refused(line: str, ws: Path) -> None:
+    agent = AgentPolicy(M.FULL, ws, deny=r("Read(secret.txt)"))
+    assert run(line, agent).effect is Effect.DENY
